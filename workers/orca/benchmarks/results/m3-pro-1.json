@@ -1,0 +1,296 @@
+{
+  "platform": "Darwin",
+  "osVersion": "27.2.1",
+  "arch": "arm64",
+  "hardware": "Apple M3 Pro",
+  "logicalCPUs": 12,
+  "physicalBytes": 19327352832,
+  "workerBytes": 4472416,
+  "pins": {
+    "packSha256": "d437c77669f6314ce7ef4386097c3932a537cfb3b5d7b7474ca659b7aadc8a05",
+    "profilesSha256": "8ec78b65f09cbb606ec7124976dd31b86e277fdd310d93cd12304a5634900ca0",
+    "workerSha256": "eabfc1fc5572b8fe673a7677a2c5e7bf925f5b358e58f33184becdc9d08ed0f9"
+  },
+  "fixtures": {
+    "baseline": {
+      "bytes": 553775,
+      "sha256": "3b19d45b1573832678372e647be4e3673ae5295534464a35b7ac9dd2bcf19519"
+    },
+    "reinforced": {
+      "bytes": 554837,
+      "sha256": "6b8ce99a9f25ea147b38ab0237f227c3cd10658aafa2217c85923ed1c28d61ea"
+    }
+  },
+  "runs": [
+    {
+      "workers": 1,
+      "jobs": 30,
+      "startupMs": 255.97,
+      "idleRssBytes": 12632064,
+      "memory": {
+        "samples": 869,
+        "peakTreeBytes": 368295936,
+        "peakChildrenBytes": 215203840
+      },
+      "journalBytesAfterWarmupAndLoad": 15659008,
+      "cpuSecondsIncludingStartupAndWarmup": 34.848,
+      "wallSeconds": 20.3205,
+      "jobsPerMinute": 88.58,
+      "latencyMs": {
+        "submit": {
+          "n": 30,
+          "p50": 0.674,
+          "p95": 1.636,
+          "maximum": 1.716
+        },
+        "lookup": {
+          "n": 1603,
+          "p50": 0.34,
+          "p95": 3.115,
+          "maximum": 37.115
+        },
+        "replay": {
+          "n": 30,
+          "p50": 0.571,
+          "p95": 1.293,
+          "maximum": 1.365
+        },
+        "endToEnd": {
+          "n": 30,
+          "p50": 532.753,
+          "p95": 1501.688,
+          "p99": 2034.945,
+          "maximum": 2034.945
+        }
+      },
+      "jobMs": [
+        631.074,
+        541.278,
+        787.653,
+        1501.688,
+        2034.945,
+        694.917,
+        556.742,
+        918.653,
+        759.149,
+        519.039,
+        532.753,
+        1324.431,
+        679.069,
+        561.192,
+        489.731,
+        485.734,
+        527.936,
+        628.275,
+        508.82,
+        624.014,
+        710.418,
+        494.928,
+        491.253,
+        468.844,
+        466.408,
+        480.802,
+        493.787,
+        445.028,
+        461.193,
+        492.736
+      ],
+      "recovery": [
+        {
+          "readyMs": 382.33,
+          "throughAckMs": 853.51
+        },
+        {
+          "readyMs": 396.79,
+          "throughAckMs": 839.32
+        },
+        {
+          "readyMs": 461.01,
+          "throughAckMs": 949.47
+        }
+      ],
+      "finalRestartMs": 149.26,
+      "reverifiedAfterRestart": 35
+    },
+    {
+      "workers": 2,
+      "jobs": 30,
+      "startupMs": 153.57,
+      "idleRssBytes": 12959744,
+      "memory": {
+        "samples": 457,
+        "peakTreeBytes": 706035712,
+        "peakChildrenBytes": 427212800
+      },
+      "journalBytesAfterWarmupAndLoad": 15650816,
+      "cpuSecondsIncludingStartupAndWarmup": 35.543,
+      "wallSeconds": 10.7143,
+      "jobsPerMinute": 168.0,
+      "latencyMs": {
+        "submit": {
+          "n": 30,
+          "p50": 0.699,
+          "p95": 3.488,
+          "maximum": 4.453
+        },
+        "lookup": {
+          "n": 1555,
+          "p50": 0.307,
+          "p95": 3.869,
+          "maximum": 27.578
+        },
+        "replay": {
+          "n": 30,
+          "p50": 0.558,
+          "p95": 1.589,
+          "maximum": 4.692
+        },
+        "endToEnd": {
+          "n": 30,
+          "p50": 656.852,
+          "p95": 988.556,
+          "p99": 1070.199,
+          "maximum": 1070.199
+        }
+      },
+      "jobMs": [
+        559.074,
+        565.072,
+        527.353,
+        589.548,
+        614.076,
+        676.654,
+        605.964,
+        656.852,
+        787.555,
+        831.738,
+        695.278,
+        629.276,
+        530.914,
+        529.146,
+        889.277,
+        924.049,
+        683.092,
+        666.49,
+        840.364,
+        817.263,
+        988.556,
+        1070.199,
+        922.141,
+        934.569,
+        653.887,
+        651.411,
+        650.423,
+        601.256,
+        623.58,
+        669.741
+      ],
+      "recovery": [
+        {
+          "readyMs": 428.9,
+          "throughAckMs": 1090.47
+        },
+        {
+          "readyMs": 615.02,
+          "throughAckMs": 1355.15
+        },
+        {
+          "readyMs": 467.93,
+          "throughAckMs": 1004.1
+        }
+      ],
+      "finalRestartMs": 153.21,
+      "reverifiedAfterRestart": 35
+    },
+    {
+      "workers": 4,
+      "jobs": 30,
+      "startupMs": 157.47,
+      "idleRssBytes": 12959744,
+      "memory": {
+        "samples": 246,
+        "peakTreeBytes": 1248608256,
+        "peakChildrenBytes": 806191104
+      },
+      "journalBytesAfterWarmupAndLoad": 15646720,
+      "cpuSecondsIncludingStartupAndWarmup": 34.827,
+      "wallSeconds": 5.798,
+      "jobsPerMinute": 310.45,
+      "latencyMs": {
+        "submit": {
+          "n": 30,
+          "p50": 0.666,
+          "p95": 2.036,
+          "maximum": 2.975
+        },
+        "lookup": {
+          "n": 1503,
+          "p50": 0.183,
+          "p95": 2.428,
+          "maximum": 23.509
+        },
+        "replay": {
+          "n": 30,
+          "p50": 0.531,
+          "p95": 0.728,
+          "maximum": 1.199
+        },
+        "endToEnd": {
+          "n": 30,
+          "p50": 748.227,
+          "p95": 844.245,
+          "p99": 883.938,
+          "maximum": 883.938
+        }
+      },
+      "jobMs": [
+        739.84,
+        748.076,
+        748.227,
+        762.792,
+        753.916,
+        773.379,
+        769.405,
+        789.17,
+        744.587,
+        778.453,
+        773.755,
+        789.347,
+        737.992,
+        756.387,
+        795.254,
+        797.256,
+        786.911,
+        883.938,
+        844.245,
+        840.05,
+        607.807,
+        669.06,
+        667.523,
+        679.001,
+        571.195,
+        657.747,
+        658.281,
+        657.055,
+        559.756,
+        497.39
+      ],
+      "recovery": [
+        {
+          "readyMs": 380.86,
+          "throughAckMs": 856.93
+        },
+        {
+          "readyMs": 412.72,
+          "throughAckMs": 905.86
+        },
+        {
+          "readyMs": 430.07,
+          "throughAckMs": 931.63
+        }
+      ],
+      "finalRestartMs": 155.32,
+      "reverifiedAfterRestart": 35
+    }
+  ]
+}

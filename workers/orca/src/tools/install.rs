@@ -1,0 +1,405 @@
+//! Stage on the destination volume, verify the pack, then atomically publish the worker.
+use super::{NOTICES, Result, Scratch, checksums, installed_digest, new_dir, save};
+use crate::journal::private_dir;
+use crate::orca::{
+    Config, Engine,
+    pack::{PROFILES, managed_asset},
+};
+use crate::{platform, sqlite::Db};
+use serde_json::json;
+use std::env;
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const PACK: &str = "orca-2.5.3";
+const RELEASE: &str = "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.3";
+
+#[cfg(embedded_engine)]
+static IMAGE: Option<&[u8]> = Some(include_bytes!(env!("ORCA_WORKER_EMBED_PATH")));
+#[cfg(not(embedded_engine))]
+static IMAGE: Option<&[u8]> = None;
+
+struct Local {
+    cli: PathBuf,
+    digest: String,
+    profiles: PathBuf,
+}
+
+fn has_presets(path: &Path) -> bool {
+    PROFILES.iter().all(|name| path.join(name).is_file())
+}
+
+fn local_cli() -> Result<Option<Local>> {
+    let path = env::var_os("ORCA_WORKER_CLI").map(PathBuf::from);
+    let digest = env::var_os("ORCA_WORKER_CLI_SHA256");
+    let folder = env::var_os("ORCA_WORKER_PROFILES").map(PathBuf::from);
+    if path.is_none() && digest.is_none() && folder.is_none() {
+        return Ok(None);
+    }
+    let missing = "Set an absolute ORCA_WORKER_CLI and its trusted ORCA_WORKER_CLI_SHA256";
+    let cli = path.filter(|p| p.is_absolute()).ok_or(missing)?.canonicalize()?;
+    let digest = digest.and_then(|v| v.into_string().ok()).ok_or(missing)?;
+    if cli.to_str().is_none_or(|s| s.contains(';')) || cli.metadata()?.permissions().mode() & 0o111 == 0 {
+        return Err("Invalid local CLI path".into());
+    }
+    if installed_digest(&cli)? != digest {
+        return Err("Local CLI SHA-256 mismatch".into());
+    }
+    let bin = cli.parent().ok_or(missing)?;
+    let root = bin.parent().unwrap_or(bin);
+    let profiles = match folder {
+        Some(path) => Some(path).filter(|p| has_presets(p)),
+        None => [root.join("Resources/profiles"), root.join("resources/profiles"), bin.join("profiles")]
+            .into_iter()
+            .find(|p| has_presets(p)),
+    }
+    .ok_or("Set ORCA_WORKER_PROFILES to the directory containing the three 2.5.3 presets")?;
+    Ok(Some(Local { cli, digest, profiles }))
+}
+
+fn checked(cmd: &mut Command) -> Result<()> {
+    let status = cmd.stdin(Stdio::null()).stdout(Stdio::null()).status()?;
+    if !status.success() {
+        return Err(format!("{} failed ({status})", cmd.get_program().to_string_lossy()).into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract(asset: &Path, stage: &Path) -> Result<PathBuf> {
+    let mount = stage.join("volume");
+    fs::create_dir(&mount)?;
+    checked(
+        Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])
+            .arg(&mount)
+            .arg(asset),
+    )?;
+    let pack = stage.join(PACK);
+    let copy = (|| -> Result<()> {
+        for entry in mount.read_dir()? {
+            let path = entry?.path();
+            if path.file_name().unwrap().to_string_lossy().starts_with("OrcaSlicer")
+                && path.extension().is_some_and(|e| e == "app")
+            {
+                return checked(Command::new("/usr/bin/ditto").arg(path).arg(pack.join("OrcaSlicer.app")));
+            }
+        }
+        Err("Missing OrcaSlicer.app".into())
+    })();
+    checked(Command::new("/usr/bin/hdiutil").arg("detach").arg(mount))?;
+    copy?;
+    let contents = Path::new("OrcaSlicer.app/Contents");
+    let info = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
+        .arg(pack.join(contents).join("Info.plist"))
+        .output()?;
+    let name = std::str::from_utf8(&info.stdout)?.trim();
+    if !info.status.success() || name.is_empty() || name.contains('/') {
+        return Err("Missing bundle executable".into());
+    }
+    Ok(contents.join("MacOS").join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn extract(asset: &Path, stage: &Path) -> Result<PathBuf> {
+    fs::set_permissions(asset, Permissions::from_mode(0o700))?;
+    checked(Command::new(asset).current_dir(stage).arg("--appimage-extract"))?;
+    fs::rename(stage.join("squashfs-root"), stage.join(PACK))?;
+    Ok(PathBuf::from("AppRun"))
+}
+
+fn presets(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    if has_presets(dir) {
+        return Ok(Some(dir.to_owned()));
+    }
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            if let Some(path) = presets(&entry.path())? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn managed(stage: &Path, source: Option<&Path>) -> Result<(PathBuf, &'static str)> {
+    let (name, expected) =
+        managed_asset().map_err(|_| "No managed image for this host. Supply a pinned local CLI")?;
+    let asset = stage.join(name);
+    let cached = env::home_dir().map(|dir| dir.join("Downloads").join(name));
+    if let Some(path) = source {
+        fs::copy(path, &asset)?;
+    } else if let Some(bytes) = IMAGE {
+        save(&asset, bytes)?;
+    } else {
+        // A browser can still be writing the download. Only map the private copy.
+        if let Some(path) = cached.filter(|p| p.is_file()) {
+            fs::copy(path, &asset)?;
+            if installed_digest(&asset).is_ok_and(|d| d == expected) {
+                return Ok((extract(&asset, stage)?, expected));
+            }
+            fs::remove_file(&asset)?;
+        }
+        checked(
+            Command::new("/usr/bin/curl")
+                .args([
+                    "-q",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--connect-timeout",
+                    "30",
+                    "--max-time",
+                    "900",
+                    "-fsSL",
+                    "-o",
+                ])
+                .arg(&asset)
+                .arg(format!("{RELEASE}/{name}")),
+        )?;
+    }
+    if installed_digest(&asset)? != expected {
+        return Err("OrcaSlicer release SHA-256 mismatch".into());
+    }
+    Ok((extract(&asset, stage)?, expected))
+}
+
+fn stage_pack(stage: &Path, local: Option<&Local>, source: Option<&Path>) -> Result<()> {
+    let pack = stage.join(PACK);
+    let (launcher, expected) = if let Some(local) = local {
+        let profiles = pack.join("profiles");
+        fs::create_dir_all(&profiles)?;
+        for name in PROFILES {
+            fs::copy(local.profiles.join(name), profiles.join(name))?;
+        }
+        (local.cli.clone(), local.digest.as_str())
+    } else {
+        managed(stage, source)?
+    };
+    let mut manifest = json!({"version":"2.5.3", "launcher":launcher,
+                              "launcherSha256":installed_digest(&pack.join(&launcher))?});
+    if local.is_some() {
+        if manifest["launcherSha256"] != expected {
+            return Err("Local CLI SHA-256 mismatch".into());
+        }
+        manifest["external"] = json!(true);
+    } else {
+        manifest["releaseSha256"] = json!(expected);
+    }
+    let folder = presets(&pack)?.ok_or("Missing upstream preset caches")?;
+    let mut profiles = Vec::new();
+    for name in PROFILES {
+        let path = folder.join(name);
+        profiles.push(json!({"path":path.strip_prefix(&pack)?, "sha256":installed_digest(&path)?}));
+    }
+    for (name, data) in [("orca.json", manifest), ("profiles.json", json!(profiles))] {
+        let mut bytes = super::pinned_json(&data)?;
+        bytes.push(b'\n');
+        save(&pack.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+fn verify(home: &Path, local: Option<&Local>, source: Option<&Path>) -> Result<Engine> {
+    let engine = Engine::read_pack(home)?;
+    if engine.external && source.is_some() {
+        return Err("This home already uses a local CLI".into());
+    }
+    if let Some(local) = local {
+        if !engine.external
+            || engine.launcher != local.cli
+            || installed_digest(&engine.launcher)? != local.digest
+        {
+            return Err("Engine already pinned. Choose a new ORCA_WORKER_HOME to switch engines".into());
+        }
+        for (name, path) in PROFILES.iter().zip(&engine.profiles) {
+            if installed_digest(path)? != installed_digest(&local.profiles.join(name))? {
+                return Err(
+                    "Profiles already pinned. Choose a new ORCA_WORKER_HOME to switch profiles".into()
+                );
+            }
+        }
+    }
+    platform::check_launcher(&engine.launcher).map_err(|code| match code {
+        "engine_untrusted" => "OrcaSlicer signature check failed. Use a trusted installation.",
+        other => other,
+    })?;
+    Ok(engine)
+}
+
+fn publish_worker(home: &Path, stage: &Path, binary: &Path, expected: &str) -> Result<()> {
+    let target = home.join("bin/orca-worker");
+    if target.is_symlink() {
+        return Err("Refusing to replace a worker symlink".into());
+    }
+    if target.try_exists()? && installed_digest(&target)? == expected {
+        return Ok(());
+    }
+    let journal = home.join("data/journal.sqlite3");
+    if journal.try_exists()?
+        && !Db::read_only(&journal)?.run("SELECT 1 FROM jobs WHERE receipt IS NULL LIMIT 1", &[])?.is_empty()
+    {
+        return Err("Drain the queue with the pinned worker before upgrading".into());
+    }
+    let candidate = stage.join("orca-worker");
+    fs::copy(binary, &candidate)?;
+    if installed_digest(&candidate)? != expected {
+        return Err("Orca Worker SHA-256 mismatch".into());
+    }
+    fs::set_permissions(&candidate, Permissions::from_mode(0o755))?;
+    fs::rename(candidate, target)?;
+    Ok(())
+}
+
+pub(super) fn run(default: &Path, args: &[String]) -> Result<()> {
+    let mut source = None;
+    let (mut link, mut engine_only) = (false, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--from-file" if source.is_none() => {
+                source = Some(Path::new(args.next().ok_or("Missing image")?))
+            }
+            "--link" if !link && !engine_only => link = true,
+            "--engine-only" if !engine_only && !link => engine_only = true,
+            _ => return Err("Usage: install [--from-file IMAGE] [--link | --engine-only]".into()),
+        }
+    }
+    let local = local_cli()?;
+    if local.is_some() && source.is_some() {
+        return Err("Choose a local CLI or --from-file".into());
+    }
+    let user = || env::home_dir().ok_or("Missing home directory");
+    let home = if link && env::var_os("ORCA_WORKER_HOME").is_none() {
+        user()?.join(".orcaworker")
+    } else {
+        default.to_owned()
+    };
+    private_dir(&home)?;
+    let home = home.canonicalize()?;
+    let command = if link {
+        let path = user()?.join(".local/bin/orca-worker");
+        if path.is_symlink() {
+            if fs::read_link(&path)? != home.join("bin/orca-worker") {
+                return Err(format!("Existing command at {}", path.display()).into());
+            }
+        } else if path.try_exists()? {
+            return Err(format!("Existing command at {}", path.display()).into());
+        }
+        Some(path)
+    } else {
+        None
+    };
+    for dir in ["data", "bin", "config"] {
+        private_dir(&home.join(dir))?;
+    }
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(home.join("data/worker.lock"))?;
+    lock.try_lock().map_err(|_| "Stop the running worker before installation")?;
+    Config::read(&home)?;
+    let stage = Scratch::new(&home)?;
+    let pack = home.join(PACK);
+    let fresh = !pack.try_exists()?;
+    let base = if fresh {
+        stage_pack(&stage.0, local.as_ref(), source)?;
+        &stage.0
+    } else {
+        &home
+    };
+    let engine = verify(base, local.as_ref(), source)?;
+    let launcher = if engine.external {
+        engine.launcher
+    } else {
+        Path::new("..").join(PACK).join(engine.launcher.strip_prefix(base.join(PACK))?)
+    };
+    let path = home.join("bin/orcaslicer");
+    if fresh {
+        if path.is_symlink() || path.try_exists()? {
+            return Err("Existing launcher without a pack".into());
+        }
+        fs::rename(stage.0.join(PACK), &pack)?;
+    }
+    if !path.is_symlink() {
+        symlink(launcher, path)?;
+    }
+    // Same preflight and executable digest as doctor, under the service lock.
+    let checked = Engine::read_installed(&home)?;
+    if engine.pins != checked.pins {
+        return Err("Installation changed during preflight".into());
+    }
+    if !engine_only {
+        publish_worker(&home, &stage.0, &env::current_exe()?, &checked.pins.worker_sha256)?;
+        if let Some(command) = &command {
+            fs::create_dir_all(command.parent().unwrap())?;
+            if !command.is_symlink() {
+                symlink(home.join("bin/orca-worker"), command)?;
+            }
+        }
+    }
+    println!("{}", json!({"home":home,"pins":checked.pins,"link":command,"engineOnly":engine_only}));
+    Ok(())
+}
+
+pub(super) fn package(args: &[String]) -> Result<()> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err("The release preview currently supports Apple silicon".into());
+    }
+    let dir = match args {
+        [] => Path::new("dist"),
+        [path] if !path.starts_with('-') => Path::new(path),
+        _ => return Err("Usage: package [NEW_DIR]".into()),
+    };
+    new_dir(dir)?;
+    let binary = dir.join("orca-worker-darwin-arm64");
+    fs::copy(env::current_exe()?, &binary)?;
+    let script = include_str!("preview.sh")
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+        .replace("@DIGEST@", &installed_digest(&binary)?);
+    save(&dir.join("install.sh"), script)?;
+    fs::set_permissions(dir.join("install.sh"), Permissions::from_mode(0o755))?;
+    save(&dir.join("NOTICES.txt"), NOTICES)?;
+    checksums(dir)?;
+    println!("Staged v{} for Darwin arm64 in {}", env!("CARGO_PKG_VERSION"), dir.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256;
+
+    #[test]
+    fn upgrade_requires_matching_bytes_and_a_drained_queue() {
+        let home = Scratch::new(&env::temp_dir()).unwrap();
+        let root = home.0.canonicalize().unwrap();
+        let stage = Scratch::new(&root).unwrap();
+        for sub in ["data", "bin"] {
+            private_dir(&root.join(sub)).unwrap();
+        }
+        let target = root.join("bin/orca-worker");
+        let binary = root.join("build");
+        fs::write(&binary, b"original").unwrap();
+        let publish = |bytes| publish_worker(&root, &stage.0, &binary, &sha256(bytes));
+        publish(b"original").unwrap();
+        let db = Db::open(&root.join("data/journal.sqlite3")).unwrap();
+        db.run("CREATE TABLE jobs(receipt BLOB)", &[]).unwrap();
+        db.run("INSERT INTO jobs VALUES(NULL)", &[]).unwrap();
+        publish(b"original").unwrap();
+        fs::write(&binary, b"updated").unwrap();
+        assert!(publish(b"updated").unwrap_err().to_string().contains("Drain"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        db.run("UPDATE jobs SET receipt='done'", &[]).unwrap();
+        assert!(publish(b"wrong").unwrap_err().to_string().contains("SHA-256"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        publish(b"updated").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"updated");
+    }
+}

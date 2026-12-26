@@ -1,0 +1,155 @@
+use crate::{Result, archive, sha256};
+use crate::project::{BASELINE, REINFORCED};
+use crate::protocol::MAX_OUTPUT;
+use serde_json::{Value, json};
+use std::str::from_utf8;
+
+const PRESETS: [(&str, &str); 3] = [
+    ("process", "0.20mm Standard @BBL A1M"),
+    ("machine", "Bambu Lab A1 mini 0.4 nozzle"),
+    ("filament", "Generic PLA @BBL A1M"),
+];
+
+pub fn profiles(config: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for (kind, parent) in PRESETS {
+        let name = format!("Orca Worker {kind}");
+        let dir = config.join("user/default").join(kind);
+        std::fs::create_dir_all(&dir).map_err(|_| "storage_pressure")?;
+        let mut data = json!({"name":name,"type":kind,"inherits":parent,
+                              "version":"2.5.3.0","from":"User"});
+        if kind == "filament" { data["filament_id"] = json!("GFL99"); }
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(&path, data.to_string()).map_err(|_| "storage_pressure")?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+fn translation(node: roxmltree::Node) -> Result<[f64; 3]> {
+    let values: Vec<f64> = node.attribute("transform").ok_or("placement_mismatch")?
+        .split_ascii_whitespace().map(str::parse).collect::<std::result::Result<_,_>>()
+        .map_err(|_| "placement_mismatch")?;
+    if values.len() != 12 || values[..9] != [1.,0.,0.,0.,1.,0.,0.,0.,1.] ||
+        values.iter().any(|v| !v.is_finite()) { return Err("placement_mismatch"); }
+    Ok([values[9], values[10], values[11]])
+}
+
+fn placement(data: &[u8], modified: bool, fixture: bool) -> Result<()> {
+    let err = "placement_mismatch";
+    let model = roxmltree::Document::parse(from_utf8(data).map_err(|_| err)?).map_err(|_| err)?;
+    let nodes = |name: &str| model.descendants().filter(|n| n.is_element() &&
+        n.tag_name().name() == name).collect::<Vec<_>>();
+    let items = nodes("item");
+    let parts = nodes("component");
+    let objects = nodes("object");
+    if model.root_element().attribute("unit") != Some("millimeter") ||
+        objects.len() != 1 || items.len() != 1 || parts.len() != 1 + usize::from(modified) ||
+        items[0].attribute("objectid") != objects[0].attribute("id") ||
+        items[0].attribute("printable") != Some("1") { return Err(err); }
+    let base = translation(items[0])?;
+    for (i, part) in parts.iter().enumerate() {
+        let offset = translation(*part)?;
+        let center = [base[0] + offset[0], base[1] + offset[1], base[2] + offset[2]];
+        if fixture && center != [[90.,90.,3.], [99.,90.,3.]][i] { return Err(err); }
+    }
+    Ok(())
+}
+
+// A valid estimate is still an engine prediction. It cannot establish actual
+// consumption or authorize a stock movement.
+fn statistics(stats: &[u8], fixture: bool) -> Result<Value> {
+    let err = "invalid_output";
+    let stats: Value = serde_json::from_slice(stats).map_err(|_| err)?;
+    if stats["version"] != 1 || stats["generator"] != "OrcaSlicer 2.5.3" ||
+        stats["units"]["time"] != "s" || stats["units"]["weight"] != "g" ||
+        stats["summary"]["layer_count"].as_u64().unwrap_or(0) == 0 ||
+        ["time", "weight"].iter().any(|key| {
+            !stats["summary"][*key].as_f64().is_some_and(|n| n.is_finite() && n > 0.)
+        }) ||
+        (fixture && stats["summary"]["layer_count"] != 30) {
+        return Err(err);
+    }
+    Ok(stats)
+}
+
+pub fn report(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> Result<Vec<u8>> {
+    let err = "invalid_output";
+    let files = archive::unpack(package, MAX_OUTPUT * 3).map_err(|_| err)?;
+    let modified = project == REINFORCED;
+    let fixture = modified || project == BASELINE;
+    placement(files.get("3d/3dmodel.model").ok_or(err)?, modified, fixture)?;
+    if files.keys().filter(|s| s.ends_with(".gcode") || s.ends_with(".bgcode")).count() != 1 {
+        return Err(err);
+    }
+    let gcode = files.get("metadata/plate_1.gcode").ok_or(err)?;
+    if gcode != sidecar { return Err(err); }
+    let stats = files.get("metadata/plate_1.statistics.json").ok_or(err)?;
+    let stats = statistics(stats, fixture)?;
+    let text = from_utf8(gcode).map_err(|_| err)?;
+    let moves = text.lines().filter(|line| {
+        let line = line.split(';').next().unwrap_or("");
+        line.starts_with("G1 ") && line.contains(" E") && (line.contains(" X") || line.contains(" Y"))
+    }).count();
+    if moves == 0 || text.as_bytes().contains(&0) { return Err(err); }
+    let settings = files.get("metadata/project_settings.config").ok_or(err)?;
+    let config: Value = serde_json::from_slice(settings).map_err(|_| err)?;
+    if config["inherits_group"] != json!([PRESETS[0].1, PRESETS[2].1, PRESETS[1].1]) ||
+        config["printer_settings_id"] != "Orca Worker machine" ||
+        config["print_settings_id"] != "Orca Worker process" ||
+        config["filament_settings_id"] != json!(["Orca Worker filament"]) ||
+        config["printer_model"] != "Bambu Lab A1 mini" || config["gcode_flavor"] != "marlin" ||
+        config["post_process"] != json!([]) || config["filament_type"] != json!(["PLA"]) ||
+        config["sparse_infill_density"] != "15%" ||
+        config["nozzle_diameter"] != json!(["0.4"]) || config["layer_height"] != "0.2" {
+        return Err("profile_mismatch");
+    }
+    let model = files.get("metadata/model_settings.config").ok_or(err)?;
+    let xml = roxmltree::Document::parse(from_utf8(model).map_err(|_| err)?).map_err(|_| err)?;
+    for (tag, count) in [("plate", 1), ("object", 1), ("model_instance", 1)] {
+        if xml.descendants().filter(|n| n.has_tag_name(tag)).count() != count { return Err(err); }
+    }
+    let modifiers: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("part") &&
+        n.attribute("subtype") == Some("modifier_part")).collect();
+    if xml.descendants().filter(|n| n.has_tag_name("part")).count() != 1 + usize::from(modified) ||
+        modifiers.len() != usize::from(modified) ||
+        modified && !modifiers[0].children().any(|n| n.attribute("key") == Some("sparse_infill_density") &&
+                                                     n.attribute("value") == Some("80%")) {
+        return Err("modifier_mismatch");
+    }
+    Ok(json!({
+        "v":1,"plate":1,"gcodeSha256":sha256(gcode),"effectiveSettingsSha256":sha256(settings),
+        "elapsedMs":elapsed,"warnings":null,"resources":null,
+        "estimates":{"timeSeconds":stats["summary"]["time"],"weightGrams":stats["summary"]["weight"]},
+        "layers":stats["summary"]["layer_count"],
+        "validation":{"strict":true,"profilesMatch":true,"modifierCount":modifiers.len(),
+                      "fixturePlacementChecked":fixture,
+                      "linearExtrusionCommands":moves}
+    }).to_string().into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_require_positive_numbers_in_seconds_and_grams() {
+        let stats = json!({"version":1,"generator":"OrcaSlicer 2.5.3",
+            "units":{"time":"s","weight":"g"},
+            "summary":{"layer_count":30,"time":744.684,"weight":2.1968}});
+        let check = |s: &Value| statistics(&serde_json::to_vec(s).unwrap(), true);
+        assert_eq!(check(&stats).unwrap(), stats);
+        for field in ["time", "weight"] {
+            let mut bad = stats.clone();
+            bad["summary"].as_object_mut().unwrap().remove(field);
+            assert_eq!(check(&bad), Err("invalid_output"));
+            for value in [Value::Null, json!("1"), json!(true), json!(0), json!(-0.1)] {
+                bad["summary"][field] = value;
+                assert_eq!(check(&bad), Err("invalid_output"));
+            }
+            let mut wrong_units = stats.clone();
+            wrong_units["units"][field] = json!("other");
+            assert_eq!(check(&wrong_units), Err("invalid_output"));
+        }
+    }
+}

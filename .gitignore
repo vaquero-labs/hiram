@@ -1,0 +1,6 @@
+.hiram/
+.orcaworker/
+.env
+/target/
+/dist/
+.DS_Store

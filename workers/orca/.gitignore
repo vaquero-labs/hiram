@@ -1,0 +1,12 @@
+/target/
+/dist/
+/examples/results/
+/examples/projects/
+/benchmarks/local*.json
+/tests/results/
+.env
+/spool/
+
+/.orcaworker/
+/boss.json
+/result/

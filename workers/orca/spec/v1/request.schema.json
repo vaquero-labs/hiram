@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orca Worker v1 control request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "id", "authority", "op", "body"],
+  "properties": {
+    "v": {"const": 1},
+    "id": {"$ref": "#/$defs/id"},
+    "authority": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "op": {"enum": ["capabilities", "put", "submit", "cancel", "lookup", "get", "ack"]},
+    "body": {"type": "object"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "op": {"const": "capabilities"},
+        "body": {"type": "object", "maxProperties": 0}
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "put"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "sha256", "bytes"],
+          "properties": {
+            "kind": {"enum": ["project", "manifest"]},
+            "sha256": {"$ref": "#/$defs/hash"},
+            "bytes": {"type": "integer", "minimum": 1, "maximum": 4194304}
+          },
+          "if": {"properties": {"kind": {"const": "manifest"}}},
+          "then": {"properties": {"bytes": {"type": "integer", "maximum": 65536}}}
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "submit"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "manifestSha256"],
+          "properties": {
+            "key": {"$ref": "#/$defs/id"},
+            "manifestSha256": {"$ref": "#/$defs/hash"},
+            "tags": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+            "metadata": {
+              "type": "object",
+              "maxProperties": 16,
+              "propertyNames": {"$ref": "#/$defs/id"},
+              "additionalProperties": {
+                "type": "string", "minLength": 1, "maxLength": 256,
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+                "description": "The worker also enforces a 256-byte limit after UTF-8 encoding."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "cancel"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "manifestSha256"],
+          "properties": {
+            "key": {"$ref": "#/$defs/id"},
+            "manifestSha256": {"$ref": "#/$defs/hash"}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "lookup"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key"],
+          "properties": {"key": {"$ref": "#/$defs/id"}}
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "get"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "receiptSha256", "role"],
+          "properties": {
+            "key": {"$ref": "#/$defs/id"},
+            "receiptSha256": {"$ref": "#/$defs/hash"},
+            "role": {"enum": ["receipt", "sliced_package", "report"]}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {"const": "ack"},
+        "authority": {"$ref": "#/$defs/id"},
+        "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "receiptSha256"],
+          "properties": {
+            "key": {"$ref": "#/$defs/id"},
+            "receiptSha256": {"$ref": "#/$defs/hash"}
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

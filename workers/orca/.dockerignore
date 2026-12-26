@@ -1,0 +1,10 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!gateway/
+!examples/fixtures/*.3mf
+!examples/source/
+!examples/licenses/
+!benchmarks/results/m3-pro-examples.json

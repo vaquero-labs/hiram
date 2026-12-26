@@ -1,0 +1,62 @@
+{
+  "snapshot": {
+    "authority": "3fbc787ca675e99bbd8d05530b565094",
+    "availability": "retained",
+    "code": "deadline",
+    "execution": 1,
+    "jobId": "824e8d24-a14d-45a5-95e5-533fcf16880e",
+    "key": "load-91",
+    "manifestSha256": "78bc42a22dfc1e03ac9f2387298de9f48385ccffe29d6a86210e30621c68a98b",
+    "metadata": {
+      "part": "lid"
+    },
+    "receiptSha256": "dd8c20267122cbbcfaccf506ba63ad9d7eb1624e49c378428de3e890ef9e45de",
+    "revision": 3,
+    "state": "failed",
+    "tags": [
+      "bench"
+    ]
+  },
+  "events": [
+    {
+      "revision": 1,
+      "prior": "absent",
+      "state": "queued",
+      "reason": "admitted",
+      "at": 1798066180
+    },
+    {
+      "revision": 2,
+      "prior": "queued",
+      "state": "running",
+      "reason": "claimed",
+      "at": 1798066180
+    },
+    {
+      "revision": 3,
+      "prior": "running",
+      "state": "failed",
+      "reason": "deadline",
+      "at": 1798066480
+    }
+  ],
+  "measuredJobsByState": {
+    "failed": 1,
+    "succeeded": 91
+  },
+  "receipt": {
+    "artifacts": [],
+    "authority": "3fbc787ca675e99bbd8d05530b565094",
+    "code": "deadline",
+    "execution": 1,
+    "finishedAt": "2026-12-23T22:54:40Z",
+    "jobId": "824e8d24-a14d-45a5-95e5-533fcf16880e",
+    "key": "load-91",
+    "manifestSha256": "78bc42a22dfc1e03ac9f2387298de9f48385ccffe29d6a86210e30621c68a98b",
+    "packSha256": "d437c77669f6314ce7ef4386097c3932a537cfb3b5d7b7474ca659b7aadc8a05",
+    "profilesSha256": "8ec78b65f09cbb606ec7124976dd31b86e277fdd310d93cd12304a5634900ca0",
+    "state": "failed",
+    "v": 1,
+    "workerSha256": "15e2147a33bd22df6e3545c096fc3ad595ac5f5b67841ccf27de1a1b5f080a12"
+  }
+}

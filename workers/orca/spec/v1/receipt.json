@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "authority": "shop-01",
+  "key": "demo-boss-a",
+  "jobId": "j-712",
+  "manifestSha256": "4f3344bf5729f3c98a0287fddb893cbb738356a0b9f1b1fca216a35b01c126a7",
+  "state": "succeeded",
+  "execution": 1,
+  "code": "ok",
+  "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "packSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "profilesSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "finishedAt": "2026-12-26T12:00:00Z",
+  "artifacts": [
+    {
+      "role": "sliced_package",
+      "sha256": "5bad609cfea402c9bfa92cb9a66001dc5f627b86f2400a16a0c3e99f132feaae",
+      "bytes": 447400
+    },
+    {
+      "role": "report",
+      "sha256": "1a5b647144dcd9598b57cdaf1586158c605f97f36ee2d0940544bd86e9eb2345",
+      "bytes": 529
+    }
+  ]
+}

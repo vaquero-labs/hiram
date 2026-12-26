@@ -1,0 +1,21 @@
+{
+  "effectiveSettingsSha256": "a9cb7c9f9a3031890749d30b5974ac129d7226df8455635b704d558af4e5e20c",
+  "elapsedMs": 261,
+  "estimates": {
+    "timeSeconds": 744.684,
+    "weightGrams": 2.1968
+  },
+  "gcodeSha256": "3ca2684626a937175d0a90734e582524faaf31a93926b960ede3d5d890789454",
+  "layers": 30,
+  "plate": 1,
+  "resources": null,
+  "v": 1,
+  "validation": {
+    "fixturePlacementChecked": true,
+    "linearExtrusionCommands": 5516,
+    "modifierCount": 0,
+    "profilesMatch": true,
+    "strict": true
+  },
+  "warnings": null
+}

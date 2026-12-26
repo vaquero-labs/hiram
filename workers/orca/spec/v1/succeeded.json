@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "call-2",
+  "ok": true,
+  "body": {
+    "authority": "shop-01",
+    "key": "demo-boss-a",
+    "jobId": "j-712",
+    "manifestSha256": "4f3344bf5729f3c98a0287fddb893cbb738356a0b9f1b1fca216a35b01c126a7",
+    "state": "succeeded",
+    "revision": 3,
+    "execution": 1,
+    "code": "ok",
+    "receiptSha256": "b14c6b99ace9cc371c062e6a00f868a78c013275e2609218440c8ed6e2cda606",
+    "availability": "retained"
+  }
+}
