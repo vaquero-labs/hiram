@@ -1,10 +1,23 @@
 # Hiram implementation handoff
 
-Start with **H01**, then deliver **H02** as the first runnable Hiram release. [Section 13 of the PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md#13-hiram-durable-manufacturing-workers) defines the naming map, migration sequence and acceptance tests. The [full plan](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) also covers the consuming application. H01–H04 belong here. C01–C30 belong in Faenor Core.
+[Section 13 of the PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md#13-hiram-durable-manufacturing-workers) defines the naming map, migration sequence and acceptance tests. The [full plan](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) also covers the consuming application. H01–H04 belong here. C01–C30 belong in Faenor Core.
 
 H01 and H02 are implemented. The [CAM preview](workers/cam/README.md)
 covers the NIST examples for H03. See [the benchmark](benchmarks/README.md)
 for separate FDM, CAM analysis and mixed measurements. H04 is pending.
+
+The [v0.0.1-beta executable](docs/releases/v0.0.1-beta.md) includes both
+workers. Use `hiram orca install` to publish the `hiram-orca` compatibility
+name for Core. It shares a single executable with `hiram`. Each process
+retains its own home and pins. The source checkout still supports
+standalone worker builds for integration tests.
+
+To stage this release on Apple silicon, run
+`sh scripts/stage-release.sh NEW_DIR` in a clean checkout with the pinned
+Rust toolchain, native tools and Python 3.9+. The script builds from
+the committed source archive, runs the [engine checks](scripts/verify-release.py)
+and writes the assets and checksums to a new directory. Supply
+`--image FILE` and `--cam-dir DIR` for locally cached engine archives.
 
 ## Baseline
 

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 984 251" role="img" aria-labelledby="title desc">
+<title id="title">Hiram job throughput and latency</title>
+<desc id="desc">FDM slicing completed 91.91 jobs per minute. 48 of 48 jobs verified after restart. CAM analysis completed 38.77 jobs per minute. 48 of 48 jobs verified after restart. Mixed 50/50 completed 79.70 jobs per minute. 48 of 48 jobs verified after restart.</desc>
+<style>
+          text {font: 17px system-ui, sans-serif; font-variant-numeric:tabular-nums; fill:#192a30}
+          .head text {font-weight:600; font-size:16px}
+          .bold {font-weight:650}
+          .tick {font-size:14px; fill:#475666}
+          .paper {fill:#f8fafb} .grid {stroke:#d5dfe5}
+          .fdm {fill:#096b61} .cam {fill:#a44014} .mixed {fill:#4e5999}
+          @media (prefers-color-scheme:dark) {
+            text {fill:#f0f5f8} .tick {fill:#c1cdd9}
+            .paper {fill:#121920} .grid {stroke:#354250}
+            .fdm {fill:#6dd9c6} .cam {fill:#ffb088} .mixed {fill:#acb8ff}
+          }
+        </style>
+<rect class="paper" width="100%" height="100%"/>
+<g class="head"><text x="24" y="32">Workload</text><text x="180" y="32">Jobs per minute</text>
+<g text-anchor="end"><text x="684" y="32">Median</text><text x="805" y="32">P95</text>
+<text x="958" y="32">After restart</text></g></g>
+<path class="grid" d="M180 48 V213"/>
+<text class="tick" x="180" y="237" text-anchor="middle">0</text>
+<path class="grid" d="M265 48 V213"/>
+<text class="tick" x="265" y="237" text-anchor="middle">25</text>
+<path class="grid" d="M350 48 V213"/>
+<text class="tick" x="350" y="237" text-anchor="middle">50</text>
+<path class="grid" d="M435 48 V213"/>
+<text class="tick" x="435" y="237" text-anchor="middle">75</text>
+<path class="grid" d="M520 48 V213"/>
+<text class="tick" x="520" y="237" text-anchor="middle">100</text>
+<text class="bold" x="24" y="80">FDM slicing</text>
+<rect class="fdm" x="180" y="63" width="312.49" height="22" rx="3"/>
+<text class="bold" x="502.49" y="80">91.91</text>
+<g text-anchor="end"><text x="684" y="80">589 ms</text>
+<text x="805" y="80">867 ms</text>
+<text class="bold" x="958" y="80">48 / 48</text></g>
+<text class="bold" x="24" y="134">CAM analysis</text>
+<rect class="cam" x="180" y="117" width="131.82" height="22" rx="3"/>
+<text class="bold" x="321.82" y="134">38.77</text>
+<g text-anchor="end"><text x="684" y="134">1,368 ms</text>
+<text x="805" y="134">2,385 ms</text>
+<text class="bold" x="958" y="134">48 / 48</text></g>
+<text class="bold" x="24" y="188">Mixed 50/50</text>
+<rect class="mixed" x="180" y="171" width="270.98" height="22" rx="3"/>
+<text class="bold" x="460.98" y="188">79.70</text>
+<g text-anchor="end"><text x="684" y="188">888 ms</text>
+<text x="805" y="188">2,247 ms</text>
+<text class="bold" x="958" y="188">48 / 48</text></g>
+</svg>

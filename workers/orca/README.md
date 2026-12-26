@@ -39,10 +39,10 @@ target/release/hiram-orca demo
 </details>
 
 <details>
-<summary>Use a trusted worker and CLI pair</summary>
+<summary>Use the single Apple silicon executable</summary>
 
 ```sh
-./hiram-orca install --link
+./hiram orca install --link
 ~/.local/bin/hiram-orca demo
 ```
 
@@ -57,11 +57,11 @@ From a checkout, embed the original OrcaSlicer image for the target platform.
 make offline IMAGE=/path/to/original-release-image
 ```
 
-Copy both `hiram` and `hiram-orca` from `target/offline/release/` to a host with the same OS and architecture, then run `./hiram-orca install --link` there.
+Copy `target/offline/release/hiram` to a host with the same OS and architecture. Run `./hiram orca install --link` there. To include CAM on Apple silicon, add `CAM_ASSETS=/path/to/downloads` to the build. Supply the [three pinned archives](../cam/src/assets.rs). Run `./hiram cam install` to extract them. Keep this build private under the [distribution guidelines](../../DISTRIBUTION.md).
 
 Use the original universal DMG on macOS or the Ubuntu 24.04 AppImage for your Linux architecture. The offline build includes the entire image, so allow space for both the larger worker and the extracted engine. Cargo still needs the locked crates at build time. Keep upstream notices with any distribution.
 
-The smaller default build accepts `hiram-orca install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
+The smaller default build accepts `hiram orca install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
 
 OrcaSlicer runs as a separate native process. macOS uses its built-in disk image, bundle and signature tools. Linux needs SQLite, libarchive, libcrypto and the slicer's shared libraries listed in the [Dockerfile](Dockerfile). The AppImage extracts during setup and needs no FUSE mount. No network access is needed to slice.
 
@@ -245,7 +245,7 @@ These checks do not establish print safety.
 
 Drain the queue before changing builds. Back up the data and keep the pinned worker.
 On Apple silicon, `make package` stages a local preview. Verify it with `(cd dist && shasum -a 256 -c SHA256SUMS)`.
-For a local install from that preview, run `sh dist/install.sh --assets dist`. The bootstrap checks both executable digests before invoking its native installer.
+For a local install from that preview, run `sh dist/install.sh --assets dist`. The bootstrap verifies the Hiram executable against the expected SHA-256 before it starts the installer.
 Before publication, follow the [distribution checks](../../DISTRIBUTION.md).
 
 </details>

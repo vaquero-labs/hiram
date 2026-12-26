@@ -5,6 +5,18 @@ It has its own journal, authority, socket and worker process. It runs without
 OrcaSlicer, CamCraft, posts or proprietary feature recognition software.
 The service rejects unlisted STEP digests, drawings and `cam.v1` requests.
 
+## Apple silicon beta
+
+Use the [single Hiram executable](../../README.md#quick-start). Run
+`./hiram cam install` once. It verifies the [three pinned downloads](src/assets.rs)
+and installs Python and OCCT under `~/.hiram/cam/packs/`. For a local copy,
+use `./hiram cam install --from-dir DIR` with all three archives.
+
+Run `./hiram cam demo` to analyze the FTC 09 plate. Open
+`cam-result/preview.glb` in a 3D viewer. See `metrics.json`, `features.json`
+and `face_map.json` in the same directory. Use `./hiram cam doctor` to
+check the installed worker and engine hashes.
+
 ## Run the examples
 
 Use the [workspace toolchain](../../rust-toolchain.toml), SQLite, the
@@ -13,14 +25,18 @@ a matching OCP wheel. From the repository root, use a dedicated environment
 and install the [pinned packages](requirements.txt) from a trusted index.
 
 ```sh
-make build-cam
-python3.12 -m venv .venv-cam
-export HIRAM_CAM_PYTHON="$PWD/.venv-cam/bin/python"
-"$HIRAM_CAM_PYTHON" -m pip install --only-binary=:all: -r workers/cam/requirements.txt
-target/release/hiram cam doctor
+make setup-cam
 make check-cam
+export HIRAM_CAM_PYTHON="$PWD/.venv-cam/bin/python"
+target/release/hiram cam doctor
 python3 -B benchmarks/run.py --mode CAM --jobs 8 --out /tmp/hiram-cam.json
 ```
+
+`make setup-cam` builds the worker and creates `.venv-cam/`. It uses
+`python3.12` by default. To specify the interpreter, use
+`make setup-cam CAM_PYTHON=/path/to/python3.12`. If you already have the
+pinned packages, use `make build-cam` and set `HIRAM_CAM_PYTHON` to your
+environment's Python executable.
 
 The benchmark uses new temporary homes. It selects the local release binary
 and the pack reported by `doctor` for that run. Use a new output path on

@@ -7,3 +7,4 @@
 /.venv-cam/
 __pycache__/
 /benchmarks/local.json
+/benchmarks/local.svg

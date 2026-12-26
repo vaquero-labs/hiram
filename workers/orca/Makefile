@@ -9,13 +9,13 @@ build:
 
 offline:
 	@test -n "$(IMAGE)" || { echo 'Supply IMAGE=/path/to/OrcaSlicer-2.5.3-image' >&2; exit 2; }
-	HIRAM_ORCA_EMBED_IMAGE="$(IMAGE)" cargo build -p hiram -p hiram-orca --release --locked --target-dir ../../target/offline
+	HIRAM_ORCA_EMBED_IMAGE="$(abspath $(IMAGE))" $(if $(CAM_ASSETS),HIRAM_CAM_EMBED_DIR="$(abspath $(CAM_ASSETS))") cargo build -p hiram --release --locked --target-dir ../../target/offline
 
 install: build
-	$(WORKER) install $(if $(IMAGE),--from-file "$(IMAGE)")
+	env -u HIRAM_ORCA_SOURCE_ROOT HIRAM_HOME="$(or $(HIRAM_HOME),$(HIRAM_ORCA_SOURCE_ROOT)/.hiram)" ../../target/release/hiram orca install $(if $(IMAGE),--from-file "$(IMAGE)")
 
 package: build
-	$(WORKER) package $(if $(OUT),"$(OUT)")
+	env -u HIRAM_ORCA_SOURCE_ROOT ../../target/release/hiram orca package $(if $(OUT),"$(OUT)")
 
 perf: build
 	@echo "v0.0.1-beta benchmark. See README.md for repeat runs and failures."

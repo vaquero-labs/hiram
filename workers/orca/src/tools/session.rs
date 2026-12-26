@@ -4,6 +4,7 @@ use crate::{client, journal::Pins, protocol::Reply, sha256};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::os::unix::{fs::symlink, net::UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -44,7 +45,7 @@ impl<'a> Worker<'a> {
 
     pub fn open(&mut self) -> Result<u32> {
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("serve").env("HIRAM_HOME", self.home.parent().unwrap()).stderr(Stdio::null());
+        cmd.arg0("hiram-orca").arg("serve").env("HIRAM_HOME", self.home.parent().unwrap()).stderr(Stdio::null());
         if self.stdio {
             let (parent, child) = UnixStream::pair()?;
             cmd.arg("--stdio").stdin(OwnedFd::from(child.try_clone()?)).stdout(OwnedFd::from(child));

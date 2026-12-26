@@ -256,7 +256,7 @@ fn publish_worker(home: &Path, stage: &Path, binary: &Path, expected: &str) -> R
     Ok(())
 }
 
-pub(super) fn run(default: &Path, args: &[String]) -> Result<()> {
+pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Result<()> {
     let mut source = None;
     let (mut link, mut engine_only) = (false, false);
     let mut args = args.iter();
@@ -337,7 +337,7 @@ pub(super) fn run(default: &Path, args: &[String]) -> Result<()> {
         return Err("Installation changed during preflight".into());
     }
     if !engine_only {
-        publish(&home, &stage.0)?;
+        publish(&home, &stage.0, layout)?;
         for (path, target) in &links {
             fs::create_dir_all(path.parent().unwrap())?;
             if !path.is_symlink() { symlink(target, path)?; }
@@ -361,9 +361,9 @@ pub(super) fn fixtures(home: &Path) -> Result<()> {
 }
 
 // Never search PATH for a companion executable.
-pub(super) fn publish(home: &Path, stage: &Path) -> Result<()> {
+pub(super) fn publish(home: &Path, stage: &Path, layout: super::Layout) -> Result<()> {
     let exe = env::current_exe()?;
-    let cli = exe.with_file_name("hiram");
+    let cli = if layout == super::Layout::Unified { exe.clone() } else { exe.with_file_name("hiram") };
     let bin = home.parent().unwrap().join("bin");
     private_dir(&bin)?;
     fixtures(home)?;
@@ -372,17 +372,26 @@ pub(super) fn publish(home: &Path, stage: &Path) -> Result<()> {
         return Err("Expected a trusted sibling hiram executable".into());
     }
     let candidate = stage.join("hiram");
-    fs::copy(&cli, &candidate)?;
+    if layout == super::Layout::Unified {
+        // Preserve the historical worker path for Core, using one inode for
+        // the executable. An upgrade still goes through the journal fence.
+        publish_worker(home, stage, &exe, &installed_digest(&exe)?)?;
+        fs::hard_link(bin.join("hiram-orca"), &candidate)?;
+    } else {
+        fs::copy(&cli, &candidate)?;
+    }
     if installed_digest(&candidate)? != installed_digest(&cli)? {
         return Err("Hiram CLI SHA-256 mismatch".into());
     }
     fs::set_permissions(&candidate, Permissions::from_mode(0o755))?;
-    publish_worker(home, stage, &exe, &installed_digest(&exe)?)?;
+    if layout == super::Layout::Separate {
+        publish_worker(home, stage, &exe, &installed_digest(&exe)?)?;
+    }
     fs::rename(candidate, target)?;
     Ok(())
 }
 
-pub(super) fn package(args: &[String]) -> Result<()> {
+pub(super) fn package(args: &[String], layout: super::Layout) -> Result<()> {
     if IMAGE.is_some() {
         return Err("Use a build without an embedded engine for packaging".into());
     }
@@ -395,17 +404,19 @@ pub(super) fn package(args: &[String]) -> Result<()> {
         _ => return Err("Usage: package [NEW_DIR]".into()),
     };
     new_dir(dir)?;
-    let binary = dir.join("hiram-orca-darwin-arm64");
-    fs::copy(env::current_exe()?, &binary)?;
     let cli = dir.join("hiram-darwin-arm64");
-    fs::copy(env::current_exe()?.with_file_name("hiram"), &cli)?;
+    let exe = env::current_exe()?;
+    let source = if layout == super::Layout::Unified { exe } else { exe.with_file_name("hiram") };
+    fs::copy(&source, &cli)?;
+    if installed_digest(&source)? != installed_digest(&cli)? {
+        return Err("Package SHA-256 mismatch".into());
+    }
     save(&dir.join("LICENSE"), include_bytes!("../../../../LICENSE"))?;
     save(&dir.join("logo.svg"), include_bytes!("../../../../docs/logo.svg"))?;
     save(&dir.join("DISTRIBUTION.md"), include_bytes!("../../../../DISTRIBUTION.md"))?;
     let script = include_str!("preview.sh")
         .replace("@CLI_DIGEST@", &installed_digest(&cli)?)
-        .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
-        .replace("@DIGEST@", &installed_digest(&binary)?);
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
     save(&dir.join("install.sh"), script)?;
     fs::set_permissions(dir.join("install.sh"), Permissions::from_mode(0o755))?;
     save(&dir.join("NOTICES.txt"), NOTICES)?;

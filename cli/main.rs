@@ -1,55 +1,99 @@
-//! A worker selector with no engine, journal or network dependencies.
+//! One executable, with isolated worker processes and legacy argv[0] aliases.
 use std::{
     env,
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
+const HELP: &str = "Hiram · local manufacturing workers
+
+  hiram orca <command>    Slice approved 3MF plates
+  hiram cam <command>     Analyze approved STEP solids
+  hiram perf              Show verified benchmark results
+  hiram notices           Show license and dependency notices
+
+Use hiram orca --help or hiram cam --help for worker commands.";
+
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    let worker = args.next();
-    let (name, source) = match worker.as_ref().and_then(|s| s.to_str()) {
-        Some("orca") => ("hiram-orca", "HIRAM_ORCA_SOURCE_ROOT"),
-        Some("cam") => ("hiram-cam", "HIRAM_CAM_SOURCE_ROOT"),
+    let mut args = env::args_os();
+    let program = args.next().unwrap_or_default();
+    let alias = Path::new(&program).file_name().and_then(|s| s.to_str());
+    let command = match alias {
+        Some("hiram-orca") => Some("orca".into()),
+        Some("hiram-cam") => Some("cam".into()),
+        _ => args.next(),
+    };
+    let name = match command.as_ref().and_then(|s| s.to_str()) {
+        Some("orca") => "orca",
+        Some("cam") => "cam",
         Some("perf") if args.len() == 0 => {
             print!("{}", include_str!("performance.txt"));
             return ExitCode::SUCCESS;
+        }
+        Some("notices") if args.len() == 0 => {
+            println!("{}\n{}", include_str!("../LICENSE"), include_str!("../DISTRIBUTION.md"));
+            return hiram_orca::cli::entry(vec!["notices".into()], hiram_orca::tools::Layout::Unified);
         }
         Some("--version" | "-V") => {
             println!("hiram {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         _ => {
-            println!("Usage: hiram <orca|cam> [arguments]\n       hiram perf\nEach worker is installed separately.");
-            return if worker.is_none() || worker.is_some_and(|v| v == "-h" || v == "--help") {
+            println!("{HELP}");
+            return if command.is_none() || command.is_some_and(|v| v == "-h" || v == "--help") {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
             };
         }
     };
-    let binary = if let Some(root) = env::var_os(source) {
+
+    // Explicit source overrides preserve checkout pinning. By default run the
+    // linked code even when the user renames the binary or puts files beside it.
+    let (source, other) = if name == "orca" {
+        ("HIRAM_ORCA_SOURCE_ROOT", "HIRAM_CAM_")
+    } else {
+        ("HIRAM_CAM_SOURCE_ROOT", "HIRAM_ORCA_")
+    };
+    let mut argv = Vec::new();
+    for arg in args {
+        let Ok(arg) = arg.into_string() else {
+            eprintln!("Expected UTF-8 arguments");
+            return ExitCode::from(2);
+        };
+        argv.push(arg);
+    }
+    let remove: Vec<_> = env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| k.as_encoded_bytes().starts_with(other.as_bytes()))
+        .collect();
+    if hiram_cam_contract::EMBEDDED && name == "orca" && argv.first().is_some_and(|s| s == "package") {
+        eprintln!("Use a build without an embedded CAM engine for packaging");
+        return ExitCode::FAILURE;
+    }
+    let mut cmd = if let Some(root) = env::var_os(source) {
         let root = PathBuf::from(root);
         if !root.is_absolute() {
             eprintln!("{source} must be absolute");
             return ExitCode::from(2);
         }
-        root.join("target/release").join(name)
+        Command::new(root.join("target/release").join(format!("hiram-{name}")))
+    } else if !remove.is_empty() {
+        // Drop credentials for the other worker before entering the service.
+        let Ok(exe) = env::current_exe() else { return ExitCode::FAILURE };
+        let mut cmd = Command::new(exe);
+        cmd.arg0(format!("hiram-{name}"));
+        cmd
+    } else if name == "orca" {
+        return hiram_orca::cli::entry(argv, hiram_orca::tools::Layout::Unified);
     } else {
-        let Ok(exe) = env::current_exe().and_then(|p| p.canonicalize()) else {
-            return ExitCode::FAILURE;
-        };
-        exe.with_file_name(name)
+        return hiram_cam_contract::cli::entry(argv);
     };
-    let mut command = Command::new(&binary);
-    for (key, _) in env::vars_os() {
-        let other = if name == "hiram-orca" { "HIRAM_CAM_" } else { "HIRAM_ORCA_" };
-        if key.as_encoded_bytes().starts_with(other.as_bytes()) {
-            command.env_remove(key);
-        }
+    for key in remove {
+        cmd.env_remove(key);
     }
-    let err = command.args(args).exec();
-    eprintln!("Cannot start {} ({err})", binary.display());
+    let err = cmd.args(argv).exec();
+    eprintln!("Cannot start {name} ({err})");
     ExitCode::from(127)
 }

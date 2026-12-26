@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::os::unix::process::CommandExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,7 @@ pub(super) fn run(source: &Path, args: &[String]) -> Result<()> {
         // Go through both public CLI boundaries and hash the exact manifest on stdin.
         let exe = std::env::current_exe()?;
         let generated = Command::new(&exe)
+            .arg0("hiram-orca")
             .env("HIRAM_HOME", &sandbox.0)
             .args(["manifest", "--project"])
             .arg(&input)
@@ -197,6 +199,7 @@ pub(super) fn run(source: &Path, args: &[String]) -> Result<()> {
         let path = home.join(format!("{name}.json"));
         save(&path, &manifest)?;
         let output = Command::new(exe)
+            .arg0("hiram-orca")
             .env("HIRAM_HOME", &sandbox.0)
             .args(["run", "--project"])
             .arg(input)

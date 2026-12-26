@@ -29,8 +29,8 @@ install_hiram() {
     tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/source"
     (
         cd "$work/source"
-        cargo build -p hiram -p hiram-orca --locked --release --target-dir target
-        target/release/hiram-orca install --link
+        cargo build -p hiram --locked --release --target-dir target
+        target/release/hiram orca install --link
     )
     printf 'Installed. Run %s/.local/bin/hiram orca doctor\n' "$HOME"
 }

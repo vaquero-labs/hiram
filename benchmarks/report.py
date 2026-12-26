@@ -1,7 +1,8 @@
-"""Verify recorded samples, then render the offline summary and mixed timeline."""
+"""Verify job timings and build the README, CLI summary and benchmark graphs."""
 import argparse
 from collections import Counter
 import json
+from math import ceil
 from pathlib import Path
 
 from run import ROOT, check, descriptor, digest, summarize
@@ -58,18 +59,74 @@ def terminal(runs):
     return "\n".join(lines) + "\n"
 
 
+def performance(runs):
+    """Plot verified batches on the same zero-based throughput scale."""
+    peak = max(s["jobsPerMinute"] for s in runs.values())
+    step = max(1, ceil(peak / 20)) * 5
+    height = 89 + 54 * len(runs)
+    desc = " ".join(f'{LABEL[k]} completed {s["jobsPerMinute"]:.2f} jobs per minute. '
+                    f'{s["verifiedAfterRestart"]} of {s["jobs"]} jobs verified after restart.'
+                    for k, s in runs.items())
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 984 {height}" '
+        'role="img" aria-labelledby="title desc">',
+        '<title id="title">Hiram job throughput and latency</title>',
+        f'<desc id="desc">{desc}</desc>',
+        '''<style>
+          text {font: 17px system-ui, sans-serif; font-variant-numeric:tabular-nums; fill:#192a30}
+          .head text {font-weight:600; font-size:16px}
+          .bold {font-weight:650}
+          .tick {font-size:14px; fill:#475666}
+          .paper {fill:#f8fafb} .grid {stroke:#d5dfe5}
+          .fdm {fill:#096b61} .cam {fill:#a44014} .mixed {fill:#4e5999}
+          @media (prefers-color-scheme:dark) {
+            text {fill:#f0f5f8} .tick {fill:#c1cdd9}
+            .paper {fill:#121920} .grid {stroke:#354250}
+            .fdm {fill:#6dd9c6} .cam {fill:#ffb088} .mixed {fill:#acb8ff}
+          }
+        </style>''',
+        '<rect class="paper" width="100%" height="100%"/>',
+        '<g class="head"><text x="24" y="32">Workload</text><text x="180" y="32">Jobs per minute</text>',
+        '<g text-anchor="end"><text x="684" y="32">Median</text><text x="805" y="32">P95</text>',
+        '<text x="958" y="32">After restart</text></g></g>',
+    ]
+    for i in range(5):
+        x = 180 + i*85
+        lines.append(f'<path class="grid" d="M{x} 48 V{height-38}"/>')
+        lines.append(f'<text class="tick" x="{x}" y="{height-14}" text-anchor="middle">{step*i}</text>')
+    for i, (mode, s) in enumerate(runs.items()):
+        y = 80 + i*54
+        width = s["jobsPerMinute"] / step * 85
+        lines += [
+            f'<text class="bold" x="24" y="{y}">{LABEL[mode]}</text>',
+            f'<rect class="{mode.lower()}" x="180" y="{y-17}" width="{width:.2f}" height="22" rx="3"/>',
+            f'<text class="bold" x="{190+width:.2f}" y="{y}">{s["jobsPerMinute"]:.2f}</text>',
+            f'<g text-anchor="end"><text x="684" y="{y}">{s["p50Ms"]:,.0f} ms</text>',
+            f'<text x="805" y="{y}">{s["p95Ms"]:,.0f} ms</text>',
+            f'<text class="bold" x="958" y="{y}">{s["verifiedAfterRestart"]} / {s["jobs"]}</text></g>',
+        ]
+    return "\n".join(lines + ["</svg>", ""])
+
+
+def overview(runs, image="benchmarks/performance.svg", link="benchmarks/README.md"):
+    rates = ", ".join(f'{label} {runs[k]["jobsPerMinute"]:.2f}' for k, label in LABEL.items())
+    return f"[![Jobs per minute — {rates}]({image})]({link})"
+
+
 def table(runs):
     lines = ["| Workload | Jobs | Wall time | Jobs/min | Median | p95 |",
              "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for name, label in LABEL.items():
-        s = runs[name]
+    for name, s in runs.items():
+        label = LABEL[name]
         lines.append(f'| {label} | {s["jobs"]} | {s["wallSeconds"]:.2f} s | **{s["jobsPerMinute"]:.2f}**'
                      f' | {s["p50Ms"]:,.0f} ms | {s["p95Ms"]:,.0f} ms |')
     return "\n".join(lines)
 
 
 def details(runs):
-    lines = [table(runs), "", "### Mixed workload", "",
+    lines = [overview(runs, "performance.svg", "results/m3-pro.json"), "",
+             "<details>", "<summary>View job counts, duration and latency</summary>", "",
+             table(runs), "", "</details>", "", "### Mixed workload", "",
              "![Elapsed time of each job on the two workers](mixed.svg)", "",
              "| Worker | Jobs | Active span | Median | p95 |", "| --- | ---: | ---: | ---: | ---: |"]
     for name in ("FDM", "CAM"):
@@ -125,18 +182,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--show", type=Path, help="print the workload table from a local JSON run")
+    parser.add_argument("--graph", type=Path, help="write a new SVG for the run given to --show")
     args = parser.parse_args()
+    if args.graph and not args.show:
+        parser.error("--graph requires --show")
     if args.show:
         report = json.loads(args.show.read_text())
-        for name, run in report["runs"].items():
-            print(name, summarize(run["samples"]))
+        runs = report["runs"]
+        for name, run in runs.items():
+            check(summarize(run["samples"]).items() <= run.items(), name)
+        print(table(runs))
+        if args.graph:
+            with args.graph.open("x") as graph:
+                graph.write(performance(runs))
         return
     report = json.loads((HERE / "results/m3-pro.json").read_text())
     validate(report)
     runs = report["runs"]
     update(ROOT / "cli/performance.txt", terminal(runs), args.check)
+    update(HERE / "performance.svg", performance(runs), args.check)
     update(HERE / "mixed.svg", timeline(runs["Mixed"]), args.check)
-    for folder, output in [(ROOT, table), (HERE, details)]:
+    for folder, output in [(ROOT, overview), (HERE, details)]:
         path = folder / "README.md"
         start, end = "<!-- benchmark -->", "<!-- /benchmark -->"
         before, body = path.read_text().split(start)

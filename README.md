@@ -1,78 +1,84 @@
-<img src="docs/logo.svg" width="72" height="72" alt="Hiram">
+# <img src="docs/logo.svg" alt="" width="32"> [Hiram](https://hiram.sh/)
 
-# [Hiram](https://hiram.sh/)
+**One executable runs two local manufacturing workers.** Each worker runs in its own process and saves its queue and results in a separate SQLite database.
 
-Hiram runs durable manufacturing jobs on a local worker. Submit a job with
-a stable key, look it up after a restart, verify the returned files and
-acknowledge the receipt. Workers never start machines or approve production.
+- [**FDM**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
+- [**CAM preview**](workers/cam/README.md) measures [four NIST STEP models](workers/cam/examples/README.md) and creates a 3D preview with a face map.
 
-| Worker | Available here |
-| --- | --- |
-| [Hiram Orca](workers/orca/README.md) | Slice approved 3MF plates with OrcaSlicer 2.5.3. Faenor lists this integration as **Hiram FDM**. |
-| [Hiram CAM](workers/cam/README.md) | Analyze four public STEP models with OCCT. Return solid measurements, surface evidence and a 3D preview with a face map. Programming remains disabled. |
+[Get the Apple silicon beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) · [Quick start](#quick-start) · [API](#api-compatibility)
 
-## Performance
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/stack-dark.png">
+  <img src="docs/stack.png" width="984" alt="A local client sends 3MF jobs to hiram orca and STEP jobs to hiram cam. Each worker has its own journal. OrcaSlicer slices plates. Python and OCCT analyze solids.">
+</picture>
 
-On an Apple M3 Pro with 18 GiB of memory, all **144 jobs** completed and
-their results verified again after restart. Each worker had one slot.
-The mixed batch ran 24 slices and 24 STEP analyses across both workers.
+## Benchmarks
 
 <!-- benchmark -->
-| Workload | Jobs | Wall time | Jobs/min | Median | p95 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| FDM slicing | 48 | 31.34 s | **91.91** | 589 ms | 867 ms |
-| CAM analysis | 48 | 74.28 s | **38.77** | 1,368 ms | 2,385 ms |
-| Mixed 50/50 | 48 | 36.13 s | **79.70** | 888 ms | 2,247 ms |
+[![Jobs per minute — FDM slicing 91.91, CAM analysis 38.77, Mixed 50/50 79.70](benchmarks/performance.svg)](benchmarks/README.md)
 <!-- /benchmark -->
 
-Job time runs from upload through verification and acknowledgement.
-CAM measures geometry analysis. Physical print and cutting times are
-outside the benchmark. See the [abstract, mixed timeline and per-part
-results](benchmarks/README.md), [NIST STEP sources](workers/cam/examples/README.md)
-and [raw measurements](benchmarks/results/m3-pro.json).
-Use `make perf` or `hiram perf` to read the summary offline.
+An Apple M3 Pro with 18 GiB of memory ran 48 jobs per test. The mixed test started 24 jobs on each worker at the same time.
 
-## Build and test
+Timing starts at upload and ends when the client acknowledges the verified result. **All 144 results passed verification again after restart.** These times exclude printing and machining.
 
-Use the [pinned Rust toolchain](rust-toolchain.toml), Go 1.24 or later, Python 3.9+ and
-the [native prerequisites](workers/orca/README.md#get-started). The checks run
-without an installed slicer or CAM engine.
+[Method and results by part](benchmarks/README.md) · [Raw data](benchmarks/results/m3-pro.json) · [Offline diagram](docs/stack.html)
+
+## Quick start
+
+**macOS on Apple silicon** · Start in an empty directory. If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
 
 ```sh
-make check
-make build
-target/release/hiram orca --help
+base=https://github.com/vaquero-labs/hiram/releases/download/v0.0.1-beta
+curl -fLO "$base/hiram-darwin-arm64" &&
+curl -fLO "$base/SHA256SUMS" &&
+grep '  hiram-darwin-arm64$' SHA256SUMS | shasum -a 256 -c - &&
+chmod 755 hiram-darwin-arm64 && mv hiram-darwin-arm64 hiram &&
+./hiram --version
 ```
 
-## Install Hiram Orca
+The beta has an ad hoc signature. It has no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
 
-For a new home, run the following from the checkout. The installer verifies
-the selected OrcaSlicer release. For an offline install, add
-`--from-file /absolute/path/to/image` to the first command.
+Install each engine once, before its first job. Hiram checks the downloads against pinned SHA-256 hashes and stores the engines in `~/.hiram`. You can use either worker independently.
 
 ```sh
-target/release/hiram-orca install --link
-~/.local/bin/hiram orca doctor
-~/.local/bin/hiram orca demo --out result
+# Slice a 3MF plate into result/
+./hiram orca install --engine-only
+./hiram orca demo
+
+# Analyze a NIST plate and write a 3D preview to cam-result/
+./hiram cam install
+./hiram cam demo
 ```
 
-The installed default is `~/.hiram`. Set an absolute `HIRAM_HOME` to change
-it. For a checkout-local install use `export HIRAM_ORCA_SOURCE_ROOT="$PWD"`
-and `make install`. The CLI selects the release build in that workspace
-and defaults to its `.hiram` directory. The worker keeps its engine, fixtures,
-private queue and socket in `$HIRAM_HOME/orca/`.
+Use `--out NEW_DIR` to repeat a demo. Run `./hiram perf` to see the saved measurements. Neither worker starts machines or generates CNC programs.
 
-**Upgrading an existing worker?** [Migrate the stopped home](docs/migration.md)
-before starting Hiram. The tool verifies the old journal and preserves a
-rollback copy. See the [operator guide](workers/orca/README.md) for the
-service, HTTP gateway and slicing checks.
+### Build from source
 
-## Contracts and development
+Install [rustup](https://rustup.rs/) and the [native libraries for your system](workers/orca/README.md#get-started).
 
-- [Shared v1 vectors](spec/v1/README.md) and [Orca wire protocol](workers/orca/spec/v1/README.md)
-- [Implementation handoff](HANDOFF.md) and [CNC and durable worker PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md)
-- [AGPL-3.0-only](LICENSE) for Hiram code and [third-party terms and release checks](DISTRIBUTION.md)
+```sh
+git clone https://github.com/vaquero-labs/hiram.git
+cd hiram
+export HIRAM_HOME="$PWD/.hiram"
+cargo build --release --locked -p hiram
+target/release/hiram --version
+```
 
-The [initial import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca)
-preserves the 66 files of OrcaWorker revision
-`1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb`.
+Use `target/release/hiram` in the commands above. On Linux, use [Python 3.12 and the CAM environment](workers/cam/README.md#run-the-examples).
+
+| Command | Purpose |
+| --- | --- |
+| `make install` | Install OrcaSlicer for FDM tests. Use `IMAGE=/absolute/path/to/image` for a local copy. |
+| `make setup-cam` | Install the pinned OCCT bindings in `.venv-cam/` with Python 3.12. |
+| `make check-cam` | Test four NIST models and recovery. Requires the CAM environment. |
+| `make check` | Test both worker contracts and verify the saved graph. Requires Go 1.24+ and Python 3.9+. |
+| `make bench` | Run all three workloads with both workers. Save [JSON and SVG results](benchmarks/README.md#reproduce) in `benchmarks/`. |
+
+## API compatibility
+
+Both workers use the [v1 job protocol](spec/v1/README.md) over standard input and output or a Unix socket. Send a job to the worker that supports its type. Use its key to retrieve the result after a restart.
+
+Hiram does not export a C ABI. A C application can use the [message format](workers/orca/spec/v1/README.md) to communicate with either worker. The executable also recognizes the legacy command names `hiram-orca` and `hiram-cam`.
+
+[Handoff](HANDOFF.md) · [Design](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) · [OrcaWorker import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca) · [AGPL-3.0-only](LICENSE) · [Third-party terms](DISTRIBUTION.md)

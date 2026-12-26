@@ -15,7 +15,19 @@ impl Temp {
         assert!(!dir.exists());
         Temp(dir)
     }
-    fn open(&self) -> Journal { Journal::open(&self.0, 1).unwrap() }
+    fn open(&self) -> Journal {
+        // Other tests spawn children concurrently. A close-on-exec descriptor
+        // can still hold the previous lock briefly between fork and exec.
+        // Keep live-writer exclusion assertions on Journal::open directly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match Journal::open(&self.0, 1) {
+                Err("spool_locked") if std::time::Instant::now() < deadline =>
+                    std::thread::sleep(std::time::Duration::from_millis(5)),
+                result => return result.unwrap(),
+            }
+        }
+    }
 }
 impl Drop for Temp {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }

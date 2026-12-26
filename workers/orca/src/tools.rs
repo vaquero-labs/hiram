@@ -30,12 +30,19 @@ pub const HELP: &str = "  install [--from-file IMAGE] [--link | --engine-only]
   bench --show FILE | perf    Summarize a report or the embedded baseline
   notices                     Print model and dependency notices";
 
-pub fn command(home: &Path, args: &[String]) -> Option<Result<()>> {
+/// The standalone worker still pairs with a sibling CLI in older deployments.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Layout {
+    Separate,
+    Unified,
+}
+
+pub fn command(home: &Path, args: &[String], layout: Layout) -> Option<Result<()>> {
     let (cmd, args) = args.split_first()?;
     Some(match cmd.as_str() {
-        "migrate" => migrate::run(home, args),
-        "install" => install::run(home, args),
-        "package" => install::package(args),
+        "migrate" => migrate::run(home, args, layout),
+        "install" => install::run(home, args, layout),
+        "package" => install::package(args, layout),
         "prepare" => models::prepare(args),
         "fixtures" => models::fixtures(args),
         "prove" => proof::run(home, args),

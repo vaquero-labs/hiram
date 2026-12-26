@@ -288,7 +288,7 @@ fn verify(home: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(home: &Path, args: &[String]) -> Result<()> {
+pub(super) fn run(home: &Path, args: &[String], layout: super::Layout) -> Result<()> {
     let usage = "migrate --from ABSOLUTE_HOME [--dry-run | --apply | --rollback]";
     let mode = match args {
         [flag, _] if flag == "--from" => "--dry-run",
@@ -437,7 +437,7 @@ pub(super) fn run(home: &Path, args: &[String]) -> Result<()> {
         fs::rename(stage, &target)?;
         sync(&root)?;
     }
-    install::publish(&target, &scratch.0)?;
+    install::publish(&target, &scratch.0, layout)?;
     verify(&target, &plan)?;
     let tmp = scratch.0.join("ready");
     save(&tmp, &plan.authority)?;

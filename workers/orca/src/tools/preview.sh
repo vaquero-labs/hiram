@@ -30,8 +30,7 @@ install_worker() {
         chmod 700 "$work/$1"
     }
     fetch hiram '@CLI_DIGEST@'
-    fetch hiram-orca '@DIGEST@'
     if [ -n "$image" ]; then set -- --from-file "$image"; fi
-    "$work/hiram-orca" install --link "$@"
+    "$work/hiram" orca install --link "$@"
 }
 install_worker "$@"

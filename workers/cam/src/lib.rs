@@ -1,4 +1,4 @@
-//! Typed v1 contract only. Nothing here advertises an installed CAM capability.
+//! Typed v1 contracts and the NIST analysis service.
 use hiram_runtime::{Result, protocol::*};
 use serde::{Deserialize, Serialize};
 
@@ -182,3 +182,7 @@ struct Receipt<'a> {
     #[serde(borrow)]
     artifacts: Vec<&'a serde_json::value::RawValue>,
 }
+
+pub mod cli;
+
+pub const EMBEDDED: bool = cfg!(embedded_cam);

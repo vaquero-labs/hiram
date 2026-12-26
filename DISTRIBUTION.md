@@ -14,7 +14,8 @@ This repository makes no separate proprietary license grant.
 
 ## What goes in a build
 
-- The normal binaries contain no OrcaSlicer engine. Keep both
+- The standard beta links the CLI and both worker adapters into one executable.
+  The engines are provisioned separately. Keep both
   [example notices](workers/orca/examples/licenses/) with the models.
   The native preview includes those notices, the project license and the
   [locked Rust dependency notices](THIRD_PARTY_NOTICES.txt). Update the
@@ -27,7 +28,10 @@ This repository makes no separate proprietary license grant.
   Do not bundle proprietary networking plugins.
 - The [CAM examples](workers/cam/examples/README.md) preserve the original
   NIST STEP files under [NIST's published terms](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0).
-  Hiram ships its own analysis adapter. Users separately install the
+  Hiram's CAM demo embeds the unmodified NIST FTC 09 plate. On Apple
+  silicon, `hiram cam install` downloads a [standalone CPython build](https://github.com/astral-sh/python-build-standalone/releases/tag/20261110)
+  and two wheels into a private installation. The [archive URLs and hashes](workers/cam/src/assets.rs)
+  pin all three downloads. Users can also supply their own environment with the
   [OCP bindings](https://pypi.org/project/cadquery-ocp-novtk/8.0.1.2.0/)
   (Apache-2.0) and their native dependencies. The tested wheel uses
   [Open CASCADE Technology 8.0.1](https://github.com/Open-Cascade-SAS/OCCT/tree/V8_0_1),
@@ -48,4 +52,10 @@ Pair every binary with the complete corresponding source, including exact
 build and installation scripts. Verify signatures and checksums on a clean
 host. Review the native dependency inventory, upstream source obligations
 and any extra terms for bundled files. Keep private keys, journals and
-engine downloads outside the source archive. A local preview is unsigned.
+engine downloads outside the source archive. The Apple silicon beta uses an ad hoc
+signature. It has no Developer ID signature or Apple notarization.
+
+Keep builds made with `HIRAM_ORCA_EMBED_IMAGE` or `HIRAM_CAM_EMBED_DIR`
+private pending redistribution review. Publishing those builds requires
+checking all native libraries, presets, plugins and source obligations.
+The release package excludes these archives.

@@ -4,11 +4,15 @@ version = 4
 
 [[package]]
 name = "hiram"
-version = "0.1.0"
+version = "0.0.1-beta"
+dependencies = [
+ "hiram-cam",
+ "hiram-orca",
+]
 
 [[package]]
 name = "hiram-cam"
-version = "0.1.0"
+version = "0.0.1-beta"
 dependencies = [
  "hiram-runtime",
  "serde",
@@ -17,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-conformance"
-version = "0.1.0"
+version = "0.0.1-beta"
 dependencies = [
  "hiram-cam",
  "hiram-orca",
@@ -27,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-orca"
-version = "0.1.0"
+version = "0.0.1-beta"
 dependencies = [
  "hiram-runtime",
  "libc",
@@ -38,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-runtime"
-version = "0.1.0"
+version = "0.0.1-beta"
 dependencies = [
  "libc",
  "memmap2",

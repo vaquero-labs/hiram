@@ -11,11 +11,18 @@ execution slot. All 144 timed jobs completed once. The client retrieved
 their artifacts again and repeated each acknowledgement after restart.
 
 <!-- benchmark -->
+[![Jobs per minute — FDM slicing 91.91, CAM analysis 38.77, Mixed 50/50 79.70](performance.svg)](results/m3-pro.json)
+
+<details>
+<summary>View job counts, duration and latency</summary>
+
 | Workload | Jobs | Wall time | Jobs/min | Median | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FDM slicing | 48 | 31.34 s | **91.91** | 589 ms | 867 ms |
 | CAM analysis | 48 | 74.28 s | **38.77** | 1,368 ms | 2,385 ms |
 | Mixed 50/50 | 48 | 36.13 s | **79.70** | 888 ms | 2,247 ms |
+
+</details>
 
 ### Mixed workload
 
@@ -99,22 +106,44 @@ different scope.
 
 ## Reproduce
 
-Use the [Orca installer](../README.md#install-hiram-orca) and the
-[CAM environment](../workers/cam/README.md#run-the-examples) for the full
-suite. Point `HIRAM_HOME` at the installed home and `HIRAM_CAM_PYTHON` at
-the absolute path to the virtual environment interpreter. The runner
-references the installed Orca launcher and pack. It never opens your
-existing queue. Choose an unused output path.
+From the [source checkout](../README.md#build-from-source), run `make install` and
+`make setup-cam`. Then run these commands from the repository root.
 
 ```sh
 make perf
-make bench JOBS=48 OUT=benchmarks/local.json
-python3 -B benchmarks/report.py --show benchmarks/local.json
+make bench
 ```
 
-For a single workload, build its worker with `make build` or `make build-cam`.
-Run `python3 -B benchmarks/run.py --mode CAM --jobs 8 --out /tmp/analysis.json`
-or select `FDM` or `Mixed`. A multiple of eight keeps every part equally
-represented within its worker. Use `python3 -B benchmarks/report.py --check`
-to verify the committed summary, timeline, inputs and sample statistics
-offline. Rebuild those displays with `python3 -B benchmarks/report.py`.
+`make perf` prints the saved measurements. `make bench` verifies 48 jobs
+per workload and saves `benchmarks/local.json` and `benchmarks/local.svg`.
+For a shorter test, use `make bench JOBS=8 OUT=benchmarks/smoke.json`.
+Use a new output name for each run to keep the previous results.
+
+To use an existing installation, set `HIRAM_HOME` to its absolute path.
+By default, Make uses the Orca installation in `.hiram/` in this checkout
+if available, then `~/.hiram/`. Set `HIRAM_CAM_PYTHON` to use a Python
+environment other than `.venv-cam/`. The runner uses the installed Orca
+launcher and pack. It creates separate temporary queues.
+
+### Test one worker
+
+Build the worker with `make build` or `make build-cam`. Set the paths
+explicitly when calling the Python runner directly. For example, test
+CAM alone with the environment from `make setup-cam`.
+
+```sh
+export HIRAM_CAM_PYTHON="$PWD/.venv-cam/bin/python"
+python3 -B benchmarks/run.py --mode CAM --jobs 8 --out /tmp/analysis.json
+python3 -B benchmarks/report.py --show /tmp/analysis.json --graph /tmp/analysis.svg
+```
+
+Use `--mode FDM` or `--mode Mixed` for the other workloads. Set
+`HIRAM_HOME="$PWD/.hiram"` in the environment to use the checkout's
+Orca installation. A multiple of eight gives each part the same number of
+runs within its worker.
+
+### Verify the published results
+
+Run `python3 -B benchmarks/report.py --check` to check the sample statistics,
+fixture hashes, summary, graph and timeline offline. Run
+`python3 -B benchmarks/report.py` to regenerate the displays.

@@ -1,9 +1,13 @@
 [package]
 name = "hiram"
-version = "0.1.0"
+version = "0.0.1-beta"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+
+[dependencies]
+hiram-orca = { path = "../workers/orca" }
+hiram-cam = { path = "../workers/cam" }
 
 [[bin]]
 name = "hiram"

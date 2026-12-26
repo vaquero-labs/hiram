@@ -15,3 +15,5 @@ pub mod service;
 pub mod tools;
 
 pub use hiram_runtime::{Result, sha256};
+
+pub mod cli;
