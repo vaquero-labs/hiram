@@ -17,7 +17,7 @@ const PACK: &str = "orca-2.5.3";
 const RELEASE: &str = "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.3";
 
 #[cfg(embedded_engine)]
-static IMAGE: Option<&[u8]> = Some(include_bytes!(env!("ORCA_WORKER_EMBED_PATH")));
+static IMAGE: Option<&[u8]> = Some(include_bytes!(env!("HIRAM_ORCA_EMBED_PATH")));
 #[cfg(not(embedded_engine))]
 static IMAGE: Option<&[u8]> = None;
 
@@ -32,13 +32,13 @@ fn has_presets(path: &Path) -> bool {
 }
 
 fn local_cli() -> Result<Option<Local>> {
-    let path = env::var_os("ORCA_WORKER_CLI").map(PathBuf::from);
-    let digest = env::var_os("ORCA_WORKER_CLI_SHA256");
-    let folder = env::var_os("ORCA_WORKER_PROFILES").map(PathBuf::from);
+    let path = env::var_os("HIRAM_ORCA_CLI").map(PathBuf::from);
+    let digest = env::var_os("HIRAM_ORCA_CLI_SHA256");
+    let folder = env::var_os("HIRAM_ORCA_PROFILES").map(PathBuf::from);
     if path.is_none() && digest.is_none() && folder.is_none() {
         return Ok(None);
     }
-    let missing = "Set an absolute ORCA_WORKER_CLI and its trusted ORCA_WORKER_CLI_SHA256";
+    let missing = "Set an absolute HIRAM_ORCA_CLI and its trusted HIRAM_ORCA_CLI_SHA256";
     let cli = path.filter(|p| p.is_absolute()).ok_or(missing)?.canonicalize()?;
     let digest = digest.and_then(|v| v.into_string().ok()).ok_or(missing)?;
     if cli.to_str().is_none_or(|s| s.contains(';')) || cli.metadata()?.permissions().mode() & 0o111 == 0 {
@@ -55,7 +55,7 @@ fn local_cli() -> Result<Option<Local>> {
             .into_iter()
             .find(|p| has_presets(p)),
     }
-    .ok_or("Set ORCA_WORKER_PROFILES to the directory containing the three 2.5.3 presets")?;
+    .ok_or("Set HIRAM_ORCA_PROFILES to the directory containing the three 2.5.3 presets")?;
     Ok(Some(Local { cli, digest, profiles }))
 }
 
@@ -215,12 +215,12 @@ fn verify(home: &Path, local: Option<&Local>, source: Option<&Path>) -> Result<E
             || engine.launcher != local.cli
             || installed_digest(&engine.launcher)? != local.digest
         {
-            return Err("Engine already pinned. Choose a new ORCA_WORKER_HOME to switch engines".into());
+            return Err("Engine already pinned. Choose a new HIRAM_HOME to switch engines".into());
         }
         for (name, path) in PROFILES.iter().zip(&engine.profiles) {
             if installed_digest(path)? != installed_digest(&local.profiles.join(name))? {
                 return Err(
-                    "Profiles already pinned. Choose a new ORCA_WORKER_HOME to switch profiles".into()
+                    "Profiles already pinned. Choose a new HIRAM_HOME to switch profiles".into()
                 );
             }
         }
@@ -233,7 +233,7 @@ fn verify(home: &Path, local: Option<&Local>, source: Option<&Path>) -> Result<E
 }
 
 fn publish_worker(home: &Path, stage: &Path, binary: &Path, expected: &str) -> Result<()> {
-    let target = home.join("bin/orca-worker");
+    let target = home.parent().unwrap().join("bin/hiram-orca");
     if target.is_symlink() {
         return Err("Refusing to replace a worker symlink".into());
     }
@@ -246,10 +246,10 @@ fn publish_worker(home: &Path, stage: &Path, binary: &Path, expected: &str) -> R
     {
         return Err("Drain the queue with the pinned worker before upgrading".into());
     }
-    let candidate = stage.join("orca-worker");
+    let candidate = stage.join("hiram-orca");
     fs::copy(binary, &candidate)?;
     if installed_digest(&candidate)? != expected {
-        return Err("Orca Worker SHA-256 mismatch".into());
+        return Err("Hiram Orca SHA-256 mismatch".into());
     }
     fs::set_permissions(&candidate, Permissions::from_mode(0o755))?;
     fs::rename(candidate, target)?;
@@ -275,27 +275,28 @@ pub(super) fn run(default: &Path, args: &[String]) -> Result<()> {
         return Err("Choose a local CLI or --from-file".into());
     }
     let user = || env::home_dir().ok_or("Missing home directory");
-    let home = if link && env::var_os("ORCA_WORKER_HOME").is_none() {
-        user()?.join(".orcaworker")
-    } else {
-        default.to_owned()
-    };
-    private_dir(&home)?;
-    let home = home.canonicalize()?;
-    let command = if link {
-        let path = user()?.join(".local/bin/orca-worker");
-        if path.is_symlink() {
-            if fs::read_link(&path)? != home.join("bin/orca-worker") {
+    let root = default.parent().ok_or("Missing HIRAM_HOME")?;
+    private_dir(root)?;
+    let _gate = super::migrate::guard(default)?;
+    private_dir(&root.join("bin"))?;
+    private_dir(default)?;
+    let home = default.canonicalize()?;
+    let bin = home.parent().unwrap().join("bin");
+    let mut links = Vec::new();
+    if link {
+        for name in ["hiram", "hiram-orca"] {
+            let path = user()?.join(".local/bin").join(name);
+            if path.is_symlink() {
+                if fs::read_link(&path)? != bin.join(name) {
+                    return Err(format!("Existing command at {}", path.display()).into());
+                }
+            } else if path.try_exists()? {
                 return Err(format!("Existing command at {}", path.display()).into());
             }
-        } else if path.try_exists()? {
-            return Err(format!("Existing command at {}", path.display()).into());
+            links.push((path, bin.join(name)));
         }
-        Some(path)
-    } else {
-        None
-    };
-    for dir in ["data", "bin", "config"] {
+    }
+    for dir in ["data", "bin", "config", "run", "packs"] {
         private_dir(&home.join(dir))?;
     }
     let lock = File::options()
@@ -336,19 +337,55 @@ pub(super) fn run(default: &Path, args: &[String]) -> Result<()> {
         return Err("Installation changed during preflight".into());
     }
     if !engine_only {
-        publish_worker(&home, &stage.0, &env::current_exe()?, &checked.pins.worker_sha256)?;
-        if let Some(command) = &command {
-            fs::create_dir_all(command.parent().unwrap())?;
-            if !command.is_symlink() {
-                symlink(home.join("bin/orca-worker"), command)?;
-            }
+        publish(&home, &stage.0)?;
+        for (path, target) in &links {
+            fs::create_dir_all(path.parent().unwrap())?;
+            if !path.is_symlink() { symlink(target, path)?; }
         }
     }
-    println!("{}", json!({"home":home,"pins":checked.pins,"link":command,"engineOnly":engine_only}));
+    println!("{}", json!({"home":root,"orca":home,"pins":checked.pins,"links":links,"engineOnly":engine_only}));
+    Ok(())
+}
+
+pub(super) fn fixtures(home: &Path) -> Result<()> {
+    let fixtures = home.join("fixtures");
+    private_dir(&fixtures)?;
+    for (name, bytes) in ["baseline.3mf", "reinforced.3mf"].into_iter().zip(crate::project::BUILT_INS) {
+        let path = fixtures.join(name);
+        if path.is_symlink() || (path.try_exists()? && installed_digest(&path)? != crate::sha256(bytes)) {
+            return Err("Existing fixture differs".into());
+        }
+        if !path.exists() { save(&path, bytes)?; }
+    }
+    Ok(())
+}
+
+// Never search PATH for a companion executable.
+pub(super) fn publish(home: &Path, stage: &Path) -> Result<()> {
+    let exe = env::current_exe()?;
+    let cli = exe.with_file_name("hiram");
+    let bin = home.parent().unwrap().join("bin");
+    private_dir(&bin)?;
+    fixtures(home)?;
+    let target = bin.join("hiram");
+    if target.is_symlink() || cli.is_symlink() || !cli.is_file() {
+        return Err("Expected a trusted sibling hiram executable".into());
+    }
+    let candidate = stage.join("hiram");
+    fs::copy(&cli, &candidate)?;
+    if installed_digest(&candidate)? != installed_digest(&cli)? {
+        return Err("Hiram CLI SHA-256 mismatch".into());
+    }
+    fs::set_permissions(&candidate, Permissions::from_mode(0o755))?;
+    publish_worker(home, stage, &exe, &installed_digest(&exe)?)?;
+    fs::rename(candidate, target)?;
     Ok(())
 }
 
 pub(super) fn package(args: &[String]) -> Result<()> {
+    if IMAGE.is_some() {
+        return Err("Use a build without an embedded engine for packaging".into());
+    }
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err("The release preview currently supports Apple silicon".into());
     }
@@ -358,9 +395,15 @@ pub(super) fn package(args: &[String]) -> Result<()> {
         _ => return Err("Usage: package [NEW_DIR]".into()),
     };
     new_dir(dir)?;
-    let binary = dir.join("orca-worker-darwin-arm64");
+    let binary = dir.join("hiram-orca-darwin-arm64");
     fs::copy(env::current_exe()?, &binary)?;
+    let cli = dir.join("hiram-darwin-arm64");
+    fs::copy(env::current_exe()?.with_file_name("hiram"), &cli)?;
+    save(&dir.join("LICENSE"), include_bytes!("../../../../LICENSE"))?;
+    save(&dir.join("logo.svg"), include_bytes!("../../../../docs/logo.svg"))?;
+    save(&dir.join("DISTRIBUTION.md"), include_bytes!("../../../../DISTRIBUTION.md"))?;
     let script = include_str!("preview.sh")
+        .replace("@CLI_DIGEST@", &installed_digest(&cli)?)
         .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
         .replace("@DIGEST@", &installed_digest(&binary)?);
     save(&dir.join("install.sh"), script)?;
@@ -379,12 +422,14 @@ mod tests {
     #[test]
     fn upgrade_requires_matching_bytes_and_a_drained_queue() {
         let home = Scratch::new(&env::temp_dir()).unwrap();
-        let root = home.0.canonicalize().unwrap();
-        let stage = Scratch::new(&root).unwrap();
+        let base = home.0.canonicalize().unwrap();
+        let root = base.join("orca");
+        private_dir(&base.join("bin")).unwrap();
+        let stage = Scratch::new(&base).unwrap();
         for sub in ["data", "bin"] {
             private_dir(&root.join(sub)).unwrap();
         }
-        let target = root.join("bin/orca-worker");
+        let target = base.join("bin/hiram-orca");
         let binary = root.join("build");
         fs::write(&binary, b"original").unwrap();
         let publish = |bytes| publish_worker(&root, &stage.0, &binary, &sha256(bytes));

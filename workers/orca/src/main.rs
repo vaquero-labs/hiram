@@ -1,4 +1,4 @@
-use orca_worker::{Result, client::call, orca::{Config, Engine}, protocol::*, service, sha256, tools};
+use hiram_orca::{Result, client::call, orca::{Config, Engine}, protocol::*, service, sha256, tools};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-const HELP: &str = "Orca Worker • headless slicing for manufacturing automation
+const HELP: &str = "Hiram Orca • headless slicing for manufacturing automation
 
   demo [--out NEW_DIR]       Slice the bundled test part into result/ or NEW_DIR
   slice --project FILE --out NEW_DIR
@@ -20,7 +20,7 @@ const HELP: &str = "Orca Worker • headless slicing for manufacturing automatio
   fetch --key KEY --receipt HASH --role ROLE --out NEW_FILE
   ack --key KEY --receipt HASH
 Use serve for durable jobs. The demo, slice, and run commands are one-shot.
-Set ORCA_WORKER_HOME to change .orcaworker. Set ORCA_AUTHORITY for socket calls.";
+Set an absolute HIRAM_HOME to override ~/.hiram. Set HIRAM_ORCA_AUTHORITY for socket calls.";
 
 fn read(mut input: impl Read, max: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -40,16 +40,26 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn home_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("ORCA_WORKER_HOME") {
-        return std::path::absolute(dir).map_err(|_| "bad_config");
-    }
-    // A symlink on PATH resolves to the managed installation. A development
-    // build still uses the project directory, as does a standalone binary.
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "bad_config")?;
-    if let Some(bin) = exe.parent().filter(|dir| dir.ends_with(".orcaworker/bin")) {
-        return Ok(bin.parent().unwrap().to_owned());
-    }
-    std::path::absolute(".orcaworker").map_err(|_| "bad_config")
+    use std::env;
+    let absolute = |path| {
+        let p = PathBuf::from(path);
+        if !p.is_absolute() { return Err("bad_config"); }
+        Ok(p)
+    };
+    let root = if let Some(home) = env::var_os("HIRAM_HOME") {
+        absolute(home)?
+    } else if let Some(source) = env::var_os("HIRAM_ORCA_SOURCE_ROOT") {
+        absolute(source)?.join(".hiram")
+    } else {
+        let exe = env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "bad_config")?;
+        let bin = exe.parent().ok_or("bad_config")?;
+        if bin.ends_with("bin") && bin.join("hiram").is_file() && bin.join("hiram-orca").is_file() {
+            bin.parent().unwrap().to_owned()
+        } else {
+            env::home_dir().filter(|p| p.is_absolute()).ok_or("bad_config")?.join(".hiram")
+        }
+    };
+    Ok(root.join("orca"))
 }
 
 fn one_shot(home: &Path, input: &[u8], output: &Path, timeout: u64, supplied: bool) -> Result<Value> {
@@ -79,7 +89,7 @@ fn run(home: &Path, args: &[String]) -> Result<Value> {
     }
     let param = |flag: &str| args[1..].chunks_exact(2).find(|pair| pair[0] == flag)
         .map(|pair| pair[1].as_str()).ok_or("bad_arguments");
-    let authority = std::env::var("ORCA_AUTHORITY").ok();
+    let authority = std::env::var("HIRAM_ORCA_AUTHORITY").ok();
     let rpc = |op: &str, body: Value, bytes| call(home, authority.as_deref(), op, body, bytes);
     let key = || param("--key");
     let project = || read(File::open(param("--project")?).map_err(|_| "read_failed")?, MAX_PROJECT);
@@ -108,7 +118,7 @@ fn run(home: &Path, args: &[String]) -> Result<Value> {
             let output = Path::new(param("--out").unwrap_or("result"));
             let file;
             let input: &[u8] = if cmd == "demo" {
-                orca_worker::orca::BASELINE
+                hiram_orca::orca::BASELINE
             } else {
                 file = project()?;
                 &file
@@ -157,7 +167,7 @@ fn run(home: &Path, args: &[String]) -> Result<Value> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--version"] || args == ["-V"] {
-        println!("orca-worker {}", env!("CARGO_PKG_VERSION"));
+        println!("hiram-orca {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
@@ -170,7 +180,7 @@ fn main() -> ExitCode {
                 return match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
-                        eprintln!("orca-worker {} failed ({error})", args[0]);
+                        eprintln!("hiram-orca {} failed ({error})", args[0]);
                         ExitCode::FAILURE
                     }
                 };

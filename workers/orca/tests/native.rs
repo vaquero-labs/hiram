@@ -1,12 +1,12 @@
 //! Exercise the compiled program outside a checkout, with no helper on PATH.
-use orca_worker::sha256;
+use hiram_orca::sha256;
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const EXE: &str = env!("CARGO_BIN_EXE_orca-worker");
+const EXE: &str = env!("CARGO_BIN_EXE_hiram-orca");
 const PRESETS: [&str; 3] = ["BBL.opc", "OrcaFilamentLibrary.opc", "Custom.opc"];
 
 struct Temp(PathBuf);
@@ -45,7 +45,7 @@ impl Temp {
         let cli = bin.join("orca-slicer");
         fs::copy(EXE, &cli).unwrap();
         let mut cmd = self.command();
-        cmd.env("ORCA_WORKER_CLI", &cli).env("ORCA_WORKER_CLI_SHA256", sha256(&fs::read(cli).unwrap()));
+        cmd.env("HIRAM_ORCA_CLI", &cli).env("HIRAM_ORCA_CLI_SHA256", sha256(&fs::read(cli).unwrap()));
         cmd
     }
 }
@@ -71,32 +71,32 @@ fn fails(cmd: &mut Command, msg: &str) {
 #[test]
 fn local_engine_is_pinned_and_does_not_need_environment_at_runtime() {
     let temp = Temp::new();
-    let home = temp.0.join(".orcaworker");
+    let home = temp.0.join(".hiram");
     let cli = temp.0.join("vendor/bin/orca-slicer");
     let mut installer = temp.vendor();
     ok(installer.args(["install", "--link"]));
     ok(temp.command().arg("install"));
-    let link = temp.0.join(".local/bin/orca-worker");
-    assert_eq!(link.canonicalize().unwrap(), home.join("bin/orca-worker"));
-    assert_eq!(home.join("bin/orcaslicer").canonicalize().unwrap(), cli);
-    let pack = home.join("orca-2.5.3");
+    let link = temp.0.join(".local/bin/hiram-orca");
+    assert_eq!(link.canonicalize().unwrap(), home.join("bin/hiram-orca"));
+    assert_eq!(home.join("orca/bin/orcaslicer").canonicalize().unwrap(), cli);
+    let pack = home.join("orca/orca-2.5.3");
     let meta: serde_json::Value = serde_json::from_slice(&fs::read(pack.join("orca.json")).unwrap()).unwrap();
     assert_eq!(meta["external"], true);
     assert!(meta.get("releaseSha256").is_none());
     assert_eq!(pack.read_dir().unwrap().count(), 3);
     ok(Command::new(link).env_clear().current_dir(temp.0.join("vendor")).arg("doctor"));
-    let lock = File::open(home.join("data/worker.lock")).unwrap();
+    let lock = File::open(home.join("orca/data/worker.lock")).unwrap();
     lock.try_lock().unwrap();
     fails(temp.command().arg("install"), "Stop");
     drop(lock);
     let other = temp.0.join("vendor/bin/other");
     fs::copy(&cli, &other).unwrap();
-    fails(installer.env("ORCA_WORKER_CLI", other), "already pinned");
+    fails(installer.env("HIRAM_ORCA_CLI", other), "already pinned");
     fs::write(temp.0.join("vendor/resources/profiles/BBL.opc"), "new").unwrap();
-    fails(installer.env("ORCA_WORKER_CLI", &cli), "Profiles already pinned");
+    fails(installer.env("HIRAM_ORCA_CLI", &cli), "Profiles already pinned");
     fs::write(&cli, b"changed").unwrap();
     fails(temp.command().arg("install"), "invalid_pack");
-    assert_eq!(home.join("bin/orcaslicer").canonicalize().unwrap(), cli);
+    assert_eq!(home.join("orca/bin/orcaslicer").canonicalize().unwrap(), cli);
 }
 
 #[test]
@@ -106,28 +106,28 @@ fn rejects_partial_or_untrusted_inputs_before_publishing() {
     local.arg("install");
     let cli = temp.0.join("vendor/bin/orca-slicer");
     let profiles = temp.0.join("vendor/resources/profiles");
-    fails(temp.command().arg("install").env("ORCA_WORKER_CLI", &cli), "SHA256");
-    fails(temp.command().arg("install").env("ORCA_WORKER_PROFILES", &profiles), "SHA256");
-    fails(temp.command().arg("install").env("ORCA_WORKER_CLI", "relative"), "absolute");
+    fails(temp.command().arg("install").env("HIRAM_ORCA_CLI", &cli), "SHA256");
+    fails(temp.command().arg("install").env("HIRAM_ORCA_PROFILES", &profiles), "SHA256");
+    fails(temp.command().arg("install").env("HIRAM_ORCA_CLI", "relative"), "absolute");
     fails(
         temp.command()
             .arg("install")
-            .env("ORCA_WORKER_CLI", &cli)
-            .env("ORCA_WORKER_CLI_SHA256", "0".repeat(64)),
+            .env("HIRAM_ORCA_CLI", &cli)
+            .env("HIRAM_ORCA_CLI_SHA256", "0".repeat(64)),
         "SHA-256 mismatch",
     );
     let moved = temp.0.join("preset caches");
     fs::rename(profiles, &moved).unwrap();
-    fails(&mut local, "ORCA_WORKER_PROFILES");
-    assert!(!temp.0.join(".orcaworker").exists());
+    fails(&mut local, "HIRAM_ORCA_PROFILES");
+    assert!(!temp.0.join(".hiram").exists());
     let image = temp.0.join("image");
     fs::write(&image, "#!/bin/sh\ntouch unexpected_execution\n").unwrap();
     fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
     fails(temp.command().args(["install", "--from-file", "image"]), "SHA-256 mismatch");
-    assert!(!temp.0.join(".orcaworker/orca-2.5.3").exists());
-    ok(local.env("ORCA_WORKER_PROFILES", moved).arg("--engine-only"));
-    assert!(!temp.0.join(".orcaworker/bin/orca-worker").exists());
-    symlink(&cli, temp.0.join(".orcaworker/bin/orca-worker")).unwrap();
+    assert!(!temp.0.join(".hiram/orca/orca-2.5.3").exists());
+    ok(local.env("HIRAM_ORCA_PROFILES", moved).arg("--engine-only"));
+    assert!(!temp.0.join(".hiram/bin/hiram-orca").exists());
+    symlink(&cli, temp.0.join(".hiram/bin/hiram-orca")).unwrap();
     fails(temp.command().arg("install"), "worker symlink");
 }
 
@@ -138,19 +138,46 @@ fn embedded_tools_are_independent_of_the_worker_and_checkout() {
     run(&["fixtures", "--check"]);
     run(&["fixtures", "fixtures"]);
     run(&["prepare", "models"]);
-    assert_eq!(fs::read(temp.0.join("fixtures/baseline.3mf")).unwrap(), orca_worker::orca::BASELINE);
+    assert_eq!(fs::read(temp.0.join("fixtures/baseline.3mf")).unwrap(), hiram_orca::orca::BASELINE);
     for name in ["box.3mf", "lid.3mf", "NOTICES.txt", "worker.json"] {
         assert!(temp.0.join("models").join(name).is_file());
     }
     fs::write(temp.0.join("part.stl"), include_bytes!("../examples/source/lid.stl")).unwrap();
     run(&["prepare", "--stl", "part.stl", "--out", "new.3mf"]);
     let custom = fs::read(temp.0.join("new.3mf")).unwrap();
-    assert!(orca_worker::orca::approved(&custom, &[sha256(&custom)]));
-    assert!(!orca_worker::orca::approved(&custom, &[]));
+    assert!(hiram_orca::orca::approved(&custom, &[sha256(&custom)]));
+    assert!(!hiram_orca::orca::approved(&custom, &[]));
     let table = run(&["perf"]).stdout;
     assert!(String::from_utf8_lossy(&table).contains("250.37"));
     fs::write(temp.0.join("report.json"), include_bytes!("../benchmarks/results/m3-pro-examples.json"))
         .unwrap();
     assert_eq!(table, run(&["bench", "--show", "report.json"]).stdout);
-    assert!(!temp.0.join(".orcaworker").exists());
+    assert!(!temp.0.join(".hiram").exists());
+}
+
+#[test]
+fn source_layout_and_command_selection_are_explicit() {
+    let t = Temp::new();
+    let source = t.0.join("source");
+    fs::create_dir(&source).unwrap();
+    ok(t.vendor().env("HIRAM_ORCA_SOURCE_ROOT", &source).arg("install"));
+    let root = source.join(".hiram");
+    assert!(!t.0.join(".hiram").exists());
+    for path in ["bin/hiram", "bin/hiram-orca", "orca/fixtures/baseline.3mf",
+                 "orca/fixtures/reinforced.3mf", "orca/bin/orcaslicer"] {
+        assert!(root.join(path).is_file(), "{path}");
+    }
+    let cli = root.join("bin/hiram");
+    ok(Command::new(&cli).env_clear().args(["orca", "doctor"]));
+    assert!(!Command::new(&cli).args(["cam", "doctor"]).env_clear().output().unwrap().status.success());
+    let output = t.command().arg("doctor").env("HIRAM_HOME", "relative").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("bad_config"));
+    let explicit = t.0.join("custom");
+    fs::create_dir_all(explicit.join("cam")).unwrap();
+    fs::set_permissions(&explicit, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(explicit.join("cam/untouched"), b"private").unwrap();
+    ok(t.vendor().env("HIRAM_ORCA_SOURCE_ROOT", source).env("HIRAM_HOME", &explicit).arg("install"));
+    assert!(explicit.join("orca/bin/orcaslicer").is_file());
+    assert_eq!(fs::read(explicit.join("cam/untouched")).unwrap(), b"private");
 }

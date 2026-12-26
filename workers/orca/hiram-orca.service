@@ -1,0 +1,19 @@
+[Unit]
+Description=Hiram Orca local slicing worker
+After=local-fs.target
+
+[Service]
+ExecStart=%h/.hiram/bin/hiram-orca serve
+Environment=HIRAM_HOME=%h/.hiram
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.hiram/orca/data %h/.hiram/orca/run
+InaccessiblePaths=-%h/.hiram/cam
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target

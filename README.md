@@ -2,29 +2,56 @@
 
 # [Hiram](https://hiram.sh/)
 
-Durable workers for manufacturing. A client submits a job once, looks it up after a restart and verifies the returned artifacts before acknowledging the result.
+Hiram runs durable manufacturing jobs on a local worker. Submit a job with
+a stable key, look it up after a restart, verify the returned files and
+acknowledge the receipt. Workers never start machines or approve production.
 
-| Worker | Purpose | Status |
-| --- | --- | --- |
-| Hiram Orca | Slice approved 3MF plates with OrcaSlicer. | [Imported source](workers/orca/README.md) and [v1 contract](workers/orca/spec/v1/README.md) |
-| Hiram CAM | Analyze STEP geometry and optionally generate and simulate CNC programs. | Planned |
+| Worker | Available here |
+| --- | --- |
+| [Hiram Orca](workers/orca/README.md) | Slice approved 3MF plates with OrcaSlicer 2.5.3. Faenor lists this integration as **Hiram FDM**. |
+| [Hiram CAM](spec/v1/README.md) | Typed analysis and programming contracts and test vectors. The STEP and programming engines are planned. |
 
-**[Implementation handoff](HANDOFF.md)** · [CNC and durable worker PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md)
+## Build and test
 
-## Starting point
-
-`workers/orca/` contains the 66 tracked files from [OrcaWorker](https://github.com/vaquero-labs/orcaworker) at `1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb`. This snapshot starts a new Git history. It includes fixtures, notices and test code. Engine installations, build output and live queues stay outside the repository.
-
-The imported code still uses `orca-worker`, `.orcaworker` and `ORCA_*`. Its web installer fetches the original project. To test the local source with its pinned Rust toolchain and native dependencies, run the following from this repository.
+Use the [pinned Rust toolchain](rust-toolchain.toml), Go 1.24 or later and
+the [native prerequisites](workers/orca/README.md#get-started). The checks run
+without an installed slicer or CAM engine.
 
 ```sh
-cd workers/orca
 make check
+make build
+target/release/hiram orca --help
 ```
 
-## Next steps
+## Install Hiram Orca
 
-1. Establish the Cargo workspace. Preserve the v1 manifest bytes, profile identifiers and receipt fixtures while extracting shared transport, journal and recovery code.
-2. Add the `hiram` CLI and independently installable `hiram-orca` and `hiram-cam` services. Give each worker its own queue, socket, credentials and storage limits.
-3. Move installation defaults to `~/.hiram` with an absolute `HIRAM_HOME` override. Use `bin/` for executables, `orca/` and `cam/` for private state, and `HIRAM_ORCA_*` and `HIRAM_CAM_*` for worker settings. Verify existing jobs through a stopped, reversible migration before admitting new work.
-4. Deliver CAM analysis independently of the optional programming engine. Machine starts and production approvals stay outside Hiram.
+For a new home, run the following from the checkout. The installer verifies
+the selected OrcaSlicer release. For an offline install, add
+`--from-file /absolute/path/to/image` to the first command.
+
+```sh
+target/release/hiram-orca install --link
+~/.local/bin/hiram orca doctor
+~/.local/bin/hiram orca demo --out result
+```
+
+The installed default is `~/.hiram`. Set an absolute `HIRAM_HOME` to change
+it. For a checkout-local install use `export HIRAM_ORCA_SOURCE_ROOT="$PWD"`
+and `make install`. The CLI selects the release build in that workspace
+and defaults to its `.hiram` directory. The worker keeps its engine, fixtures,
+private queue and socket in `$HIRAM_HOME/orca/`.
+
+**Upgrading an existing worker?** [Migrate the stopped home](docs/migration.md)
+before starting Hiram. The tool verifies the old journal and preserves a
+rollback copy. See the [operator guide](workers/orca/README.md) for the
+service, HTTP gateway and slicing checks.
+
+## Contracts and development
+
+- [Shared v1 vectors](spec/v1/README.md) and [Orca wire protocol](workers/orca/spec/v1/README.md)
+- [Implementation handoff](HANDOFF.md) and [CNC and durable worker PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md)
+- [AGPL-3.0-only](LICENSE) for Hiram code and [third-party terms and release checks](DISTRIBUTION.md)
+
+The [initial import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca)
+preserves the 66 files of OrcaWorker revision
+`1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb`.

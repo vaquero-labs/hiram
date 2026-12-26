@@ -1,4 +1,4 @@
-# Headless manufacturing with Orca Worker
+# Headless manufacturing with Hiram Orca
 
 **Use the worker to answer “What file did this build produce for this plan?”** Give the shop system responsibility for accepting a design, pricing the work and authorizing a particular machine run. Recheck release eligibility after a firmware change or a failed print even when the stored bytes stay the same.
 

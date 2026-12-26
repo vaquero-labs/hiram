@@ -1,17 +1,17 @@
 //! Exercise process loss and the inherited journal lock directly. The
 //! built-in prove command also checks the v1 transport.
-use orca_worker::{journal::Journal, orca::Engine, protocol::{Op, Put}, sha256};
+use hiram_orca::{journal::Journal, orca::Engine, protocol::{Op, Put}, sha256};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-const BODY: &[u8] = orca_worker::orca::BASELINE;
+const BODY: &[u8] = hiram_orca::orca::BASELINE;
 
 fn launch(home: &Path, engine: &Engine, journal: &Journal) {
     let c = journal.claim(&engine.pins).unwrap().unwrap();
-    let output = engine.slice(&c.project, &c.manifest, 300, &AtomicBool::new(false),
+    let output = engine.slice(&c.inputs[0], &c.manifest, 300, &AtomicBool::new(false),
                               Some(journal.lock.try_clone().unwrap()));
     journal.finish(&c.key, &c.token, output).unwrap();
     assert!(home.join("data").exists());
@@ -20,15 +20,15 @@ fn launch(home: &Path, engine: &Engine, journal: &Journal) {
 #[test]
 #[ignore = "requires the installed release and real headless slicing"]
 fn live_restart() {
-    if let Some(dir) = std::env::var_os("ORCA_TEST_RESTART") {
+    if let Some(dir) = std::env::var_os("HIRAM_ORCA_TEST_RESTART") {
         let home = Path::new(&dir);
         let engine = Engine::load(home).unwrap();
         let journal = Journal::open(&home.join("data"), 1).unwrap();
         launch(home, &engine, &journal);
         return;
     }
-    let source = PathBuf::from(std::env::var_os("ORCA_WORKER_HOME")
-        .unwrap_or_else(|| ".orcaworker".into())).canonicalize().unwrap();
+    let source = PathBuf::from(std::env::var_os("HIRAM_HOME")
+        .unwrap_or_else(|| ".hiram".into())).join("orca").canonicalize().unwrap();
     let home = std::env::temp_dir().join(format!("orca-restart-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
     for name in ["bin","orca-2.5.3"] {
@@ -48,7 +48,7 @@ fn live_restart() {
     assert_eq!(admitted,request(&journal,submit()).0);
     drop(journal);
     let mut worker = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact","live_restart","--ignored"]).env("ORCA_TEST_RESTART",&home)
+        .args(["--exact","live_restart","--ignored"]).env("HIRAM_ORCA_TEST_RESTART",&home)
         .spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(330);
     loop {

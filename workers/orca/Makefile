@@ -1,14 +1,15 @@
 .PHONY: build offline install package check check-web prove prove-stdio perf bench examples prepare
-WORKER := target/release/orca-worker
+export HIRAM_ORCA_SOURCE_ROOT ?= $(abspath ../..)
+WORKER := ../../target/release/hiram-orca
 JOBS ?= 100
 WORKERS ?= 1
 
 build:
-	cargo build --release --locked
+	cargo build -p hiram -p hiram-orca --release --locked
 
 offline:
 	@test -n "$(IMAGE)" || { echo 'Supply IMAGE=/path/to/OrcaSlicer-2.5.3-image' >&2; exit 2; }
-	ORCA_WORKER_EMBED_IMAGE="$(IMAGE)" cargo build --release --locked --target-dir target/offline
+	HIRAM_ORCA_EMBED_IMAGE="$(IMAGE)" cargo build -p hiram -p hiram-orca --release --locked --target-dir ../../target/offline
 
 install: build
 	$(WORKER) install $(if $(IMAGE),--from-file "$(IMAGE)")
@@ -30,7 +31,7 @@ prepare: build
 	$(WORKER) prepare $(if $(OUT),"$(OUT)")
 
 check:
-	cargo test --locked
+	cargo test --workspace --locked
 
 check-web:
 	cd gateway && go test ./...

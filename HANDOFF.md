@@ -4,14 +4,14 @@ Start with **H01**, then deliver **H02** as the first runnable Hiram release. [S
 
 ## Baseline
 
-The first commit imported [OrcaWorker](workers/orca/README.md) intact. Run these checks from this repository with the [pinned Rust toolchain](workers/orca/rust-toolchain.toml), native dependencies and Go installed.
+The first commit imported [OrcaWorker](workers/orca/README.md) intact. Run these checks from this repository with the [pinned Rust toolchain](rust-toolchain.toml), native dependencies and Go installed.
 
 ```sh
 (cd workers/orca && make check)
 (cd workers/orca/gateway && go test ./...)
 ```
 
-The imported installer still targets the original project. Keep the old checkout, deployed engines, journals and signing material outside this Git tree. Use isolated test homes and synthetic jobs. Resolve the distribution license, third-party notices and engine redistribution terms before publishing.
+The [source installer](install.sh) now targets Hiram. See the [migration guide](docs/migration.md) before starting an existing deployment. Keep the old checkout, deployed engines, journals and signing material outside this Git tree. Use isolated test homes and synthetic jobs. Hiram code uses [AGPL-3.0-only](LICENSE). Review [third-party notices and engine redistribution terms](DISTRIBUTION.md) before publishing binaries.
 
 ## Delivery order
 
@@ -24,12 +24,12 @@ The imported installer still targets the original project. Keep the old checkout
 
 ## Contract with Faenor Core
 
-The Core integration is `hiram-orca`. Its only compute action is a pinned two-part synthetic test. Hiram owns durable computation and retained results. Core owns business state, evidence acceptance, pricing and release decisions. Workers never start machines.
+Core shows **Hiram FDM** in Settings. Its integration ID and worker executable are both `hiram-orca`. The status field on the integration is `hiramOrca`. Its only compute action is a pinned two-part synthetic test. Hiram owns durable computation and retained results. Core owns business state, evidence acceptance, pricing and release decisions. Workers never start machines.
 
 - Install `$HIRAM_HOME/bin/hiram-orca`. With `HIRAM_ORCA_SOURCE_ROOT` set to the workspace, Core selects `$HIRAM_ORCA_SOURCE_ROOT/target/release/hiram-orca` and `workers/orca/examples/fixtures/`. The default home is `~/.hiram` or `.hiram` under the selected checkout. An explicit home must be absolute.
 - Resolve worker files below `$HIRAM_HOME/orca/`. Preserve `bin/orcaslicer`, `orca-2.5.3/orca.json`, `orca-2.5.3/profiles.json`, `fixtures/`, `data/` and `run/worker.sock`. Managed mode runs `hiram-orca serve --stdio` with a separate private `HIRAM_HOME`. Socket mode runs `hiram-orca serve`. Keep credentials and state separate from `$HIRAM_HOME/cam/`.
 - Preserve `slice.v1`, one plate, `sliced_package` and `report`, opaque keys, authority, digest verification and ACK semantics. Keep old receipt readers. Reconcile outstanding jobs before switching. Migrate stopped homes with a verified backup, dry run, interruption recovery and one writer. Never create a blank replacement journal over an existing deployment.
-- Core uses `HIRAM_ORCA_*`, `faenor hiram orca status`, `faenor hiram orca probe` and `/api/admin/hiram/orca/{status,probe}`. Settings live at `/api/admin/settings/integrations/hiram-orca`. Hiram CAM gets its own integration after the contract is ready.
+- Core uses `HIRAM_ORCA_*`, `faenor hiram orca status`, `faenor hiram orca probe` and `/api/admin/hiram/orca/{status,probe}`. Settings live at `/api/admin/settings/integrations/hiram-orca`. **Hiram CAM** gets its own `hiram-cam` integration after the contract is ready.
 
 ## Machine time and pricing
 

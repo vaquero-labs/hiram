@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 pub(super) fn sandbox(source: &Path, parent: &Path) -> Result<Scratch> {
     let home = Scratch::new(parent)?;
+    new_dir(&home.0.join("orca"))?;
     for entry in ["bin", "orca-2.5.3"] {
-        symlink(source.join(entry), home.0.join(entry))?;
+        symlink(source.join(entry), home.0.join("orca").join(entry))?;
     }
     Ok(home)
 }
@@ -43,7 +44,7 @@ impl<'a> Worker<'a> {
 
     pub fn open(&mut self) -> Result<u32> {
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("serve").env("ORCA_WORKER_HOME", self.home).stderr(Stdio::null());
+        cmd.arg("serve").env("HIRAM_HOME", self.home.parent().unwrap()).stderr(Stdio::null());
         if self.stdio {
             let (parent, child) = UnixStream::pair()?;
             cmd.arg("--stdio").stdin(OwnedFd::from(child.try_clone()?)).stdout(OwnedFd::from(child));
@@ -232,6 +233,8 @@ fn verified(job: &Value, pins: &Pins, mut get: impl FnMut(&str) -> Result<Vec<u8
         return Err("Wrong artifact set".into());
     }
     if success {
+        let items = serde_json::from_value::<Vec<crate::protocol::Artifact>>(receipt["artifacts"].clone())?;
+        crate::protocol::SLICE.artifacts(&items)?;
         for (role, bytes) in [("report", &mut files.report), ("sliced_package", &mut files.package)] {
             let item = artifacts.iter().find(|d| d["role"] == role).ok_or("Wrong artifact set")?;
             *bytes = get(role)?;

@@ -2,6 +2,7 @@
 mod bench;
 mod install;
 mod metrics;
+pub(crate) mod migrate;
 mod models;
 mod proof;
 mod session;
@@ -18,6 +19,7 @@ const ARCH: &str =
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "arm64" } else { std::env::consts::ARCH };
 
 pub const HELP: &str = "  install [--from-file IMAGE] [--link | --engine-only]
+  migrate --from ABSOLUTE_HOME [--dry-run | --apply | --rollback]
   package [NEW_DIR]           Stage a local release preview
   fixtures --check | NEW_DIR  Rebuild the two approved fixtures
   prepare [NEW_DIR]           Write box and lid examples with notices and worker.json
@@ -26,11 +28,12 @@ pub const HELP: &str = "  install [--from-file IMAGE] [--link | --engine-only]
   bench [--examples] [--jobs N] [--workers N ...] [--restarts N]
         [--brief] [--save NEW_DIR] [--out NEW_FILE] [--hardware LABEL]
   bench --show FILE | perf    Summarize a report or the embedded baseline
-  notices                     Print embedded model licenses";
+  notices                     Print model and dependency notices";
 
 pub fn command(home: &Path, args: &[String]) -> Option<Result<()>> {
     let (cmd, args) = args.split_first()?;
     Some(match cmd.as_str() {
+        "migrate" => migrate::run(home, args),
         "install" => install::run(home, args),
         "package" => install::package(args),
         "prepare" => models::prepare(args),
@@ -50,7 +53,8 @@ const NOTICES: &str = concat!(
     "Box · 3MF Consortium\n\n",
     include_str!("../examples/licenses/3mf-consortium.txt"),
     "\nSensor lid · Gleinkaa\n\n",
-    include_str!("../examples/licenses/gleinkaa.txt")
+    include_str!("../examples/licenses/gleinkaa.txt"),
+    "\n", include_str!("../../../THIRD_PARTY_NOTICES.txt")
 );
 
 fn new_dir(path: &Path) -> Result<()> {

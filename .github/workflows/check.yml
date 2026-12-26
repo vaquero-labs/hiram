@@ -1,0 +1,35 @@
+name: Hiram checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Match the repository object format
+        shell: bash
+        run: |
+          if [ "${#GITHUB_SHA}" = 64 ]; then
+            echo GIT_DEFAULT_HASH=sha256 >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: workers/orca/gateway/go.mod
+          cache: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libsqlite3-dev libssl-dev
+      - run: make check build
+      - run: target/release/hiram orca fixtures --check
+      - if: runner.os == 'Linux'
+        run: docker compose -f workers/orca/compose.yaml --profile web config --quiet
+      - if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          target/release/hiram orca package dist
+          cd dist
+          shasum -a 256 -c SHA256SUMS

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"net/http/httptest"
+	"os"
 	"testing"
 )
 
@@ -45,5 +46,22 @@ func TestHTTP(t *testing.T) {
 		if called && (!bytes.Equal(body, w.Body.Bytes()) || tc.binary && w.Header().Get("Orca-Control") != string(header)) {
 			t.Fatal("bad HTTP response")
 		}
+	}
+}
+
+func TestSocketPath(t *testing.T) {
+	t.Setenv("HIRAM_ORCA_SOCKET", "")
+	os.Unsetenv("HIRAM_ORCA_SOCKET")
+	t.Setenv("HIRAM_HOME", "/opt/.hiram")
+	if path, err := socketPath(); err != nil || path != "/opt/.hiram/orca/run/worker.sock" {
+		t.Fatal(path, err)
+	}
+	t.Setenv("HIRAM_HOME", "relative")
+	if _, err := socketPath(); err == nil {
+		t.Fatal("relative home accepted")
+	}
+	t.Setenv("HIRAM_ORCA_SOCKET", "/run/hiram/custom.sock")
+	if path, err := socketPath(); err != nil || path != "/run/hiram/custom.sock" {
+		t.Fatal(path, err)
 	}
 }

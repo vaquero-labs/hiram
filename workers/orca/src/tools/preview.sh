@@ -4,10 +4,9 @@ set -eu
 install_worker() {
     [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "Requires Darwin arm64" >&2; exit 1; }
     umask 077
-    work=$(mktemp -d "${TMPDIR:-/tmp}/orca-install.XXXXXXXX")
+    work=$(mktemp -d "${TMPDIR:-/tmp}/hiram-install.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' HUP INT TERM
-    name=orca-worker-darwin-arm64
     assets=
     image=
     while [ "$#" -gt 0 ]; do
@@ -18,16 +17,21 @@ install_worker() {
         esac
         shift 2
     done
-    if [ -n "$assets" ]; then
-        cp "$assets/$name" "$work/$name"
-    else
-        /usr/bin/curl -q --proto '=https' --proto-redir '=https' -fsSL \
-            "https://github.com/vaquero-labs/orcaworker/releases/download/v@VERSION@/$name" -o "$work/$name"
-    fi
-    sum=$(/usr/bin/openssl dgst -sha256 -r "$work/$name")
-    [ "${sum%% *}" = '@DIGEST@' ] || { echo "Orca Worker SHA-256 mismatch" >&2; exit 1; }
-    chmod 700 "$work/$name"
+    fetch() {
+        name="$1-darwin-arm64"
+        if [ -n "$assets" ]; then
+            cp "$assets/$name" "$work/$1"
+        else
+            /usr/bin/curl -q --proto '=https' --proto-redir '=https' -fsSL \
+                "https://github.com/vaquero-labs/hiram/releases/download/v@VERSION@/$name" -o "$work/$1"
+        fi
+        sum=$(/usr/bin/openssl dgst -sha256 -r "$work/$1")
+        [ "${sum%% *}" = "$2" ] || { echo "$1 SHA-256 mismatch" >&2; exit 1; }
+        chmod 700 "$work/$1"
+    }
+    fetch hiram '@CLI_DIGEST@'
+    fetch hiram-orca '@DIGEST@'
     if [ -n "$image" ]; then set -- --from-file "$image"; fi
-    "$work/$name" install --link "$@"
+    "$work/hiram-orca" install --link "$@"
 }
 install_worker "$@"

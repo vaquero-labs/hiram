@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -22,8 +23,33 @@ const (
 	maxDownload = 32 << 20
 )
 
+func socketPath() (string, error) {
+	if socket, ok := os.LookupEnv("HIRAM_ORCA_SOCKET"); ok {
+		if !filepath.IsAbs(socket) {
+			return "", errors.New("HIRAM_ORCA_SOCKET must be absolute")
+		}
+		return socket, nil
+	}
+	home, ok := os.LookupEnv("HIRAM_HOME")
+	if !ok {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		home = filepath.Join(user, ".hiram")
+	}
+	if !filepath.IsAbs(home) {
+		return "", errors.New("HIRAM_HOME must be absolute")
+	}
+	return filepath.Join(home, "orca", "run", "worker.sock"), nil
+}
+
 func exchange(control, data []byte) ([]byte, []byte, error) {
-	conn, err := net.DialTimeout("unix", "/opt/.orcaworker/run/worker.sock", time.Second)
+	socket, err := socketPath()
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := net.DialTimeout("unix", socket, time.Second)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -113,9 +139,9 @@ func handler(token string, call transport) http.Handler {
 }
 
 func main() {
-	token := os.Getenv("ORCA_API_TOKEN")
+	token := os.Getenv("HIRAM_ORCA_API_TOKEN")
 	if len(token) < 32 {
-		log.Fatal("Set ORCA_API_TOKEN to a random value with at least 32 characters")
+		log.Fatal("Set HIRAM_ORCA_API_TOKEN to a random value with at least 32 characters")
 	}
 	server := http.Server{Addr: ":8080", Handler: handler(token, exchange),
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 12 * time.Second,

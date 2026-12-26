@@ -1,40 +1,25 @@
-<p align="center">
-  <img src="docs/orca-worker.png" width="112" height="112" alt="Three orcas swimming in formation">
-</p>
+<img src="../../docs/logo.svg" alt="Hiram" width="72" height="72">
 
-<h1 align="center">Orca Worker</h1>
+# Hiram Orca
 
-<p align="center">One durable queue for up to four headless OrcaSlicer workers.</p>
-
-<p align="center">
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.99.1-007F76?logo=rust" alt="Rust 1.99.1"></a>
-  <a href="#get-started"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-007F76" alt="macOS and Linux"></a>
-  <a href="https://github.com/OrcaSlicer/OrcaSlicer"><img src="https://img.shields.io/badge/OrcaSlicer-2.5.3-007F76" alt="OrcaSlicer 2.5.3"></a>
-  <a href="spec/v1/README.md"><img src="https://img.shields.io/badge/API-v1-007F76" alt="API v1 wire contract"></a>
-</p>
-
-<p align="center">
-  <a href="#get-started">Get started</a>&nbsp;&nbsp;&nbsp;
-  <a href="#architecture">Architecture</a>&nbsp;&nbsp;&nbsp;
-  <a href="#api-v1">API</a> &ensp;
-  <a href="#benchmark">Benchmark</a>&nbsp;&nbsp;&nbsp;<a href="#contribute">Contribute</a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/vaquero-labs/orcaworker/issues">Issues</a>
-</p>
+One durable queue for up to four headless OrcaSlicer workers.
+See the [v1 wire contract](spec/v1/README.md) and [migration guide](../../docs/migration.md).
 
 ## Get started
 
-The [installer](install.sh) builds Orca Worker from source and sets up OrcaSlicer 2.5.3.
-You'll need [rustup](https://rustup.rs/), `curl` and `tar`.
+The [installer](../../install.sh) builds Hiram Orca from source and sets up OrcaSlicer 2.5.3.
+You'll need [rustup](https://rustup.rs/) with the [pinned toolchain](../../rust-toolchain.toml), `curl` and `tar`.
 
 - **macOS** — Install the Xcode Command Line Tools with `xcode-select --install`.
 - **Linux** — Install a C compiler, the SQLite 3.38+, libarchive and OpenSSL development packages, and the [slicer libraries](Dockerfile).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vaquero-labs/orcaworker/main/install.sh | sh
-~/.local/bin/orca-worker demo
+curl -fsSL https://raw.githubusercontent.com/vaquero-labs/hiram/main/install.sh | sh
+~/.local/bin/hiram-orca demo
 ```
 
 The demo slices a bundled part and writes `candidate.gcode.3mf`, `report.json` and `manifest.json` to `result/`.
-Run it again with `~/.local/bin/orca-worker demo --out result-2` or start the [queue](#api-v1) with `~/.local/bin/orca-worker serve`.
+Run it again with `~/.local/bin/hiram-orca demo --out result-2` or start the [queue](#api-v1) with `~/.local/bin/hiram-orca serve`.
 
 If macOS rejects the signature, stop and verify the installation. Keep macOS security checks enabled.
 
@@ -44,26 +29,27 @@ If macOS rejects the signature, stop and verify the installation. Keep macOS sec
 This keeps the worker and its data in the checkout. You'll also need Git and Make.
 
 ```sh
-git clone https://github.com/vaquero-labs/orcaworker.git
-cd orcaworker
+git clone https://github.com/vaquero-labs/hiram.git
+cd hiram
+export HIRAM_ORCA_SOURCE_ROOT="$PWD"
 make install
-target/release/orca-worker demo
+target/release/hiram-orca demo
 ```
 
 </details>
 
 <details>
-<summary>Use a trusted worker binary</summary>
+<summary>Use a trusted worker and CLI pair</summary>
 
 ```sh
-./orca-worker install --link
-~/.local/bin/orca-worker demo
+./hiram-orca install --link
+~/.local/bin/hiram-orca demo
 ```
 
 </details>
 
 <details>
-<summary>Build a single binary for offline installation</summary>
+<summary>Build a private offline installer</summary>
 
 From a checkout, embed the original OrcaSlicer image for the target platform.
 
@@ -71,11 +57,11 @@ From a checkout, embed the original OrcaSlicer image for the target platform.
 make offline IMAGE=/path/to/original-release-image
 ```
 
-Copy `target/offline/release/orca-worker` to a host with the same OS and architecture, then run `./orca-worker install --link` there.
+Copy both `hiram` and `hiram-orca` from `target/offline/release/` to a host with the same OS and architecture, then run `./hiram-orca install --link` there.
 
 Use the original universal DMG on macOS or the Ubuntu 24.04 AppImage for your Linux architecture. The offline build includes the entire image, so allow space for both the larger worker and the extracted engine. Cargo still needs the locked crates at build time. Keep upstream notices with any distribution.
 
-The smaller default build accepts `orca-worker install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
+The smaller default build accepts `hiram-orca install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
 
 OrcaSlicer runs as a separate native process. macOS uses its built-in disk image, bundle and signature tools. Linux needs SQLite, libarchive, libcrypto and the slicer's shared libraries listed in the [Dockerfile](Dockerfile). The AppImage extracts during setup and needs no FUSE mount. No network access is needed to slice.
 
@@ -88,15 +74,15 @@ The worker calls the CLI in the macOS bundle or Linux AppImage directly.
 To reuse a trusted 2.5.3 CLI, set these variables before installation. Use the executable digest from your distributor.
 
 ```sh
-export ORCA_WORKER_HOME="$HOME/.orcaworker-cli"
-export ORCA_WORKER_CLI="/opt/orca/bin/orca-slicer"
-export ORCA_WORKER_CLI_SHA256="<trusted SHA-256>"
-export ORCA_WORKER_PROFILES="/opt/orca/resources/profiles"
+export HIRAM_HOME="$HOME/.hiram-cli"
+export HIRAM_ORCA_CLI="/opt/orca/bin/orca-slicer"
+export HIRAM_ORCA_CLI_SHA256="<trusted SHA-256>"
+export HIRAM_ORCA_PROFILES="/opt/orca/resources/profiles"
 make install
 ```
 
 The installer links the CLI and copies three presets. Keep the executable and its libraries in place.
-Set `ORCA_WORKER_HOME` for each session. Use a new home and queue to switch engines.
+Set `HIRAM_HOME` for each session. Use a new home and queue to switch engines.
 
 </details>
 
@@ -108,9 +94,12 @@ See [Headless manufacturing](docs/headless-manufacturing.md) for what a slice pr
 
 ![One Rust supervisor runs up to N OrcaSlicer processes. SQLite stores jobs, results, and receipts.](docs/architecture.svg)
 
-Use one supervisor per home. Keep `data/` on persistent local storage.
-`install --link` uses `~/.orcaworker/` and links the worker into `~/.local/bin/`. Plain `install` uses `./.orcaworker/`. Set `ORCA_WORKER_HOME` to override either location.
-Edit `config/worker.json` and restart the supervisor. The defaults are shown below.
+Use one supervisor per Orca home. Keep `$HIRAM_HOME/orca/data/` on persistent local storage.
+The installed default is `~/.hiram`. Set an absolute `HIRAM_HOME` to override it.
+With `HIRAM_ORCA_SOURCE_ROOT` set, the default is `.hiram` under that workspace.
+Both executables live in `$HIRAM_HOME/bin/`. The `--link` flag adds links in
+`~/.local/bin/`. Worker paths below are relative to `$HIRAM_HOME/orca/` unless specified.
+Edit `$HIRAM_HOME/orca/config/worker.json` and restart the supervisor. The defaults are shown below.
 
 ```json
 {"workers": 1, "queueLimit": 16, "timeoutSeconds": 300, "approvedProjects": []}
@@ -119,26 +108,28 @@ Edit `config/worker.json` and restart the supervisor. The defaults are shown bel
 Set `workers` to 1–4, `queueLimit` to 1–64, and `timeoutSeconds` to 1–1800.
 Each slot runs one slicer process. A process can use multiple CPU threads.
 
-The two fixtures are preapproved. Run `orca-worker fixtures NEW_DIR` to write both or `orca-worker fixtures --check` to compare regenerated bytes with the bundled files.
-For another part, run `orca-worker prepare --stl part.stl --out part.3mf` with a binary STL in millimetres. It centers the body, puts it on the bed, and prints its SHA-256. Review the project before adding its hash to `approvedProjects`. Never approve uploads automatically.
+The two fixtures are preapproved. Run `hiram-orca fixtures NEW_DIR` to write both or `hiram-orca fixtures --check` to compare regenerated bytes with the bundled files.
+For another part, run `hiram-orca prepare --stl part.stl --out part.3mf` with a binary STL in millimetres. It centers the body, puts it on the bed, and prints its SHA-256. Review the project before adding its hash to `approvedProjects`. Never approve uploads automatically.
 
 ## API v1
 
-Start `orca-worker serve --stdio` for private pipes or `orca-worker serve` for a Unix socket.
+Start `hiram-orca serve --stdio` for private pipes or `hiram-orca serve` for a Unix socket.
 The [wire contract and test vectors](spec/v1/README.md), [request schema](spec/v1/request.schema.json) and [native client](src/client.rs) cover both transports.
+The example [systemd user service](hiram-orca.service) targets the default installed home.
 The optional [HTTP adapter](gateway/) uses the same operations and job keys.
 
 <details>
 <summary>Submit and retrieve a job from a checkout</summary>
 
-Run `make install`, then `target/release/orca-worker serve`. In a second terminal, confirm the authority in the startup log.
+From the workspace root, run `make install`, then `HIRAM_ORCA_SOURCE_ROOT="$PWD" target/release/hiram-orca serve`. In a second terminal at the same root, confirm the authority in the startup log.
 
 ```sh
-worker=target/release/orca-worker
+export HIRAM_ORCA_SOURCE_ROOT="$PWD"
+worker=target/release/hiram-orca
 "$worker" capabilities
-export ORCA_AUTHORITY='<confirmed authority>'
-"$worker" manifest --project examples/fixtures/baseline.3mf > boss.json
-"$worker" submit --project examples/fixtures/baseline.3mf --key boss-a --labels spec/v1/labels.json < boss.json
+export HIRAM_ORCA_AUTHORITY='<confirmed authority>'
+"$worker" manifest --project workers/orca/examples/fixtures/baseline.3mf > boss.json
+"$worker" submit --project workers/orca/examples/fixtures/baseline.3mf --key boss-a --labels workers/orca/spec/v1/labels.json < boss.json
 "$worker" lookup --key boss-a
 ```
 
@@ -168,13 +159,13 @@ Use one request per socket connection and close the write half. On pipes, read e
 3. [Submit](spec/v1/submit.json) with a stable key and optional [labels](spec/v1/labels.json). The [job ID](spec/v1/queued.json) and labels stay fixed. A changed manifest returns `key_conflict`.
 4. Use `lookup` after a timeout. To stop work, send `cancel` with the key and manifest digest. Use `get` for the final receipt. Each key has at most one.
 
-For HTTP, start [Compose](compose.yaml) on a trusted host. Keep the token private. All callers share one queue and identity.
+For HTTP, from `workers/orca/` start [Compose](compose.yaml) on a trusted host. Keep the token private. All callers share one queue and identity.
 
 ```sh
-export ORCA_API_TOKEN="$(openssl rand -hex 32)"
+export HIRAM_ORCA_API_TOKEN="$(openssl rand -hex 32)"
 docker compose --profile web up -d --build
 curl -fsS http://127.0.0.1:7081/v1 \
-  -H "Authorization: Bearer $ORCA_API_TOKEN" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $HIRAM_ORCA_API_TOKEN" -H 'Content-Type: application/json' \
   -d '{"v":1,"id":"check","authority":null,"op":"capabilities","body":{}}'
 ```
 
@@ -184,6 +175,8 @@ Use TLS for cross-host traffic.
 </details>
 
 ## Benchmark
+
+Run the remaining Make targets from `workers/orca/`.
 
 [![At 1, 2, and 4 slots, throughput was 102, 158, and 250 jobs/min. Job p50 was 656, 720, and 918 ms. Job p99 was 958, 1,237, and 1,416 ms.](benchmarks/throughput.svg)](benchmarks/results/m3-pro-examples.json)
 
@@ -207,15 +200,15 @@ SQLite used WAL with `synchronous=FULL`. The [runner](src/tools/bench.rs) measur
 It reports nearest-rank percentiles and samples process memory. Warmups and forced restarts are separate.
 The test covers supervisor loss on local storage. It does not measure power loss or network traffic.
 
-Run `orca-worker prepare` to write the [prepared models](src/tools/models.rs), notices and a sample allowlist to `examples/projects/`. Keep the notices with the models. Use `orca-worker notices` to read both licenses.
+Run `hiram-orca prepare` to write the [prepared models](src/tools/models.rs), notices and a sample allowlist to `examples/projects/`. Keep the notices with the models. Use `hiram-orca notices` to read both licenses.
 
 The standalone commands work from any directory with the installed worker.
 
 ```sh
-orca-worker perf
-orca-worker bench --examples --jobs 100 --workers 1 2 4 --out run.json
-orca-worker bench --show run.json
-orca-worker bench --examples --jobs 2 --restarts 1 --save slices
+hiram-orca perf
+hiram-orca bench --examples --jobs 100 --workers 1 2 4 --out run.json
+hiram-orca bench --show run.json
+hiram-orca bench --examples --jobs 2 --restarts 1 --save slices
 ```
 
 - [Box](https://github.com/3MFConsortium/3mf-samples/blob/665e20dc4d7777fd4c9702bca86a2d4028440337/examples/core/box.3mf) · © 2015 3MF Consortium · [BSD 2-Clause](examples/licenses/3mf-consortium.txt)
@@ -232,7 +225,7 @@ For performance changes, attach both benchmark reports with the same host, parts
 <details>
 <summary>Verify slicing, recovery, or a release</summary>
 
-After `make install`, run the [proof client](src/tools/proof.rs) with printers disconnected. Set `OUT` to a new directory for repeat runs. The equivalent binary commands are `orca-worker prove --stdio` and `orca-worker prove`. Use `prove --one-shot` to skip the supervisor and recovery tests.
+After `make install`, run the [proof client](src/tools/proof.rs) with printers disconnected. Set `OUT` to a new directory for repeat runs. The equivalent binary commands are `hiram-orca prove --stdio` and `hiram-orca prove`. Use `prove --one-shot` to skip the supervisor and recovery tests.
 
 ```sh
 make prove-stdio
@@ -248,7 +241,7 @@ These checks do not establish print safety.
 
 Drain the queue before changing builds. Back up the data and keep the pinned worker.
 On Apple silicon, `make package` stages a local preview. Verify it with `(cd dist && shasum -a 256 -c SHA256SUMS)`.
-For a local install from that preview, run `sh dist/install.sh --assets dist`. The bootstrap checks the worker digest before invoking its native installer.
-Before publication, verify signatures on a clean host, select a worker license, and review [upstream notices](https://github.com/OrcaSlicer/OrcaSlicer/blob/v2.5.3/LICENSE.txt).
+For a local install from that preview, run `sh dist/install.sh --assets dist`. The bootstrap checks both executable digests before invoking its native installer.
+Before publication, follow the [distribution checks](../../DISTRIBUTION.md).
 
 </details>

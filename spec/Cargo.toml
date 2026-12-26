@@ -1,0 +1,12 @@
+[package]
+name = "hiram-conformance"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dev-dependencies]
+hiram-runtime.workspace = true
+hiram-orca = { path = "../workers/orca" }
+hiram-cam-contract = { path = "../workers/cam" }
+serde_json.workspace = true

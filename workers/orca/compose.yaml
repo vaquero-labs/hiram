@@ -1,7 +1,8 @@
 services:
   worker:
     build:
-      context: .
+      context: ../..
+      dockerfile: workers/orca/Dockerfile
       target: worker
     restart: unless-stopped
     init: true
@@ -15,10 +16,10 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=1777
     volumes:
-      - data:/opt/.orcaworker/data
-      - ipc:/opt/.orcaworker/run
+      - data:/opt/.hiram/orca/data
+      - ipc:/opt/.hiram/orca/run
     healthcheck:
-      test: ["CMD-SHELL", "orca-worker capabilities | grep -q '\"ready\":true'"]
+      test: ["CMD-SHELL", "hiram-orca capabilities | grep -q '\"ready\":true'"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -26,15 +27,17 @@ services:
   api:
     profiles: [web]
     build:
-      context: .
+      context: ../..
+      dockerfile: workers/orca/Dockerfile
       target: api
     depends_on:
       worker:
         condition: service_healthy
     environment:
-      ORCA_API_TOKEN: ${ORCA_API_TOKEN:-}
+      HIRAM_HOME: /opt/.hiram
+      HIRAM_ORCA_API_TOKEN: ${HIRAM_ORCA_API_TOKEN:-}
     volumes:
-      - ipc:/opt/.orcaworker/run:ro
+      - ipc:/opt/.hiram/orca/run:ro
     ports:
       - "127.0.0.1:7081:8080"
     networks: [orca]

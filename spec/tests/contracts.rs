@@ -1,12 +1,15 @@
 //! Both language suites consume the same literal bytes and rejection edits.
 use hiram_cam_contract as cam;
+use hiram_orca::{
+    protocol::{Manifest, SLICE},
+    sha256,
+};
 use hiram_runtime::protocol::{Artifact, Op, Wire};
-use orca_worker::{protocol::{Manifest, SLICE}, sha256};
 use serde_json::Value;
 use std::{fs, path::Path};
 
 fn read(path: &str) -> Vec<u8> {
-    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)).unwrap()
+    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)).unwrap()
 }
 
 fn valid(path: &str, data: &[u8]) -> bool {
@@ -15,10 +18,14 @@ fn valid(path: &str, data: &[u8]) -> bool {
     let raw = read(&format!("{dir}/manifest.json"));
     let manifest = if file == "manifest.json" { data } else { &raw };
     let wire: Wire = if slice {
-        if Manifest::parse(manifest).is_err() { return false; }
+        if Manifest::parse(manifest).is_err() {
+            return false;
+        }
         SLICE
     } else {
-        let Ok(m) = cam::Manifest::parse(manifest) else { return false; };
+        let Ok(m) = cam::Manifest::parse(manifest) else {
+            return false;
+        };
         m.wire()
     };
     match file {
@@ -32,13 +39,18 @@ fn valid(path: &str, data: &[u8]) -> bool {
             let reply: Value = serde_json::from_slice(&read(&format!("{dir}/succeeded.json"))).unwrap();
             let job = &reply["body"];
             assert_eq!(job["manifestSha256"], sha256(manifest));
-            if !slice { return cam::Manifest::parse(manifest).unwrap().verify(data, job).is_ok(); }
-            let Ok(r) = serde_json::from_slice::<Value>(data) else { return false; };
+            if !slice {
+                return cam::Manifest::parse(manifest).unwrap().verify(data, job).is_ok();
+            }
+            let Ok(r) = serde_json::from_slice::<Value>(data) else {
+                return false;
+            };
             let m: Value = serde_json::from_slice(manifest).unwrap();
-            ["key","authority","jobId","manifestSha256","code","state","execution"]
-                .iter().all(|k| r[k] == job[k]) &&
-                ["workerSha256","packSha256","profilesSha256"].iter().all(|k| r[k] == m[k]) &&
-                serde_json::from_value::<Vec<Artifact>>(r["artifacts"].clone())
+            ["key", "authority", "jobId", "manifestSha256", "code", "state", "execution"]
+                .iter()
+                .all(|k| r[k] == job[k])
+                && ["workerSha256", "packSha256", "profilesSha256"].iter().all(|k| r[k] == m[k])
+                && serde_json::from_value::<Vec<Artifact>>(r["artifacts"].clone())
                     .is_ok_and(|items| wire.artifacts(&items).is_ok())
         }
         _ => panic!("unexpected case file"),
@@ -47,11 +59,11 @@ fn valid(path: &str, data: &[u8]) -> bool {
 
 #[test]
 fn frozen_vectors() {
-    for line in include_str!("../../../spec/v1/SHA256SUMS").lines() {
+    for line in include_str!("../v1/SHA256SUMS").lines() {
         let (digest, path) = line.split_once("  ").unwrap();
         let data = read(path);
         assert_eq!(sha256(&data), digest, "{path}");
-        if ["manifest.json","submit.json","receipt.json"].iter().any(|s| path.ends_with(s)) {
+        if ["manifest.json", "submit.json", "receipt.json"].iter().any(|s| path.ends_with(s)) {
             assert!(valid(path, &data), "{path}");
         }
         if let Some(dir) = path.strip_suffix("succeeded.json") {

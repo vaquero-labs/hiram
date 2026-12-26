@@ -174,7 +174,7 @@ pub(super) fn run(source: &Path, args: &[String]) -> Result<()> {
     }
     let dest = dest.unwrap_or_else(|| Path::new("tests/results").join(mode));
     let sandbox = sandbox(source, Path::new("/tmp"))?;
-    let home = &sandbox.0;
+    let home = &sandbox.0.join("orca");
     let pins = Engine::load(home)?.pins;
     new_dir(&dest)?;
     let mut evidence =
@@ -186,7 +186,7 @@ pub(super) fn run(source: &Path, args: &[String]) -> Result<()> {
         // Go through both public CLI boundaries and hash the exact manifest on stdin.
         let exe = std::env::current_exe()?;
         let generated = Command::new(&exe)
-            .env("ORCA_WORKER_HOME", home)
+            .env("HIRAM_HOME", &sandbox.0)
             .args(["manifest", "--project"])
             .arg(&input)
             .output()?;
@@ -197,7 +197,7 @@ pub(super) fn run(source: &Path, args: &[String]) -> Result<()> {
         let path = home.join(format!("{name}.json"));
         save(&path, &manifest)?;
         let output = Command::new(exe)
-            .env("ORCA_WORKER_HOME", home)
+            .env("HIRAM_HOME", &sandbox.0)
             .args(["run", "--project"])
             .arg(input)
             .arg("--out")

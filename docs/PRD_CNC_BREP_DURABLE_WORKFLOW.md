@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary & Confirmed Product Decisions
 
-[**Hiram**](https://hiram.sh/) brings the existing OrcaWorker project and the new CNC workflow together under one open-source project for durable manufacturing workers. Its first two workers are **Hiram Orca** for OrcaSlicer and **Hiram CAM** for CNC geometry analysis and optional CAM programming. Shops can install either or both. Faenor Core stays a single Go binary (`CGO_ENABLED=0`) and exposes each worker as a separate integration.
+[**Hiram**](https://hiram.sh/) brings the existing OrcaWorker project and the new CNC workflow together under one open-source project for durable manufacturing workers. Its first two integrations are **Hiram FDM** for OrcaSlicer through the Hiram Orca worker and **Hiram CAM** for CNC geometry analysis and optional CAM programming. Shops can install either or both. Faenor Core stays a single Go binary (`CGO_ENABLED=0`) and exposes each worker as a separate integration.
 
 The existing [Orca Worker shadow probe](https://github.com/vaquero-labs/faenor/blob/1e0e92faaa6723fac74a54c8b28c6fe9c3fa9419/docs/fdm-intent/shadow-probe.md) demonstrates local IPC, pinned packs, restart recovery and verification on synthetic FDM inputs. Hiram will reuse those mechanisms. Each process needs its own evidence before accepting customer data or authorizing production. [Section 13](#13-hiram-durable-manufacturing-workers) defines the worker deliverables and compatibility requirements.
 
@@ -395,24 +395,28 @@ Run each gate against the features actually enabled. The optional studio has its
 
 ### Repository handoff
 
-The local sibling repository `vaquero-oss/hiram` starts on `main` at `0ae904dc67b4300297d6f97ae720071d57aafbf3`. Its first commit embeds all 66 tracked files from [OrcaWorker](https://github.com/vaquero-labs/orcaworker) revision `1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb` under `workers/orca/`. The import preserves file contents, executable permissions, fixtures and notices. It excludes the old Git history, installed engines, build output and live worker state. The original checkout remains intact. The root README and `docs/logo.svg` introduce Hiram. No remote is configured.
+The first commit in [Hiram](https://github.com/vaquero-labs/hiram) embeds all 66 tracked files from OrcaWorker revision `1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb` under `workers/orca/`. The import preserves file contents, executable permissions, fixtures and notices. It excludes the old Git history, installed engines, build output and live worker state. The original checkout remains intact. The root README and `docs/logo.svg` introduce Hiram.
 
-**Start at H01.** Run `make check` from `workers/orca/` for the source baseline. The embedded installer still targets OrcaWorker. Faenor Core is adopting the Hiram Orca integration name, settings and deployment layout. The Cargo workspace, CLI, Rust rename, offline state migration, shared transport and CAM service remain implementation work. The commands and paths below describe the target release. Keep the current `slice.v1` fixtures available to verify compatibility throughout the port.
+The H01 and H02 source is available in the [workspace](../Cargo.toml).
+Run `make check` from the workspace root. See the [shared contract vectors](../spec/v1/README.md),
+[Orca operator guide](../workers/orca/README.md) and [offline migration guide](migration.md).
+In Faenor Core, **Hiram FDM** uses the Hiram Orca worker for the synthetic
+slicing probe. The H03 and H04 CAM services remain separate milestones.
 
 ### One project, two independently installed workers
 
-Build **[Hiram](https://hiram.sh/)** as one Cargo workspace with shared Rust libraries and separate release artifacts. The proposed public repository is `vaquero-labs/hiram`. Use the existing [Hiram logo](https://hiram.sh/logo.svg) for the project, installer and Faenor integrations. Bundle the reviewed SVG locally so an offline shop never contacts the website. At launch, replace the current agent infrastructure description on the landing page and in its metadata and social previews. Publish installation and upgrade guides for both workers at `hiram.sh`.
+Build **[Hiram](https://hiram.sh/)** as one Cargo workspace with shared Rust libraries and separate release artifacts. Use the existing [Hiram logo](https://hiram.sh/logo.svg) for the project, installer and Faenor integrations. Bundle the reviewed SVG locally so an offline shop never contacts the website. At launch, replace the current agent infrastructure description on the landing page and in its metadata and social previews. Publish installation and upgrade guides for both workers at `hiram.sh`.
 
 | Worker | Install and run | Faenor integration | Contract and evidence |
 | --- | --- | --- | --- |
-| **Hiram Orca** | `hiram orca` invokes `hiram-orca` | `hiram-orca` · `faenor hiram orca status` and `probe` | OrcaSlicer uses the existing `slice.v1` manifest, approved 3MF, plate and profiles. Preserve the exact `sliced_package` and `report` receipt roles. |
+| **Hiram FDM** (OrcaSlicer) | `hiram orca` invokes `hiram-orca` | `hiram-orca` · `faenor hiram orca status` and `probe` | OrcaSlicer uses the existing `slice.v1` manifest, approved 3MF, plate and profiles. Preserve the exact `sliced_package` and `report` receipt roles. |
 | **Hiram CAM** | `hiram cam` invokes `hiram-cam` | `hiram-cam` · `faenor hiram cam status` and `probe` | `analyze.v1` produces B-Rep metrics, feature evidence, a GLB and a face map. Optional `cam.v1` produces the program, setup and simulation evidence for each operation. |
 
 The `hiram` CLI selects a local worker. Each worker runs as its own service with a private socket, journal authority, queue, storage budget, pack versions and lifecycle. Installing or upgrading one must leave the other operational. A CNC shop can analyze geometry and review external NC without installing OrcaSlicer or CamCraft. An FDM shop needs no CAD libraries.
 
 Share the Rust implementation of framing, authenticated transport, job identity, durable admission, lookup, cancellation, receipts, retention and recovery where both workers agree. Keep engine adapters and typed artifact validation inside their worker. Start with pinned adapters. Revisit a public plugin interface when another engine demonstrates a common contract. Neither worker receives machine credentials, starts a machine, sets a price or approves a release.
 
-The [v1 contract](../workers/orca/spec/v1/README.md) and [Core verifier](https://github.com/vaquero-labs/faenor/blob/1e0e92faaa6723fac74a54c8b28c6fe9c3fa9419/internal/orca/client.go#L124) assume one plate and two successful artifacts. The [current journal](../workers/orca/src/journal.rs#L152) caps all staged uploads at 64 MiB. Hiram CAM needs a separate storage budget for concurrent inputs, manifests, outputs and unacknowledged receipts. Reject over-budget requests before starting compute.
+The [v1 contract](../workers/orca/spec/v1/README.md) and [Core verifier](https://github.com/vaquero-labs/faenor/blob/1e0e92faaa6723fac74a54c8b28c6fe9c3fa9419/internal/orca/client.go#L124) assume one plate and two successful artifacts. The [Orca adapter](../workers/orca/src/journal.rs) caps all staged uploads at 64 MiB. Hiram CAM needs a separate storage budget for concurrent inputs, manifests, outputs and unacknowledged receipts. Reject over-budget requests before starting compute.
 
 ### Global rename and home migration
 

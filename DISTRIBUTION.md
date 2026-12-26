@@ -1,18 +1,43 @@
-# Distribution status
+# Licensing and release checks
 
-The repository contains the imported worker source, Hiram changes and examples.
-No project license has been selected yet. Keep public binary releases, image
-publication and bundled engine redistribution on hold pending maintainer review.
+Hiram's own code, including the imported worker, is available under the
+[GNU Affero General Public License version 3 only](LICENSE) (AGPL-3.0-only).
+Commercial use is welcome. No purchase or upstream contribution is required.
+When you modify the software and users interact with your modified version
+remotely over a network, offer those users the corresponding source for
+that version at no charge. See [AGPL sections 4–6 and 13](https://opensource.org/license/agpl-3.0)
+for distribution and network obligations.
 
-- Keep the [3MF Consortium](workers/orca/examples/licenses/3mf-consortium.txt)
-  and [Gleinkaa](workers/orca/examples/licenses/gleinkaa.txt) notices with the
-  examples. The worker embeds both texts.
-- The normal build contains no OrcaSlicer image. Local installation uses a
-  separately supplied or downloaded 2.5.3 release. Review the upstream license,
-  corresponding source, preset and native dependency notices before distributing
-  any engine, offline image or container.
-- Review the dependency inventory in [Cargo.lock](Cargo.lock) and the native
-  libraries linked on each target. Include applicable license texts and a build
-  manifest with any release. Keep signing keys outside the checkout.
-- The CAM contract contains no OCCT, commercial feature recognition, CamCraft
-  or post code. Review those components separately before enabling them.
+Contribute code you have the right to offer under the project license.
+Identify imported files, their sources and their terms in your pull request.
+This repository makes no separate proprietary license grant.
+
+## What goes in a build
+
+- The normal binaries contain no OrcaSlicer engine. Keep both
+  [example notices](workers/orca/examples/licenses/) with the models.
+  The native preview includes those notices, the project license and the
+  [locked Rust dependency notices](THIRD_PARTY_NOTICES.txt). Update the
+  notices with [Cargo.lock](Cargo.lock). Review target-specific system
+  libraries, Rust runtime and Go notices for each distribution.
+- The installer can provision [OrcaSlicer 2.5.3](https://github.com/OrcaSlicer/OrcaSlicer/blob/v2.5.3/README.md#license)
+  separately. It runs as a subprocess. Its [license](https://github.com/OrcaSlicer/OrcaSlicer/blob/v2.5.3/LICENSE.txt),
+  optional components, presets and assets retain their own terms. Keep the
+  offline build and engine container local pending a redistribution review.
+  Do not bundle proprietary networking plugins.
+- The CAM fixtures exercise a protocol. They contain no CAD or programming
+  engine. Before adding one, record its source revision, notices and terms.
+  Review [OCCT and its LGPL exception](https://github.com/Open-Cascade-SAS/OCCT#license),
+  [Analysis Situs core](https://analysissitus.org/license.html) and the
+  [commercial recognition features](https://www.analysissitus.org/features/features_recognize-cnc-milling-features.html)
+  separately. Check [CamCraft's license](https://github.com/NeoTech/Camcraft/blob/main/LICENSE),
+  [notices](https://github.com/NeoTech/Camcraft/blob/main/NOTICE), assets
+  and each post at the revision selected for programming.
+
+## Before publishing binaries
+
+Pair every binary with the complete corresponding source, including exact
+build and installation scripts. Verify signatures and checksums on a clean
+host. Review the native dependency inventory, upstream source obligations
+and any extra terms for bundled files. Keep private keys, journals and
+engine downloads outside the source archive. A local preview is unsigned.

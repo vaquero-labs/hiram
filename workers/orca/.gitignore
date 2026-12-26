@@ -7,6 +7,6 @@
 .env
 /spool/
 
-/.orcaworker/
+/.hiram/
 /boss.json
 /result/

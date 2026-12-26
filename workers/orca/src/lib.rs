@@ -5,7 +5,7 @@ mod archive;
 mod inspect;
 mod platform;
 mod project;
-mod sqlite;
+use hiram_runtime::sqlite;
 
 pub mod client;
 pub mod journal;
@@ -14,5 +14,4 @@ pub mod protocol;
 pub mod service;
 pub mod tools;
 
-pub use platform::sha256;
-pub type Result<T> = std::result::Result<T, &'static str>;
+pub use hiram_runtime::{Result, sha256};

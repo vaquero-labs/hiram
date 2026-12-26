@@ -1,9 +1,9 @@
-use orca_worker::{journal::*, protocol::*, sha256};
+use hiram_orca::{journal::*, protocol::*, sha256};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const PROJECT: &[u8] = orca_worker::orca::BASELINE;
+const PROJECT: &[u8] = hiram_orca::orca::BASELINE;
 const MANIFEST: &[u8] = include_bytes!("../spec/v1/manifest.json");
 
 struct Temp(PathBuf);
@@ -24,7 +24,7 @@ fn pins() -> Pins {
     Pins { worker_sha256:"1".repeat(64), pack_sha256:"2".repeat(64), profiles_sha256:"3".repeat(64) }
 }
 
-fn rpc(db: &Journal, op: Op) -> orca_worker::Result<Reply> {
+fn rpc(db: &Journal, op: Op) -> hiram_orca::Result<Reply> {
     db.handle(op, Some(&pins()), &Value::Null)
 }
 
@@ -118,8 +118,8 @@ fn success_vectors_match_journal_and_payload_hashes() {
 fn stdio_preserves_tombstone_without_engine() {
     use std::process::{Command, Stdio};
     let temp = Temp::new();
-    let start = || Command::new(env!("CARGO_BIN_EXE_orca-worker"))
-        .args(["serve", "--stdio"]).env("ORCA_WORKER_HOME",&temp.0)
+    let start = || Command::new(env!("CARGO_BIN_EXE_hiram-orca"))
+        .args(["serve", "--stdio"]).env("HIRAM_HOME",&temp.0)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().unwrap();
     let mut worker = start();
@@ -264,7 +264,7 @@ fn two_losses_exhaust_budget() {
     rpc(&db,Op::Submit("lost".into(),h,Default::default())).unwrap();
     let job = db.claim(&pins()).unwrap().unwrap();
     assert_eq!(job.key,"lost");
-    assert_eq!(job.project, PROJECT);
+    assert_eq!(job.inputs[0], PROJECT);
     drop(db);
     let db = temp.open();
     db.claim(&pins()).unwrap().unwrap();
@@ -277,7 +277,7 @@ fn two_losses_exhaust_budget() {
 #[test]
 fn concurrent_admission_and_abrupt_exit() {
     // One process owns the journal. Submitters race for its writer queue.
-    if let Ok(spool) = std::env::var("ORCA_TEST_CRASH_SPOOL") {
+    if let Ok(spool) = std::env::var("HIRAM_ORCA_TEST_CRASH_SPOOL") {
         let db = Journal::open(std::path::Path::new(&spool), 1).unwrap();
         let h = stage(&db);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -305,7 +305,7 @@ fn concurrent_admission_and_abrupt_exit() {
     let dir = Temp::new();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","concurrent_admission_and_abrupt_exit"])
-        .env("ORCA_TEST_CRASH_SPOOL", &dir.0)
+        .env("HIRAM_ORCA_TEST_CRASH_SPOOL", &dir.0)
         .status().unwrap();
     assert_eq!(result.code(), Some(42));
     let db = dir.open();
@@ -347,4 +347,133 @@ fn artifact_commit_membership_and_ack() {
     assert_eq!(sha256(&receipt),hash);
     rpc(&db,Op::Ack("archive".into(),hash.into())).unwrap();
     assert_eq!(rpc(&db,get("archive","receipt")).unwrap().1,receipt);
+}
+
+fn migrate(old: &std::path::Path, new: &std::path::Path, mode: &str, expected: bool) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hiram-orca"))
+        .env_clear().env("HIRAM_HOME", new)
+        .args(["migrate", "--from"]).arg(old).arg(mode).output().unwrap();
+    assert_eq!(output.status.success(), expected, "{mode}: {} {}", String::from_utf8_lossy(&output.stdout),
+               String::from_utf8_lossy(&output.stderr));
+}
+
+fn start_blocked(root: &std::path::Path) {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_hiram-orca"))
+        .env_clear().env("HIRAM_HOME", root).args(["serve","--stdio"]).output().unwrap();
+    assert!(!status.status.success());
+    assert!(status.stdout.is_empty());
+}
+
+#[test]
+fn migration_preserves_v1_evidence_and_fences_both_directions() {
+    use std::fs;
+    let temp = Temp::new();
+    let old = temp.0.join(".orcaworker");
+    let new = temp.0.join(".hiram");
+    let state = new.join(".orca-migration");
+    let target = new.join("orca");
+    let data = old.join("data");
+    private_dir(&old).unwrap();
+    private_dir(&old.join("bin")).unwrap();
+    fs::write(old.join("bin/orca-worker"), b"original").unwrap();
+    let db = Journal::open(&data, 1).unwrap();
+    let hash = stage(&db);
+    let submit = || Op::Submit("legacy".into(),hash.clone(), Labels::default());
+    rpc(&db,submit()).unwrap();
+    let claim = db.claim(&pins()).unwrap().unwrap();
+    migrate(&old,&new,"--dry-run",false); // live writer
+    db.finish("legacy",&claim.token, Ok(Outputs {
+        package: b"package".to_vec(),report:b"{}".to_vec(),
+    })).unwrap();
+    let job = rpc(&db,submit()).unwrap().0;
+    let h = job["receiptSha256"].as_str().unwrap();
+    let get = |role: &str| Op::Get("legacy".into(),h.into(),role.into());
+    let receipt = rpc(&db,get("receipt")).unwrap().1;
+    drop(db);
+    // Strip the two additions to the imported v1 schema and on-disk layout.
+    hiram_runtime::sqlite::Db::open(&data.join("journal.sqlite3").canonicalize().unwrap()).unwrap()
+        .run("DROP TABLE job_inputs", &[]).unwrap();
+    fs::remove_file(data.join("authority")).unwrap();
+    let original = fs::read(data.join("journal.sqlite3")).unwrap();
+    migrate(&old,&new,"--dry-run",true);
+    assert!(!new.exists());
+    start_blocked(&new);
+    assert!(!target.join("data/journal.sqlite3").exists());
+    migrate(&old,&new,"--apply",true);
+    assert!(old.is_file());
+    assert!(!target.join("bin/orca-worker").exists());
+    assert_eq!(fs::read(state.join("backup/bin/orca-worker")).unwrap(),b"original");
+    assert_eq!(fs::read(state.join("backup/data/journal.sqlite3")).unwrap(),original);
+
+    // Simulate interruption after retiring the old path but before publication.
+    fs::remove_file(state.join("ready")).unwrap();
+    fs::rename(&target, state.join("abandoned")).unwrap();
+    start_blocked(&new);
+    migrate(&old,&new,"--apply",true);
+    // Resume after publication and repeat a completed migration.
+    fs::remove_file(state.join("ready")).unwrap();
+    migrate(&old,&new,"--apply",true);
+    migrate(&old,&new,"--apply",true);
+    assert!(new.join("bin/hiram-orca").is_file());
+    let db = Journal::open(&target.join("data"), 1).unwrap();
+    assert_eq!(rpc(&db,Op::Lookup("legacy".into())).unwrap().0,job);
+    assert_eq!(rpc(&db,get("receipt")).unwrap().1,receipt);
+    assert_eq!(rpc(&db,get("sliced_package")).unwrap().1,b"package");
+    assert!(db.claim(&pins()).unwrap().is_none());
+    migrate(&old,&new,"--rollback",false); // new writer
+    drop(db);
+    migrate(&old,&new,"--rollback",true);
+    assert_eq!(fs::read(data.join("journal.sqlite3")).unwrap(),original);
+    start_blocked(&new);
+    migrate(&old,&new,"--apply",true);
+    let db = Journal::open(&target.join("data"), 1).unwrap();
+    let ack = || Op::Ack("legacy".into(),h.into());
+    let first = rpc(&db,ack()).unwrap().0;
+    drop(db);
+    let db = Journal::open(&target.join("data"), 1).unwrap();
+    assert_eq!(rpc(&db,ack()).unwrap().0,first);
+    drop(db);
+    migrate(&old,&new,"--rollback",false); // a new disposition cannot disappear
+    assert!(old.is_file());
+}
+
+#[test]
+fn migration_rejects_pending_jobs_and_changed_or_occupied_homes() {
+    use std::fs;
+    let temp = Temp::new();
+    let old = temp.0.join("legacy");
+    let new = temp.0.join("new");
+    private_dir(&old).unwrap();
+    let db = Journal::open(&old.join("data"), 1).unwrap();
+    let hash = stage(&db);
+    rpc(&db,Op::Submit("queued".into(),hash.clone(),Labels::default())).unwrap();
+    drop(db);
+    migrate(&old,&new,"--apply",false);
+    let db = Journal::open(&old.join("data"), 1).unwrap();
+    rpc(&db,Op::Cancel("queued".into(),hash)).unwrap();
+    drop(db);
+    migrate(&old,&new,"--apply",true);
+    fs::write(new.join(".orca-migration/backup/unrelated"),b"drift").unwrap();
+    migrate(&old,&new,"--apply",false);
+    migrate(&old,&new,"--rollback",false);
+    fs::rename(new.join("orca/data/journal.sqlite3"),new.join("detached")).unwrap();
+    start_blocked(&new);
+    assert!(!new.join("orca/data/journal.sqlite3").exists());
+    let other = temp.0.join("occupied");
+    private_dir(&other.join("orca")).unwrap();
+    migrate(&new.join(".orca-migration/backup"),&other,"--apply",false);
+}
+
+#[test]
+fn lost_journal_or_identity_does_not_create_a_new_authority() {
+    let dir = Temp::new();
+    let original = dir.open().authority;
+    let path = dir.0.join("journal.sqlite3");
+    std::fs::rename(&path,dir.0.join("moved")).unwrap();
+    assert!(matches!(Journal::open(&dir.0,1),Err("journal_missing")));
+    assert!(!path.exists());
+    std::fs::rename(dir.0.join("moved"),&path).unwrap();
+    hiram_runtime::sqlite::Db::open(&path.canonicalize().unwrap()).unwrap().run("DELETE FROM identity", &[]).unwrap();
+    assert!(Journal::open(&dir.0,1).is_err());
+    assert_eq!(std::fs::read_to_string(dir.0.join("authority")).unwrap(), original);
 }

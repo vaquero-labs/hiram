@@ -344,7 +344,7 @@ pub(super) fn run(home: &Path, args: &[String]) -> Result<()> {
     for &slots in &opt.slots {
         eprintln!("Measuring {slots} slot(s), {} jobs, {} interruptions", opt.jobs, opt.restarts);
         let scratch = sandbox(home, &data)?;
-        let run = measure(&scratch.0, &pins, &parts, &opt, slots)
+        let run = measure(&scratch.0.join("orca"), &pins, &parts, &opt, slots)
             .map_err(|e| format!("Stopped at {slots} slot(s). {e} No partial report written."))?;
         report["runs"].as_array_mut().unwrap().push(run);
     }

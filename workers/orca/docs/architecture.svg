@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="358" viewBox="0 0 880 358" role="img" aria-labelledby="title desc">
-  <title id="title">Orca Worker architecture</title>
+  <title id="title">Hiram Orca architecture</title>
   <desc id="desc">A client sends a 3MF file and a key to a Rust supervisor. The supervisor runs up to N OrcaSlicer processes. SQLite stores jobs, results, and receipts. One supervisor owns each database.</desc>
   <!-- Icons from Devicon (Rust and SQLite), OrcaSlicer 2.5.3 and stack-diagram.
        Made with https://github.com/caru-ini/stack-diagram -->
@@ -42,7 +42,7 @@
   <rect width="880" height="358" rx="14" class="paper"/>
   <rect width="880" height="358" rx="14" fill="url(#grid)"/>
   <rect x="274" y="16" width="588" height="326" rx="14" class="group"/>
-  <text class="a" x="293" y="48">Orca Worker</text>
+  <text class="a" x="293" y="48">Hiram Orca</text>
   <path class="e" d="M138 145 H338" marker-end="url(#ar)"/>
   <text class="el a" x="212" y="135" text-anchor="middle">3MF + key</text>
   <path class="e" d="M338 175 H138" marker-end="url(#ar)"/>

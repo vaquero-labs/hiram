@@ -153,7 +153,7 @@ impl Engine {
         platform::kill_group(child.id());
         child.wait().map_err(|_| "engine_failed")?;
         let logs = [stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()];
-        if result.is_err() && std::env::var_os("ORCA_DIAGNOSTICS").is_some() {
+        if result.is_err() && std::env::var_os("HIRAM_ORCA_DIAGNOSTICS").is_some() {
             for bytes in logs { eprintln!("{:?}", String::from_utf8_lossy(&bytes)); }
         }
         result?;
