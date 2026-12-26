@@ -153,3 +153,19 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn embedded_profile_ids_are_part_of_slice_v1() {
+    let path = std::env::temp_dir().join(crate::platform::random_id().unwrap());
+    let _cleanup = crate::orca::Scratch(path.clone());
+    let paths = profiles(&path).unwrap();
+    for (file, (id, base)) in paths.iter().zip([
+        ("Orca Worker process", "0.20mm Standard @BBL A1M"),
+        ("Orca Worker machine", "Bambu Lab A1 mini 0.4 nozzle"),
+        ("Orca Worker filament", "Generic PLA @BBL A1M"),
+    ]) {
+        let value: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(value["name"], id);
+        assert_eq!(value["inherits"], base);
+    }
+}

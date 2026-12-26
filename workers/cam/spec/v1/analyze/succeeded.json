@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "call-2",
+  "ok": true,
+  "body": {
+    "authority": "shop-01",
+    "key": "demo-analyze",
+    "jobId": "j-analyze",
+    "manifestSha256": "281e2dfd8f8c75847df564f17daf7ea250dca38e976ae58d7ae715964d0c4b5a",
+    "state": "succeeded",
+    "execution": 1,
+    "code": "ok",
+    "receiptSha256": "f8dacd8a5738f5d0dec33c02c93eff4e86e909b3e12530a8cf5e38ae980bc066",
+    "revision": 3,
+    "availability": "retained"
+  }
+}

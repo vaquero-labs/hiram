@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "authority": "shop-01",
+  "key": "demo-analyze",
+  "jobId": "j-analyze",
+  "manifestSha256": "281e2dfd8f8c75847df564f17daf7ea250dca38e976ae58d7ae715964d0c4b5a",
+  "state": "succeeded",
+  "execution": 1,
+  "code": "ok",
+  "kind": "analyze.v1",
+  "pins": {
+    "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "brepPackSha256": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "finishedAt": "2026-12-26T12:00:00Z",
+  "artifacts": [
+    {
+      "role": "metrics",
+      "sha256": "177a7ea3611fe6b138557deaf44941614b66c0ece1766308044c8b65c8ba2123",
+      "bytes": 7
+    },
+    {
+      "role": "features",
+      "sha256": "5b8a8b56dada6ce7567442b4935298df7de2badd7becdcf4915a59487338ca4b",
+      "bytes": 8
+    },
+    {
+      "role": "glb",
+      "sha256": "8bc31540bd104a36b11b1061925e19e4bd8be22607025a5bb131d389a3cdbc40",
+      "bytes": 3
+    },
+    {
+      "role": "face_map",
+      "sha256": "63bf2a00caf31e41bb0c5cfbc28daf6a4085282d3c627c804a456d38ec95fd9c",
+      "bytes": 8
+    }
+  ]
+}

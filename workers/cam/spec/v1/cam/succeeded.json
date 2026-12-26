@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "call-2",
+  "ok": true,
+  "body": {
+    "authority": "shop-01",
+    "key": "demo-cam",
+    "jobId": "j-cam",
+    "manifestSha256": "c03b670db7665cbd87c02b83f49bca0f7b977adac3b063491527f16bde2517c0",
+    "state": "succeeded",
+    "execution": 1,
+    "code": "ok",
+    "receiptSha256": "8221c8821dab21d2fe195023e8c57a18228effa27394087df60737b597a3ccd0",
+    "revision": 3,
+    "availability": "retained"
+  }
+}

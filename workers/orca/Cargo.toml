@@ -5,12 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-libc = "0.2"
-memmap2 = "0.9"
+hiram-runtime.workspace = true
+libc.workspace = true
 roxmltree = "0.20"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde.workspace = true
+serde_json.workspace = true
 
-[profile.release]
-strip = true
-lto = "thin"
+[dev-dependencies]
+hiram-cam-contract = { path = "../cam" }

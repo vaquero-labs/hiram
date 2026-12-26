@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "call-1",
+  "authority": "shop-01",
+  "op": "submit",
+  "body": {
+    "key": "demo-cam",
+    "manifestSha256": "c03b670db7665cbd87c02b83f49bca0f7b977adac3b063491527f16bde2517c0"
+  }
+}

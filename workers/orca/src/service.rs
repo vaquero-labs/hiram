@@ -59,7 +59,7 @@ fn stdio(mut input: impl BufRead, mut out: impl Write, authority: &str,
          calls: &mpsc::SyncSender<Call>) -> io::Result<()> {
     while !input.fill_buf()?.is_empty() {
         let mut id = String::from("invalid");
-        let op = read_message(&mut input, authority, &mut id);
+        let op = SLICE.read_message(&mut input, authority, &mut id);
         let malformed = op.is_err();
         let outcome = op.and_then(|op| dispatch(op, calls));
         write_frame(&mut out, response(&id, outcome))?;

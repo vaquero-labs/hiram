@@ -1,0 +1,366 @@
+[
+  {
+    "name": "wrong plate",
+    "path": "workers/orca/spec/v1/manifest.json",
+    "old": "\"plate\": 1",
+    "new": "\"plate\": 2",
+    "valid": false
+  },
+  {
+    "name": "project limit",
+    "path": "workers/orca/spec/v1/manifest.json",
+    "old": "32768",
+    "new": "4194304",
+    "valid": true
+  },
+  {
+    "name": "project overflow",
+    "path": "workers/orca/spec/v1/manifest.json",
+    "old": "32768",
+    "new": "4194305",
+    "valid": false
+  },
+  {
+    "name": "slice drift",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "2222222222222222222222222222222222222222222222222222222222222222",
+    "new": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "valid": false
+  },
+  {
+    "name": "slice output limit",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "\"bytes\": 447400",
+    "new": "\"bytes\": 33553903",
+    "valid": true
+  },
+  {
+    "name": "slice output overflow",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "\"bytes\": 447400",
+    "new": "\"bytes\": 33553904",
+    "valid": false
+  },
+  {
+    "name": "slice duplicate role",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "\"sliced_package\"",
+    "new": "\"report\"",
+    "valid": false
+  },
+  {
+    "name": "slice foreign role",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "\"sliced_package\"",
+    "new": "\"other\"",
+    "valid": false
+  },
+  {
+    "name": "slice bad artifact",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "5bad609cfea402c9bfa92cb9a66001dc5f627b86f2400a16a0c3e99f132feaae",
+    "new": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "valid": false
+  },
+  {
+    "name": "slice mismatch",
+    "path": "workers/orca/spec/v1/receipt.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "slice invalid version",
+    "path": "workers/orca/spec/v1/submit.json",
+    "old": "\"v\":",
+    "new": "\"v\":2,\"v\":",
+    "valid": false
+  },
+  {
+    "name": "slice authority",
+    "path": "workers/orca/spec/v1/submit.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "slice extra field",
+    "path": "workers/orca/spec/v1/submit.json",
+    "old": "\"key\":",
+    "new": "\"extra\":1,\"key\":",
+    "valid": false
+  },
+  {
+    "name": "slice path key",
+    "path": "workers/orca/spec/v1/submit.json",
+    "old": "\"key\":",
+    "new": "\"key\":\"../\",\"duplicate\":",
+    "valid": false
+  },
+  {
+    "name": "slice duplicate tags",
+    "path": "workers/orca/spec/v1/submit.json",
+    "old": "\"key\":",
+    "new": "\"tags\":[\"a\",\"a\"],\"key\":",
+    "valid": false
+  },
+  {
+    "name": "slice invalid digest",
+    "path": "workers/orca/spec/v1/manifest.json",
+    "old": "1111111111111111111111111111111111111111111111111111111111111111",
+    "new": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "valid": false
+  },
+  {
+    "name": "analyze exact aggregate",
+    "path": "workers/cam/spec/v1/analyze/manifest.json",
+    "old": "48000",
+    "new": "67107840",
+    "valid": true
+  },
+  {
+    "name": "analyze input overflow",
+    "path": "workers/cam/spec/v1/analyze/manifest.json",
+    "old": "48000",
+    "new": "67107841",
+    "valid": false
+  },
+  {
+    "name": "analyze missing pin",
+    "path": "workers/cam/spec/v1/analyze/manifest.json",
+    "old": "\"brepPackSha256\"",
+    "new": "\"unknown\"",
+    "valid": false
+  },
+  {
+    "name": "analyze wrong kind",
+    "path": "workers/cam/spec/v1/analyze/manifest.json",
+    "old": "analyze.v1",
+    "new": "slice.v1",
+    "valid": false
+  },
+  {
+    "name": "analyze drift",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "2222222222222222222222222222222222222222222222222222222222222222",
+    "new": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "valid": false
+  },
+  {
+    "name": "analyze output limit",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "\"bytes\": 7",
+    "new": "\"bytes\": 134217709",
+    "valid": true
+  },
+  {
+    "name": "analyze output overflow",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "\"bytes\": 7",
+    "new": "\"bytes\": 134217710",
+    "valid": false
+  },
+  {
+    "name": "analyze duplicate role",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "\"metrics\"",
+    "new": "\"features\"",
+    "valid": false
+  },
+  {
+    "name": "analyze foreign role",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "\"metrics\"",
+    "new": "\"other\"",
+    "valid": false
+  },
+  {
+    "name": "analyze bad artifact",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "177a7ea3611fe6b138557deaf44941614b66c0ece1766308044c8b65c8ba2123",
+    "new": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "valid": false
+  },
+  {
+    "name": "analyze mismatch",
+    "path": "workers/cam/spec/v1/analyze/receipt.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "analyze invalid version",
+    "path": "workers/cam/spec/v1/analyze/submit.json",
+    "old": "\"v\":",
+    "new": "\"v\":2,\"v\":",
+    "valid": false
+  },
+  {
+    "name": "analyze authority",
+    "path": "workers/cam/spec/v1/analyze/submit.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "analyze extra field",
+    "path": "workers/cam/spec/v1/analyze/submit.json",
+    "old": "\"key\":",
+    "new": "\"extra\":1,\"key\":",
+    "valid": false
+  },
+  {
+    "name": "analyze path key",
+    "path": "workers/cam/spec/v1/analyze/submit.json",
+    "old": "\"key\":",
+    "new": "\"key\":\"../\",\"duplicate\":",
+    "valid": false
+  },
+  {
+    "name": "analyze duplicate tags",
+    "path": "workers/cam/spec/v1/analyze/submit.json",
+    "old": "\"key\":",
+    "new": "\"tags\":[\"a\",\"a\"],\"key\":",
+    "valid": false
+  },
+  {
+    "name": "analyze invalid digest",
+    "path": "workers/cam/spec/v1/analyze/manifest.json",
+    "old": "1111111111111111111111111111111111111111111111111111111111111111",
+    "new": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "valid": false
+  },
+  {
+    "name": "cam exact aggregate",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "48000",
+    "new": "67107840",
+    "valid": true
+  },
+  {
+    "name": "cam input overflow",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "48000",
+    "new": "67107841",
+    "valid": false
+  },
+  {
+    "name": "cam missing pin",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "\"brepPackSha256\"",
+    "new": "\"unknown\"",
+    "valid": false
+  },
+  {
+    "name": "cam wrong kind",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "cam.v1",
+    "new": "slice.v1",
+    "valid": false
+  },
+  {
+    "name": "cam drift",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "2222222222222222222222222222222222222222222222222222222222222222",
+    "new": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "valid": false
+  },
+  {
+    "name": "missing post",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "\"postPackSha256\"",
+    "new": "\"machine\"",
+    "valid": false
+  },
+  {
+    "name": "bad operation",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "op-10",
+    "new": "../op",
+    "valid": false
+  },
+  {
+    "name": "cam output limit",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "\"bytes\": 7",
+    "new": "\"bytes\": 134217713",
+    "valid": true
+  },
+  {
+    "name": "cam output overflow",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "\"bytes\": 7",
+    "new": "\"bytes\": 134217714",
+    "valid": false
+  },
+  {
+    "name": "cam duplicate role",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "\"program\"",
+    "new": "\"setup\"",
+    "valid": false
+  },
+  {
+    "name": "cam foreign role",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "\"program\"",
+    "new": "\"other\"",
+    "valid": false
+  },
+  {
+    "name": "cam bad artifact",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "1310ca2c8932dbd118668bd97442558a3e1f546b5e15c69699dfbd6024f548d8",
+    "new": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "valid": false
+  },
+  {
+    "name": "cam mismatch",
+    "path": "workers/cam/spec/v1/cam/receipt.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "cam invalid version",
+    "path": "workers/cam/spec/v1/cam/submit.json",
+    "old": "\"v\":",
+    "new": "\"v\":2,\"v\":",
+    "valid": false
+  },
+  {
+    "name": "cam authority",
+    "path": "workers/cam/spec/v1/cam/submit.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "cam extra field",
+    "path": "workers/cam/spec/v1/cam/submit.json",
+    "old": "\"key\":",
+    "new": "\"extra\":1,\"key\":",
+    "valid": false
+  },
+  {
+    "name": "cam path key",
+    "path": "workers/cam/spec/v1/cam/submit.json",
+    "old": "\"key\":",
+    "new": "\"key\":\"../\",\"duplicate\":",
+    "valid": false
+  },
+  {
+    "name": "cam duplicate tags",
+    "path": "workers/cam/spec/v1/cam/submit.json",
+    "old": "\"key\":",
+    "new": "\"tags\":[\"a\",\"a\"],\"key\":",
+    "valid": false
+  },
+  {
+    "name": "cam invalid digest",
+    "path": "workers/cam/spec/v1/cam/manifest.json",
+    "old": "1111111111111111111111111111111111111111111111111111111111111111",
+    "new": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "valid": false
+  }
+]

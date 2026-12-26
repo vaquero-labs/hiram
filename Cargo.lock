@@ -3,6 +3,25 @@
 version = 4
 
 [[package]]
+name = "hiram-cam-contract"
+version = "0.1.0"
+dependencies = [
+ "hiram-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hiram-runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memmap2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -33,8 +52,9 @@ dependencies = [
 name = "orca-worker"
 version = "0.1.0"
 dependencies = [
+ "hiram-cam-contract",
+ "hiram-runtime",
  "libc",
- "memmap2",
  "roxmltree",
  "serde",
  "serde_json",
