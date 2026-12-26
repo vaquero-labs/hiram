@@ -19,9 +19,11 @@ role set. Failed or cancelled jobs carry no artifacts. The receipt itself is sep
 The [CAM types](../../workers/cam/src/lib.rs) define the two proposed contracts.
 Both pin the worker and B-Rep pack. Programming also pins CamCraft, the post,
 kinematics and tool library. Submit one operation per job with the analysis receipt
-digest and a plan describing the setup. The CAM examples use illustrative inputs
+digest and a plan describing the setup. The CAM wire vectors use illustrative inputs
 and role names as synthetic output bytes. They exercise contracts only. No CAM
-capability is advertised by the Orca service.
+capability is advertised by the Orca service. The separate
+[CAM preview](../../workers/cam/README.md) supports only `analyze.v1`
+without a drawing for [four NIST STEP inputs](../../workers/cam/examples/README.md).
 
 [SHA256SUMS](SHA256SUMS) fixes the original slice vectors, project bytes and CAM examples.
 [cases.json](cases.json) replaces the first literal occurrence in the specified file.

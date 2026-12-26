@@ -25,8 +25,16 @@ This repository makes no separate proprietary license grant.
   optional components, presets and assets retain their own terms. Keep the
   offline build and engine container local pending a redistribution review.
   Do not bundle proprietary networking plugins.
-- The CAM fixtures exercise a protocol. They contain no CAD or programming
-  engine. Before adding one, record its source revision, notices and terms.
+- The [CAM examples](workers/cam/examples/README.md) preserve the original
+  NIST STEP files under [NIST's published terms](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0).
+  Hiram ships its own analysis adapter. Users separately install the
+  [OCP bindings](https://pypi.org/project/cadquery-ocp-novtk/8.0.1.2.0/)
+  (Apache-2.0) and their native dependencies. The tested wheel uses
+  [Open CASCADE Technology 8.0.1](https://github.com/Open-Cascade-SAS/OCCT/tree/V8_0_1),
+  copyright © OPEN CASCADE SAS, under LGPL-2.1-only with the OCCT exception
+  1.0. Keep the wheel's license files, build manifest, corresponding source
+  information and third-party notices together if redistributing it.
+- No commercial feature SDK, post or programming engine is included.
   Review [OCCT and its LGPL exception](https://github.com/Open-Cascade-SAS/OCCT#license),
   [Analysis Situs core](https://analysissitus.org/license.html) and the
   [commercial recognition features](https://www.analysissitus.org/features/features_recognize-cnc-milling-features.html)

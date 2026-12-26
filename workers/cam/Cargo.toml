@@ -1,5 +1,5 @@
 [package]
-name = "hiram-cam-contract"
+name = "hiram-cam"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
@@ -9,3 +9,6 @@ publish = false
 hiram-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[lib]
+name = "hiram_cam_contract"

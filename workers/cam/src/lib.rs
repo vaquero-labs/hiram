@@ -1,6 +1,6 @@
 //! Typed v1 contract only. Nothing here advertises an installed CAM capability.
 use hiram_runtime::{Result, protocol::*};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const INPUT: usize = 64 << 20;
 pub const ANALYZE: Wire = Wire {
@@ -21,14 +21,14 @@ pub struct Blob {
     pub bytes: usize,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AnalysisPins {
     pub worker_sha256: String,
     pub brep_pack_sha256: String,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProgramPins {
     pub worker_sha256: String,

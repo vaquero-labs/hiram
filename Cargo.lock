@@ -7,7 +7,7 @@ name = "hiram"
 version = "0.1.0"
 
 [[package]]
-name = "hiram-cam-contract"
+name = "hiram-cam"
 version = "0.1.0"
 dependencies = [
  "hiram-runtime",
@@ -19,7 +19,7 @@ dependencies = [
 name = "hiram-conformance"
 version = "0.1.0"
 dependencies = [
- "hiram-cam-contract",
+ "hiram-cam",
  "hiram-orca",
  "hiram-runtime",
  "serde_json",

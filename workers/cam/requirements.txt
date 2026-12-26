@@ -1,0 +1,2 @@
+cadquery-ocp-novtk==8.0.1.2.0
+cadquery-ocp-proxy==8.0.1.2.0

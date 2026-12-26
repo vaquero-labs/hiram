@@ -401,7 +401,9 @@ The H01 and H02 source is available in the [workspace](../Cargo.toml).
 Run `make check` from the workspace root. See the [shared contract vectors](../spec/v1/README.md),
 [Orca operator guide](../workers/orca/README.md) and [offline migration guide](migration.md).
 In Faenor Core, **Hiram FDM** uses the Hiram Orca worker for the synthetic
-slicing probe. The H03 and H04 CAM services remain separate milestones.
+slicing probe. The [H03 analysis preview](../workers/cam/README.md) runs the
+[NIST benchmark corpus](../workers/cam/examples/README.md). General STEP and
+drawing intake and H04 programming remain outside this release.
 
 ### One project, two independently installed workers
 

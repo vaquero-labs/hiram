@@ -8,5 +8,5 @@ publish = false
 [dev-dependencies]
 hiram-runtime.workspace = true
 hiram-orca = { path = "../workers/orca" }
-hiram-cam-contract = { path = "../workers/cam" }
+hiram-cam-contract = { package = "hiram-cam", path = "../workers/cam" }
 serde_json.workspace = true

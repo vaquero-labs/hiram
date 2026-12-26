@@ -30,6 +30,10 @@ pub trait Adapter: Default {
     fn artifacts(output: &Self::Outputs) -> Vec<(&str, &[u8])>;
     fn store(db: &Db, key: &str, output: &Self::Outputs) -> Result<()>;
     fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>>;
+    /// Check space for a newly admitted key inside the same writer transaction.
+    fn reserve(_db: &Db, _cancel: bool) -> Result<()> {
+        Ok(())
+    }
     fn expire(db: &Db, key: &str) -> Result<()>;
 }
 
@@ -262,6 +266,7 @@ impl<A: Adapter> Journal<A> {
             }
             return Ok(job);
         }
+        A::reserve(&self.db, cancel)?;
         let mut job = Job {
             authority: self.authority.clone(),
             key,

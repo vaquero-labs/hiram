@@ -4,3 +4,6 @@
 /target/
 /dist/
 .DS_Store
+/.venv-cam/
+__pycache__/
+/benchmarks/local.json
