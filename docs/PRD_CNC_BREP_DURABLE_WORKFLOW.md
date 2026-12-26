@@ -405,6 +405,12 @@ slicing probe. The [H03 analysis preview](../workers/cam/README.md) runs the
 [NIST benchmark corpus](../workers/cam/examples/README.md). General STEP and
 drawing intake and H04 programming remain outside this release.
 
+### Core enrollment and routing checkpoint
+
+Enable discovery independently at each site. An enrolled FDM capability permits Hiram FDM setup. A CNC machine needs positive travel and at least one explicit milling or turning process for Hiram CAM setup. Ignore the untouched demonstration printer and retired machines. Offline and maintenance machines allow setup only. Require an online exact process match for each operation. A mixed shop may show both cards. Laser and blade work uses neither. Recheck enrollment at admission and on replay. Preserve worker journals and evidence across fleet changes.
+
+The Core checkout tracks progress in `docs/cam-worker/spec-v1.md`. Its current scope includes the synthetic Orca workflow, an opt-in H03 public STEP probe and a held CNC operation plan. Worker discovery and a successful probe grant no production authority. The remaining customer, pricing, programming, inspection and pilot gates below still apply.
+
 ### One project, two independently installed workers
 
 Build **[Hiram](https://hiram.sh/)** as one Cargo workspace with shared Rust libraries and separate release artifacts. Use the existing [Hiram logo](https://hiram.sh/logo.svg) for the project, installer and Faenor integrations. Bundle the reviewed SVG locally so an offline shop never contacts the website. At launch, replace the current agent infrastructure description on the landing page and in its metadata and social previews. Publish installation and upgrade guides for both workers at `hiram.sh`.
