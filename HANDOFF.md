@@ -31,6 +31,26 @@ The Core integration is `hiram-orca`. Its only compute action is a pinned two-pa
 - Preserve `slice.v1`, one plate, `sliced_package` and `report`, opaque keys, authority, digest verification and ACK semantics. Keep old receipt readers. Reconcile outstanding jobs before switching. Migrate stopped homes with a verified backup, dry run, interruption recovery and one writer. Never create a blank replacement journal over an existing deployment.
 - Core uses `HIRAM_ORCA_*`, `faenor hiram orca status`, `faenor hiram orca probe` and `/api/admin/hiram/orca/{status,probe}`. Settings live at `/api/admin/settings/integrations/hiram-orca`. Hiram CAM gets its own integration after the contract is ready.
 
+## Machine time and pricing
+
+Keep the [slice report](workers/orca/spec/v1/report.json) in the Orca adapter. The shared runtime transports and retains the bytes. The report has two clocks.
+
+| Field | Meaning | Consumer |
+| --- | --- | --- |
+| `elapsedMs` | Time spent processing the slice, in milliseconds | Worker diagnostics |
+| `estimates.timeSeconds` | Positive, finite prediction for one whole plate, in seconds | Core exposes `estimatedMachineSeconds` after verifying the receipt, report and sliced package |
+
+Keep fractional seconds. A replay, retry or ACK adds no production time. For the pinned baseline, the [v1 example](workers/orca/spec/v1/report.json) predicts 744.684 seconds and records 261 ms of processing. At $36/hour the machine line is $7.45 for that plate before adjustments, regardless of how many parts it holds.
+
+Faenor Core owns actual production clocks and rates across processes. See Core’s `docs/pricing.md` and commits `5f98083` and `31dba41`.
+
+- For pricing previews, sum the intended plates once and supply `batchMachineSeconds` instead of per-part `minutes`. A synthetic probe never creates a production job or changes an invoice.
+- For actuals, `machineTime.totalElapsedSeconds` spans production across attempts, including setup, pauses and gaps. `runSeconds` counts all running. `completedRunSeconds` excludes failed and aborted work and supports a separate comparison at the quoted rate. Check QC before using that value for billing.
+- Replace cumulative `detail.machineTime` snapshots by job ID in event order. Deduplicate individual `machine.run_finished` and `machine.run_failed` attempts by `runId`. A matching `queue.auto_finished` can carry the same snapshot.
+- Keep these shop decisions out of the shared transport and future CAM adapters. A future CAM duration needs an explicit scope and units for its operation.
+
+For H02 acceptance, run Core’s `TestWorkerV1Contract`, `TestWorkerBinary`, `TestWorkerLabeledSlice` and `TestHiramManagedOrcaSlices` with all four enabled. Verify that both predictions survive restart. The reviewed fixture pair produced 744.684 s and 760.756 s with the pinned engine and profiles.
+
 ## Cross-repository verification
 
 From Faenor Core, set `HIRAM_REPO` to this checkout. The vector check works before H02. The binary check requires the new executable. Run the additional managed and socket slicing tests in Core's `docs/fdm-intent/shadow-probe.md` with reviewed pins before shipping.
