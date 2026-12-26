@@ -1,0 +1,1425 @@
+{
+  "startedUTC": "2026-12-26T22:37:39.939679+00:00",
+  "host": {
+    "system": "Darwin",
+    "version": "27.2.1",
+    "arch": "arm64",
+    "logicalCPUs": 12,
+    "cpu": "Apple M3 Pro",
+    "ramBytes": 19327352832
+  },
+  "transport": "stdio",
+  "runnerSha256": "1687d2a9b8a002f51488d2a04e6230d404762b071f35102250298b07f4d5d83c",
+  "warmupPerWorker": 4,
+  "pins": {
+    "FDM": {
+      "packSha256": "d437c77669f6314ce7ef4386097c3932a537cfb3b5d7b7474ca659b7aadc8a05",
+      "profilesSha256": "8ec78b65f09cbb606ec7124976dd31b86e277fdd310d93cd12304a5634900ca0",
+      "workerSha256": "e4f3c184b6764dd3093ebdfe1aeb3d9b2413fc1f2e439cd55df7c8917936551c"
+    },
+    "CAM": {
+      "brepPackSha256": "fa0912738cd70138d049c37e2e65ec1b9d42e19d58d752e8475ef9d07525c9c9",
+      "workerSha256": "84ac3818a9f20cca216b4857e56a5346a5a3e76f95cd764eefaac3786dbcad27"
+    }
+  },
+  "inputs": {
+    "FDM": {
+      "baseline": {
+        "sha256": "3b19d45b1573832678372e647be4e3673ae5295534464a35b7ac9dd2bcf19519",
+        "bytes": 553775
+      },
+      "reinforced": {
+        "sha256": "6b8ce99a9f25ea147b38ab0237f227c3cd10658aafa2217c85923ed1c28d61ea",
+        "bytes": 554837
+      },
+      "box": {
+        "sha256": "306f29a5ffbd90b5a4851cb8ee9f0049c3464a8e5a5b50b019db519cf5c3674e",
+        "bytes": 523107
+      },
+      "lid": {
+        "sha256": "f592a54dc41c45ca4d50a6371df177f8198061aab93bb33e43f7bbab851b55d5",
+        "bytes": 633244
+      }
+    },
+    "CAM": {
+      "nist_ctc_02_asme1_rc": {
+        "sha256": "e6df6d0ed68fd8a91bd3f8360c7047f2af3d61068b89050d84423fe8ddb93bcf",
+        "bytes": 1154600
+      },
+      "nist_ctc_03_asme1_ap242-e2": {
+        "sha256": "196b665776e759282f80fc8fb27d7bceb995df77cf78b7ce48347535a4d6cb5f",
+        "bytes": 673846
+      },
+      "nist_ftc_07_asme1_rd": {
+        "sha256": "a0bc551656780b26d7a0ee1beedbc07d43f41efa092f74f3c2d8383417f04481",
+        "bytes": 402531
+      },
+      "nist_ftc_09_asme1_rd": {
+        "sha256": "e29c09bd2d454601ff1a0d77c4c4ffaf2ed78eee71031ce49f7b7bb5a6d1d4e8",
+        "bytes": 263916
+      }
+    }
+  },
+  "runs": {
+    "FDM": {
+      "jobs": 48,
+      "wallSeconds": 31.33537,
+      "jobsPerMinute": 91.91,
+      "p50Ms": 589.01,
+      "p95Ms": 867.44,
+      "byWorker": {
+        "FDM": {
+          "jobs": 48,
+          "wallSeconds": 31.33537,
+          "jobsPerMinute": 91.91,
+          "p50Ms": 589.01,
+          "p95Ms": 867.44
+        }
+      },
+      "verifiedAfterRestart": 48,
+      "samples": [
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 0,
+          "endNs": 575027625,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 575317584,
+          "endNs": 1163278250,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 1163541167,
+          "endNs": 1701685209,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 1702008667,
+          "endNs": 2585889167,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 2586180584,
+          "endNs": 3167006292,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 3167293375,
+          "endNs": 3861598709,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 3861863917,
+          "endNs": 4429041584,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 4429472250,
+          "endNs": 5246728667,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 5247027792,
+          "endNs": 5835817375,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 5836096875,
+          "endNs": 6419712917,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 6419981959,
+          "endNs": 6998068792,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 6998466667,
+          "endNs": 7865904500,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 7866209167,
+          "endNs": 8497773500,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 8498065042,
+          "endNs": 9146792125,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 9147087584,
+          "endNs": 9729442917,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 9729762709,
+          "endNs": 10552362417,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 10552649459,
+          "endNs": 11182835625,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 11183123375,
+          "endNs": 11781242875,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 11781508709,
+          "endNs": 12347216209,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 12347543625,
+          "endNs": 13200253250,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 13200531500,
+          "endNs": 13814441500,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 13814723584,
+          "endNs": 14391319875,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 14391588709,
+          "endNs": 14976444834,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 14976768709,
+          "endNs": 15798873000,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 15799156792,
+          "endNs": 16390502042,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 16390780667,
+          "endNs": 16985774167,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 16986039500,
+          "endNs": 17575052917,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 17575380584,
+          "endNs": 18541010709,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 18541297792,
+          "endNs": 19115613875,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 19115897250,
+          "endNs": 19690092667,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 19690361125,
+          "endNs": 20234192542,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 20234509042,
+          "endNs": 21048822667,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 21049104042,
+          "endNs": 21644307084,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 21644592917,
+          "endNs": 22271793750,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 22272061209,
+          "endNs": 22897510750,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 22897832334,
+          "endNs": 23708960584,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 23709244500,
+          "endNs": 24276103459,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 24276381250,
+          "endNs": 24860196375,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 24860460000,
+          "endNs": 25386376292,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 25386695334,
+          "endNs": 26189210000,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 26189488125,
+          "endNs": 26771802250,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 26772082459,
+          "endNs": 27342675792,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 27342939042,
+          "endNs": 27920736334,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 27921062250,
+          "endNs": 28725804500,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 28726090334,
+          "endNs": 29379290500,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 29379569625,
+          "endNs": 29945984417,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 29946248167,
+          "endNs": 30516515584,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 30516831500,
+          "endNs": 31335370417,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        }
+      ]
+    },
+    "CAM": {
+      "jobs": 48,
+      "wallSeconds": 74.277905,
+      "jobsPerMinute": 38.77,
+      "p50Ms": 1368.33,
+      "p95Ms": 2385.44,
+      "byWorker": {
+        "CAM": {
+          "jobs": 48,
+          "wallSeconds": 74.277905,
+          "jobsPerMinute": 38.77,
+          "p50Ms": 1368.33,
+          "p95Ms": 2385.44
+        }
+      },
+      "verifiedAfterRestart": 48,
+      "samples": [
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 0,
+          "endNs": 2179420208,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 2179751875,
+          "endNs": 3228039083,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 3228246375,
+          "endNs": 4588371791,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 4588516416,
+          "endNs": 5789644875,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 5790206333,
+          "endNs": 7978312916,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 7978678458,
+          "endNs": 9086311416,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 9086531375,
+          "endNs": 10469463750,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 10469608583,
+          "endNs": 11599520916,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 11600086500,
+          "endNs": 13861152375,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 13861497291,
+          "endNs": 14912166625,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 14912376333,
+          "endNs": 16280707250,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 16280852541,
+          "endNs": 17383795708,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 17384355541,
+          "endNs": 19681836916,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 19682200375,
+          "endNs": 20778035500,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 20778398000,
+          "endNs": 22181588125,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 22181766916,
+          "endNs": 23296111000,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 23296682708,
+          "endNs": 25556719291,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 25557057875,
+          "endNs": 26603610916,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 26603874708,
+          "endNs": 28003845333,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 28004002833,
+          "endNs": 29146451333,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 29147013666,
+          "endNs": 31348751166,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 31349090375,
+          "endNs": 32367181208,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 32367391916,
+          "endNs": 33753008166,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 33753161166,
+          "endNs": 34889542958,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 34890101500,
+          "endNs": 37146395083,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 37146731291,
+          "endNs": 38234089875,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 38234298666,
+          "endNs": 39645706125,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 39645848833,
+          "endNs": 40821201958,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 40821773708,
+          "endNs": 43092479875,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 43092819250,
+          "endNs": 44197292083,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 44197600500,
+          "endNs": 45666820875,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 45666979333,
+          "endNs": 46842024750,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 46842600000,
+          "endNs": 49077326541,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 49077674458,
+          "endNs": 50125517166,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 50125729708,
+          "endNs": 51585357083,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 51585569458,
+          "endNs": 53033320208,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 53034251916,
+          "endNs": 55418072666,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 55418677500,
+          "endNs": 56489817208,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 56490025166,
+          "endNs": 57817052833,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 57817193666,
+          "endNs": 59212518291,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 59213341375,
+          "endNs": 62087427625,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 62087961541,
+          "endNs": 63215500916,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 63215839041,
+          "endNs": 66137600000,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 66137899791,
+          "endNs": 67771692416,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 67772485666,
+          "endNs": 70157922583,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 70158365750,
+          "endNs": 71220860833,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 71221157583,
+          "endNs": 73142243625,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 73142519208,
+          "endNs": 74277905000,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        }
+      ]
+    },
+    "Mixed": {
+      "jobs": 48,
+      "wallSeconds": 36.133654,
+      "jobsPerMinute": 79.7,
+      "p50Ms": 887.86,
+      "p95Ms": 2247.34,
+      "byWorker": {
+        "FDM": {
+          "jobs": 24,
+          "wallSeconds": 15.165509,
+          "jobsPerMinute": 94.95,
+          "p50Ms": 575.79,
+          "p95Ms": 878.18
+        },
+        "CAM": {
+          "jobs": 24,
+          "wallSeconds": 36.133421,
+          "jobsPerMinute": 39.85,
+          "p50Ms": 1363.6,
+          "p95Ms": 2359.7
+        }
+      },
+      "verifiedAfterRestart": 48,
+      "samples": [
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 0,
+          "endNs": 576254584,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 232792,
+          "endNs": 2359933834,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 576552417,
+          "endNs": 1230232417,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 1230501375,
+          "endNs": 1769413042,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 1769731834,
+          "endNs": 2610302000,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 2360267875,
+          "endNs": 3399421084,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 2610588667,
+          "endNs": 3187592209,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 3187870125,
+          "endNs": 3766967167,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 3399627667,
+          "endNs": 4849990042,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 3767239042,
+          "endNs": 4286916209,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 4287231417,
+          "endNs": 5113706875,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 4850167459,
+          "endNs": 5963833917,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 5113987917,
+          "endNs": 5679255709,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 5679533167,
+          "endNs": 6248145625,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 5964412750,
+          "endNs": 8206117667,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 6248412542,
+          "endNs": 6766334875,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 6766653584,
+          "endNs": 7564443917,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 7564721709,
+          "endNs": 8129311959,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 8129615375,
+          "endNs": 8713216750,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 8206451750,
+          "endNs": 9229955709,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 8713480209,
+          "endNs": 9243111000,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 9230169542,
+          "endNs": 10707083500,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 9243424334,
+          "endNs": 10131288959,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 10131584917,
+          "endNs": 10707378125,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 10707226500,
+          "endNs": 11841677584,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 10707653625,
+          "endNs": 11311767625,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 11312034167,
+          "endNs": 11875941625,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 11842231709,
+          "endNs": 14089575375,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 11876258667,
+          "endNs": 12688452167,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "FDM",
+          "part": "baseline",
+          "startNs": 12688732042,
+          "endNs": 13236745709,
+          "estimatedMachineSeconds": 744.684,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "reinforced",
+          "startNs": 13237031209,
+          "endNs": 13770236125,
+          "estimatedMachineSeconds": 760.756,
+          "layers": 30
+        },
+        {
+          "worker": "FDM",
+          "part": "box",
+          "startNs": 13770498834,
+          "endNs": 14286997750,
+          "estimatedMachineSeconds": 1746.169,
+          "layers": 150
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 14089949792,
+          "endNs": 15210458167,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "FDM",
+          "part": "lid",
+          "startNs": 14287331125,
+          "endNs": 15165508584,
+          "estimatedMachineSeconds": 2707.585,
+          "layers": 125
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 15210677584,
+          "endNs": 16574282209,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 16574432625,
+          "endNs": 17709762417,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 17710389750,
+          "endNs": 19931024667,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 19931427292,
+          "endNs": 21016061000,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 21016266584,
+          "endNs": 22384333709,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 22384498625,
+          "endNs": 23542234792,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 23542802459,
+          "endNs": 25749994084,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 25750335084,
+          "endNs": 26812575000,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 26812782667,
+          "endNs": 28181775542,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 28181920959,
+          "endNs": 29269553209,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_02_asme1_rc",
+          "startNs": 29270108709,
+          "endNs": 31858995042,
+          "faces": 663,
+          "adjacencies": 1302,
+          "triangles": 62056,
+          "volumeMm3": 47100535.493
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ctc_03_asme1_ap242-e2",
+          "startNs": 31859341209,
+          "endNs": 32957482667,
+          "faces": 120,
+          "adjacencies": 339,
+          "triangles": 3760,
+          "volumeMm3": 332122.908
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_07_asme1_rd",
+          "startNs": 32957988167,
+          "endNs": 34535845625,
+          "faces": 269,
+          "adjacencies": 583,
+          "triangles": 12726,
+          "volumeMm3": 1726247.579
+        },
+        {
+          "worker": "CAM",
+          "part": "nist_ftc_09_asme1_rd",
+          "startNs": 34536022542,
+          "endNs": 36133653625,
+          "faces": 158,
+          "adjacencies": 421,
+          "triangles": 6628,
+          "volumeMm3": 136445.105
+        }
+      ]
+    }
+  }
+}

@@ -12,12 +12,16 @@ fn main() -> ExitCode {
     let (name, source) = match worker.as_ref().and_then(|s| s.to_str()) {
         Some("orca") => ("hiram-orca", "HIRAM_ORCA_SOURCE_ROOT"),
         Some("cam") => ("hiram-cam", "HIRAM_CAM_SOURCE_ROOT"),
+        Some("perf") if args.len() == 0 => {
+            print!("{}", include_str!("performance.txt"));
+            return ExitCode::SUCCESS;
+        }
         Some("--version" | "-V") => {
             println!("hiram {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         _ => {
-            println!("Usage: hiram <orca|cam> [arguments]\nEach worker is installed separately.");
+            println!("Usage: hiram <orca|cam> [arguments]\n       hiram perf\nEach worker is installed separately.");
             return if worker.is_none() || worker.is_some_and(|v| v == "-h" || v == "--help") {
                 ExitCode::SUCCESS
             } else {

@@ -26,6 +26,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libarchive-dev libsqlite3-dev libssl-dev
       - run: make check build
       - run: target/release/hiram orca fixtures --check
+      - run: target/release/hiram perf | diff -u cli/performance.txt -
+      - if: runner.os == 'Linux'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify the NIST models without a slicer installation
+        if: runner.os == 'Linux'
+        run: |
+          python -m venv "$RUNNER_TEMP/ocp"
+          export HIRAM_CAM_PYTHON="$RUNNER_TEMP/ocp/bin/python"
+          "$HIRAM_CAM_PYTHON" -m pip install --only-binary=:all: -r workers/cam/requirements.txt
+          make check-cam
       - if: runner.os == 'Linux'
         run: docker compose -f workers/orca/compose.yaml --profile web config --quiet
       - if: runner.os == 'macOS' && runner.arch == 'ARM64'

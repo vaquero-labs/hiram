@@ -9,11 +9,32 @@ acknowledge the receipt. Workers never start machines or approve production.
 | Worker | Available here |
 | --- | --- |
 | [Hiram Orca](workers/orca/README.md) | Slice approved 3MF plates with OrcaSlicer 2.5.3. Faenor lists this integration as **Hiram FDM**. |
-| [Hiram CAM](spec/v1/README.md) | Typed analysis and programming contracts and test vectors. The STEP and programming engines are planned. |
+| [Hiram CAM](workers/cam/README.md) | Analyze four public STEP models with OCCT. Return solid measurements, surface evidence and a 3D preview with a face map. Programming remains disabled. |
+
+## Performance
+
+On an Apple M3 Pro with 18 GiB of memory, all **144 jobs** completed and
+their results verified again after restart. Each worker had one slot.
+The mixed batch ran 24 slices and 24 STEP analyses across both workers.
+
+<!-- benchmark -->
+| Workload | Jobs | Wall time | Jobs/min | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FDM slicing | 48 | 31.34 s | **91.91** | 589 ms | 867 ms |
+| CAM analysis | 48 | 74.28 s | **38.77** | 1,368 ms | 2,385 ms |
+| Mixed 50/50 | 48 | 36.13 s | **79.70** | 888 ms | 2,247 ms |
+<!-- /benchmark -->
+
+Job time runs from upload through verification and acknowledgement.
+CAM measures geometry analysis. Physical print and cutting times are
+outside the benchmark. See the [abstract, mixed timeline and per-part
+results](benchmarks/README.md), [NIST STEP sources](workers/cam/examples/README.md)
+and [raw measurements](benchmarks/results/m3-pro.json).
+Use `make perf` or `hiram perf` to read the summary offline.
 
 ## Build and test
 
-Use the [pinned Rust toolchain](rust-toolchain.toml), Go 1.24 or later and
+Use the [pinned Rust toolchain](rust-toolchain.toml), Go 1.24 or later, Python 3.9+ and
 the [native prerequisites](workers/orca/README.md#get-started). The checks run
 without an installed slicer or CAM engine.
 

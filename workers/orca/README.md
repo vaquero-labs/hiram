@@ -176,7 +176,11 @@ Use TLS for cross-host traffic.
 
 ## Benchmark
 
-Run the remaining Make targets from `workers/orca/`.
+For the current [FDM, CAM and mixed benchmark](../../benchmarks/README.md),
+run `hiram perf` or `make perf` from the workspace root.
+
+The following results cover the original Orca-only test. Run its Make
+targets from `workers/orca/`.
 
 [![At 1, 2, and 4 slots, throughput was 102, 158, and 250 jobs/min. Job p50 was 656, 720, and 918 ms. Job p99 was 958, 1,237, and 1,416 ms.](benchmarks/throughput.svg)](benchmarks/results/m3-pro-examples.json)
 

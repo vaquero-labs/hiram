@@ -2,6 +2,10 @@
 
 Start with **H01**, then deliver **H02** as the first runnable Hiram release. [Section 13 of the PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md#13-hiram-durable-manufacturing-workers) defines the naming map, migration sequence and acceptance tests. The [full plan](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) also covers the consuming application. H01–H04 belong here. C01–C30 belong in Faenor Core.
 
+H01 and H02 are implemented. The [CAM preview](workers/cam/README.md)
+covers the NIST examples for H03. See [the benchmark](benchmarks/README.md)
+for separate FDM, CAM analysis and mixed measurements. H04 is pending.
+
 ## Baseline
 
 The first commit imported [OrcaWorker](workers/orca/README.md) intact. Run these checks from this repository with the [pinned Rust toolchain](rust-toolchain.toml), native dependencies and Go installed.
