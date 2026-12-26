@@ -431,14 +431,7 @@ impl<A: Adapter> Journal<A> {
 
     pub fn collect(&self) -> Result<()> {
         self.db.transaction(|| {
-            self.db.run(
-                "DELETE FROM uploads WHERE staged <= unixepoch()-3600
-                         AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE hash=uploads.hash)
-                         AND NOT EXISTS
-                         (SELECT 1 FROM jobs WHERE receipt IS NULL AND
-                          (project=uploads.hash OR json_extract(snapshot,'$.manifestSha256')=uploads.hash))",
-                &[],
-            )?;
+            self.db.run(include_str!("collect.sql"), &[])?;
             for row in self.db.run("SELECT key FROM jobs WHERE expires <= unixepoch() LIMIT 64", &[])? {
                 let mut job = self.job(row.text(0)?)?;
                 A::expire(&self.db, &job.key)?;

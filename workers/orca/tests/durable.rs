@@ -489,3 +489,48 @@ fn lost_journal_or_identity_does_not_create_a_new_authority() {
     assert!(Journal::open(&dir.0,1).is_err());
     assert_eq!(std::fs::read_to_string(dir.0.join("authority")).unwrap(), original);
 }
+
+#[test]
+fn cleanup_keeps_live_inputs_across_v1_upgrade_and_expires_only_acknowledged_outputs() {
+    use hiram_runtime::sqlite::Db;
+    let dir = Temp::new();
+    let db = dir.open();
+    let authority = db.authority.clone();
+    let hash = stage(&db);
+    rpc(&db, Op::Submit("keep".into(), hash.clone(), Default::default())).unwrap();
+    drop(db);
+    let path = dir.0.canonicalize().unwrap().join("journal.sqlite3");
+    // Recreate a pre-index v1 journal with inputs old enough for cleanup.
+    {
+        let sql = Db::open(&path).unwrap();
+        sql.run("DROP INDEX pending_jobs", &[]).unwrap();
+        sql.run("UPDATE uploads SET staged=0", &[]).unwrap();
+        sql.run("INSERT INTO uploads VALUES('manifest','orphan',x'00',0)", &[]).unwrap();
+    }
+    let db = dir.open();
+    assert_eq!(db.authority, authority);
+    db.collect().unwrap();
+    let claim = db.claim(&pins()).unwrap().unwrap();
+    assert_eq!(claim.inputs[0], PROJECT);
+    db.collect().unwrap();
+    db.finish("keep", &claim.token, Ok(Outputs { package: vec![1], report: b"{}".to_vec() })).unwrap();
+    db.collect().unwrap();
+    let status = rpc(&db, Op::Lookup("keep".into())).unwrap().0;
+    let receipt = status["receiptSha256"].as_str().unwrap();
+    let get = |role: &str| Op::Get("keep".into(), receipt.into(), role.into());
+    assert_eq!(rpc(&db, get("report")).unwrap().1, b"{}");
+    let bytes = rpc(&db, get("receipt")).unwrap().1;
+    rpc(&db, Op::Ack("keep".into(), receipt.into())).unwrap();
+    drop(db);
+    {
+        let sql = Db::open(&path).unwrap();
+        sql.one("SELECT 1 FROM sqlite_schema WHERE name='pending_jobs'", &[]).unwrap();
+        assert!(sql.run("SELECT 1 FROM uploads", &[]).unwrap().is_empty());
+        sql.run("UPDATE jobs SET expires=0 WHERE key='keep'", &[]).unwrap();
+    }
+    let db = dir.open();
+    db.collect().unwrap();
+    assert_eq!(rpc(&db, get("report")).unwrap_err(), "artifact_expired");
+    assert_eq!(rpc(&db, get("receipt")).unwrap().1, bytes);
+    assert_eq!(rpc(&db, Op::Submit("keep".into(), hash, Default::default())).unwrap().0["execution"], 1);
+}

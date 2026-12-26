@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS jobs(
 );
 CREATE INDEX IF NOT EXISTS queue ON jobs(state);
 CREATE INDEX IF NOT EXISTS retention ON jobs(expires);
+-- Limit each upload retention check to unfinished jobs, including older v1 projects.
+CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(project) WHERE receipt IS NULL;
 CREATE TABLE IF NOT EXISTS events(
     key TEXT REFERENCES jobs(key), revision INTEGER NOT NULL, prior TEXT NOT NULL, state TEXT NOT NULL,
     reason TEXT NOT NULL, at INTEGER DEFAULT (unixepoch()), PRIMARY KEY(key,revision)

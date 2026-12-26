@@ -12,3 +12,5 @@ serde_json = { version = "1", features = ["raw_value"] }
 [profile.release]
 strip = true
 lto = "thin"
+# Share the embedded 3MF fixtures across both CLI and worker code.
+codegen-units = 1
