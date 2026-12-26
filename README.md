@@ -9,6 +9,8 @@ Durable workers for manufacturing. A client submits a job once, looks it up afte
 | Hiram Orca | Slice approved 3MF plates with OrcaSlicer. | [Imported source](workers/orca/README.md) and [v1 contract](workers/orca/spec/v1/README.md) |
 | Hiram CAM | Analyze STEP geometry and optionally generate and simulate CNC programs. | Planned |
 
+**[Implementation handoff](HANDOFF.md)** · [CNC and durable worker PRD](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md)
+
 ## Starting point
 
 `workers/orca/` contains the 66 tracked files from [OrcaWorker](https://github.com/vaquero-labs/orcaworker) at `1ca149287babd18b0574fc1e1b12f2834edaefd5e278060dcb0b09e56ea8ebfb`. This snapshot starts a new Git history. It includes fixtures, notices and test code. Engine installations, build output and live queues stay outside the repository.
