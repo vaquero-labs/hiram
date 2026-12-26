@@ -3,7 +3,7 @@
 ## Abstract
 
 How long does it take a local client to submit a manufacturing job and
-acknowledge verified results? We measured 48 FDM slices, 48 STEP analyses
+acknowledge verified results? With the [published beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta), we measured 48 FDM slices, 48 STEP analyses
 and a concurrent batch of 24 of each. The FDM service ran OrcaSlicer 2.5.3.
 The CAM preview used Open CASCADE Technology (OCCT) 8.0.1 for solid
 measurements, face adjacency and a mapped 3D preview. Each service had one
@@ -11,16 +11,16 @@ execution slot. All 144 timed jobs completed once. The client retrieved
 their artifacts again and repeated each acknowledgement after restart.
 
 <!-- benchmark -->
-[![Jobs per minute — FDM slicing 91.91, CAM analysis 38.77, Mixed 50/50 79.70](performance.svg)](results/m3-pro.json)
+[![Jobs per minute — FDM slicing 45.14, CAM analysis 32.96, Mixed 50/50 41.61](performance.svg)](results/v0.0.1-beta.json)
 
 <details>
 <summary>View job counts, duration and latency</summary>
 
 | Workload | Jobs | Wall time | Jobs/min | Median | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| FDM slicing | 48 | 31.34 s | **91.91** | 589 ms | 867 ms |
-| CAM analysis | 48 | 74.28 s | **38.77** | 1,368 ms | 2,385 ms |
-| Mixed 50/50 | 48 | 36.13 s | **79.70** | 888 ms | 2,247 ms |
+| FDM slicing | 48 | 63.79 s | **45.14** | 1,178 ms | 1,994 ms |
+| CAM analysis | 48 | 87.39 s | **32.96** | 1,490 ms | 3,499 ms |
+| Mixed 50/50 | 48 | 69.21 s | **41.61** | 1,531 ms | 5,566 ms |
 
 </details>
 
@@ -30,21 +30,21 @@ their artifacts again and repeated each acknowledgement after restart.
 
 | Worker | Jobs | Active span | Median | p95 |
 | --- | ---: | ---: | ---: | ---: |
-| FDM | 24 | 15.17 s | 576 ms | 878 ms |
-| CAM | 24 | 36.13 s | 1,364 ms | 2,360 ms |
+| FDM | 24 | 26.82 s | 943 ms | 1,662 ms |
+| CAM | 24 | 69.21 s | 1,995 ms | 5,669 ms |
 
 ### Median latency by part
 
 | Worker | Part | Alone (12 jobs) | Mixed (6 jobs) |
 | --- | --- | ---: | ---: |
-| FDM | Baseline | 589 ms | 565 ms |
-| FDM | Reinforced | 584 ms | 579 ms |
-| FDM | Box | 570 ms | 520 ms |
-| FDM | Sensor lid | 819 ms | 826 ms |
-| CAM | CTC 02 | 2,260 ms | 2,242 ms |
-| CAM | CTC 03 | 1,062 ms | 1,062 ms |
-| CAM | FTC 07 | 1,400 ms | 1,369 ms |
-| CAM | FTC 09 | 1,142 ms | 1,134 ms |
+| FDM | Baseline | 1,126 ms | 943 ms |
+| FDM | Reinforced | 1,009 ms | 921 ms |
+| FDM | Box | 1,189 ms | 888 ms |
+| FDM | Sensor lid | 1,588 ms | 1,380 ms |
+| CAM | CTC 02 | 2,486 ms | 3,532 ms |
+| CAM | CTC 03 | 1,193 ms | 1,614 ms |
+| CAM | FTC 07 | 1,527 ms | 2,655 ms |
+| CAM | FTC 09 | 1,326 ms | 1,629 ms |
 <!-- /benchmark -->
 
 Mixed throughput counts all completed jobs over the full batch duration.
@@ -76,10 +76,10 @@ different scope.
 
 ## Method and evidence
 
-[Final samples and pins](results/m3-pro.json) · [Runner](run.py) · [Report generator](report.py)
+[Beta samples and pins](results/v0.0.1-beta.json) · [Verification](results/v0.0.1-beta-verification.json) · [Runner](run.py) · [Report generator](report.py)
 
-- Apple M3 Pro, 12 logical CPUs, 18 GiB RAM, macOS 27.2.1, arm64. Local
-  release binaries, CPython 3.12 for OCP and two-way framed stdio. SQLite
+- Apple M3 Pro, 12 logical CPUs, 18 GiB RAM, macOS 27.2.1, arm64. One
+  executable with two worker names, managed CPython 3.12.16 for OCP and two-way framed stdio. SQLite
   uses WAL and FULL synchronization. Each workload begins in a new private
   temporary home with a separate authority per worker.
 - Exclude process startup, fixture preparation, one warmup per part per
@@ -104,6 +104,35 @@ different scope.
   used another corpus and worker counts. Neither provides a like-for-like
   speed comparison.
 
+## Earlier measurements
+
+The [standalone workers](results/m3-pro.json) measured 91.91 FDM, 38.77 CAM
+and 79.70 mixed jobs/min. The published beta embeds those earlier values
+in `hiram perf`. The graphs above use the separate run of the exact uploaded
+executable. The worker hashes and CAM pack differed. Host load was uncontrolled. These two
+observations cannot isolate the cost of packaging.
+
+## Journal cleanup
+
+Run `python3 -B benchmarks/journal.py` with SQLite 3.38+ to time the
+[upload cleanup statement](../crates/runtime/src/collect.sql) including
+commit. This is a separate, synthetic maintenance test for the change on
+`main` after v0.0.1-beta. It uses 10,000 completed jobs, one queued job
+and 128 stale uploads to delete per transaction. It checks that the active
+input, legacy project, pending manifest and fresh upload survive.
+
+| SQLite 3.54.0 on the M3 Pro | Median | p95 |
+| --- | ---: | ---: |
+| Scan all jobs | 619.389 ms | 840.207 ms |
+| Scan only the partial index of pending jobs | 0.275 ms | 2.495 ms |
+
+Each variant ran one warmup and 20 timed transactions in a disposable
+database with WAL, FULL synchronization, a 2 s busy timeout and automatic
+checkpoints at 1,000 pages. Both deleted the same rows and the final
+integrity check passed. The partial index adds a small write on admission
+and removal at completion. It limits the lookup during periodic cleanup.
+No end-to-end slicing or analysis speedup is implied.
+
 ## Reproduce
 
 From the [source checkout](../README.md#build-from-source), run `make install` and
@@ -124,6 +153,23 @@ By default, Make uses the Orca installation in `.hiram/` in this checkout
 if available, then `~/.hiram/`. Set `HIRAM_CAM_PYTHON` to use a Python
 environment other than `.venv-cam/`. The runner uses the installed Orca
 launcher and pack. It creates separate temporary queues.
+
+### Test the released executable
+
+To reproduce the beta configuration, extract the attached source archive
+in a fresh directory. Install both engines with the released executable
+as shown in the [quick start](../README.md#quick-start). Set `BETA` to the
+absolute path of that verified executable. In the extracted source tree, run
+
+```sh
+mkdir -p target/release
+ln -s "$BETA" target/release/hiram-orca
+ln -s "$BETA" target/release/hiram-cam
+export HIRAM_HOME="${HIRAM_HOME:-$HOME/.hiram}"
+export HIRAM_CAM_PYTHON="$HIRAM_HOME/cam/packs/occt-8.0.1-python-3.12.16-arm64/bin/python3.12"
+python3 -B benchmarks/run.py --jobs 48 --out beta.json
+python3 -B benchmarks/report.py --show beta.json --graph beta.svg
+```
 
 ### Test one worker
 

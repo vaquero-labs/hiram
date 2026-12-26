@@ -1,9 +1,9 @@
 Hiram on Apple M3 Pro, 18 GiB · upload through verified ACK
 
 Workload          Jobs   Jobs/min     p50 ms     p95 ms
-FDM slicing         48      91.91     589.01     867.44
-CAM analysis        48      38.77    1368.33    2385.44
-Mixed 50/50         48      79.70     887.86    2247.34
+FDM slicing         48      45.14    1178.21    1994.31
+CAM analysis        48      32.96    1489.60    3498.84
+Mixed 50/50         48      41.61    1531.47    5565.74
 
 Mixed ran two concurrent queues of 24 jobs, one slot per worker.
 CAM covers STEP analysis only.

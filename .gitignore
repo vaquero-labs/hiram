@@ -8,3 +8,5 @@
 __pycache__/
 /benchmarks/local.json
 /benchmarks/local.svg
+
+/tmp/

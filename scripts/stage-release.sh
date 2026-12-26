@@ -42,6 +42,10 @@ cp "$stage/package/$binary" "$stage/package/LICENSE" "$stage/package/NOTICES.txt
     "$stage/$name-source.tar.gz" "$out/"
 (
     cd "$out"
+    gzip -9cn "$binary" > "$binary.gz"
+    gzip -dc "$binary.gz" | cmp - "$binary"
+    shasum -a 256 "$binary.gz" > "$binary.gz.sha256"
+    shasum -a 256 -c "$binary.gz.sha256"
     shasum -a 256 "$binary" "$name-source.tar.gz" LICENSE NOTICES.txt DISTRIBUTION.md \
         RUST-NOTICES.html verification.json > SHA256SUMS
     shasum -a 256 -c SHA256SUMS

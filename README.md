@@ -5,7 +5,7 @@
 - [**FDM**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
 - [**CAM preview**](workers/cam/README.md) measures [four NIST STEP models](workers/cam/examples/README.md) and creates a 3D preview with a face map.
 
-[Get the Apple silicon beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) · [Quick start](#quick-start) · [API](#api-compatibility)
+[Get the Apple silicon beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) · [Quick start](#quick-start) · [API](#api-compatibility) · [Technical specs](https://hiram.sh/docs/specs)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/stack-dark.png">
@@ -15,43 +15,40 @@
 ## Benchmarks
 
 <!-- benchmark -->
-[![Jobs per minute — FDM slicing 91.91, CAM analysis 38.77, Mixed 50/50 79.70](benchmarks/performance.svg)](benchmarks/README.md)
+[![Jobs per minute — FDM slicing 45.14, CAM analysis 32.96, Mixed 50/50 41.61](benchmarks/performance.svg)](benchmarks/README.md)
 <!-- /benchmark -->
 
-An Apple M3 Pro with 18 GiB of memory ran 48 jobs per test. The mixed test started 24 jobs on each worker at the same time.
+We ran the published **v0.0.1-beta** executable on an Apple M3 Pro with 18 GiB of memory. Each test ran 48 jobs. The mixed test started two queues of 24 jobs together.
 
 Timing starts at upload and ends when the client acknowledges the verified result. **All 144 results passed verification again after restart.** These times exclude printing and machining.
 
-[Method and results by part](benchmarks/README.md) · [Raw data](benchmarks/results/m3-pro.json) · [Offline diagram](docs/stack.html)
+[Method and results by part](benchmarks/README.md) · [Raw data](benchmarks/results/v0.0.1-beta.json) · [Offline diagram](docs/stack.html)
 
 ## Quick start
 
-**macOS on Apple silicon** · Start in an empty directory. If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
+**macOS on Apple silicon** · If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
 
 ```sh
-base=https://github.com/vaquero-labs/hiram/releases/download/v0.0.1-beta
-curl -fLO "$base/hiram-darwin-arm64" &&
-curl -fLO "$base/SHA256SUMS" &&
-grep '  hiram-darwin-arm64$' SHA256SUMS | shasum -a 256 -c - &&
-chmod 755 hiram-darwin-arm64 && mv hiram-darwin-arm64 hiram &&
-./hiram --version
+curl -fsSL https://hiram.sh/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+hiram --version
 ```
 
-The beta has an ad hoc signature. It has no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
+The [installer](https://hiram.sh/install.sh) verifies a 1.09 MiB download and the 8.26 MiB executable. The [beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
 
 Install each engine once, before its first job. Hiram checks the downloads against pinned SHA-256 hashes and stores the engines in `~/.hiram`. You can use either worker independently.
 
 ```sh
 # Slice a 3MF plate into result/
-./hiram orca install --engine-only
-./hiram orca demo
+hiram orca install --engine-only
+hiram orca demo
 
 # Analyze a NIST plate and write a 3D preview to cam-result/
-./hiram cam install
-./hiram cam demo
+hiram cam install
+hiram cam demo
 ```
 
-Use `--out NEW_DIR` to repeat a demo. Run `./hiram perf` to see the saved measurements. Neither worker starts machines or generates CNC programs.
+Use `--out NEW_DIR` to repeat a demo. The published beta’s `hiram perf` shows the [earlier worker baseline](benchmarks/results/m3-pro.json). Neither worker starts machines or generates CNC programs.
 
 ### Build from source
 

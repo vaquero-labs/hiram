@@ -8,64 +8,64 @@
 <path stroke="#cdd6d7" d="M100 50v110"/>
 <text x="100" y="184" text-anchor="middle">0.0 s</text>
 <path stroke="#cdd6d7" d="M271 50v110"/>
-<text x="271" y="184" text-anchor="middle">9.0 s</text>
+<text x="271" y="184" text-anchor="middle">17.3 s</text>
 <path stroke="#cdd6d7" d="M442 50v110"/>
-<text x="442" y="184" text-anchor="middle">18.1 s</text>
+<text x="442" y="184" text-anchor="middle">34.6 s</text>
 <path stroke="#cdd6d7" d="M613 50v110"/>
-<text x="613" y="184" text-anchor="middle">27.1 s</text>
+<text x="613" y="184" text-anchor="middle">51.9 s</text>
 <path stroke="#cdd6d7" d="M784 50v110"/>
-<text x="784" y="184" text-anchor="middle">36.1 s</text>
+<text x="784" y="184" text-anchor="middle">69.2 s</text>
 <text x="24" y="84" font-weight="650">FDM</text>
-<rect x="100.00" y="61" width="9.91" height="34" fill="#11675f"><title>Baseline · 576 ms</title></rect>
-<rect x="110.91" y="61" width="11.37" height="34" fill="#11675f"><title>Reinforced · 654 ms</title></rect>
-<rect x="123.29" y="61" width="9.20" height="34" fill="#11675f"><title>Box · 539 ms</title></rect>
-<rect x="133.50" y="61" width="14.91" height="34" fill="#11675f"><title>Sensor lid · 841 ms</title></rect>
-<rect x="149.42" y="61" width="9.92" height="34" fill="#11675f"><title>Baseline · 577 ms</title></rect>
-<rect x="160.35" y="61" width="9.96" height="34" fill="#11675f"><title>Reinforced · 579 ms</title></rect>
-<rect x="171.31" y="61" width="8.84" height="34" fill="#11675f"><title>Box · 520 ms</title></rect>
-<rect x="181.16" y="61" width="14.64" height="34" fill="#11675f"><title>Sensor lid · 826 ms</title></rect>
-<rect x="196.81" y="61" width="9.70" height="34" fill="#11675f"><title>Baseline · 565 ms</title></rect>
-<rect x="207.51" y="61" width="9.76" height="34" fill="#11675f"><title>Reinforced · 569 ms</title></rect>
-<rect x="218.28" y="61" width="8.80" height="34" fill="#11675f"><title>Box · 518 ms</title></rect>
-<rect x="228.09" y="61" width="14.10" height="34" fill="#11675f"><title>Sensor lid · 798 ms</title></rect>
-<rect x="243.20" y="61" width="9.69" height="34" fill="#11675f"><title>Baseline · 565 ms</title></rect>
-<rect x="253.89" y="61" width="10.05" height="34" fill="#11675f"><title>Reinforced · 584 ms</title></rect>
-<rect x="264.94" y="61" width="9.03" height="34" fill="#11675f"><title>Box · 530 ms</title></rect>
-<rect x="274.98" y="61" width="15.81" height="34" fill="#11675f"><title>Sensor lid · 888 ms</title></rect>
-<rect x="291.79" y="61" width="9.90" height="34" fill="#11675f"><title>Baseline · 576 ms</title></rect>
-<rect x="302.69" y="61" width="10.44" height="34" fill="#11675f"><title>Reinforced · 604 ms</title></rect>
-<rect x="314.13" y="61" width="9.67" height="34" fill="#11675f"><title>Box · 564 ms</title></rect>
-<rect x="324.81" y="61" width="14.37" height="34" fill="#11675f"><title>Sensor lid · 812 ms</title></rect>
-<rect x="340.19" y="61" width="9.37" height="34" fill="#11675f"><title>Baseline · 548 ms</title></rect>
-<rect x="350.57" y="61" width="9.09" height="34" fill="#11675f"><title>Reinforced · 533 ms</title></rect>
-<rect x="360.67" y="61" width="8.78" height="34" fill="#11675f"><title>Box · 516 ms</title></rect>
-<rect x="370.46" y="61" width="15.62" height="34" fill="#11675f"><title>Sensor lid · 878 ms</title></rect>
-<text x="397.08" y="84">15.17 s</text>
+<rect x="100.00" y="61" width="19.04" height="34" fill="#11675f"><title>Baseline · 2028 ms</title></rect>
+<rect x="120.04" y="61" width="10.60" height="34" fill="#11675f"><title>Reinforced · 1174 ms</title></rect>
+<rect x="131.65" y="61" width="9.72" height="34" fill="#11675f"><title>Box · 1084 ms</title></rect>
+<rect x="142.37" y="61" width="14.47" height="34" fill="#11675f"><title>Sensor lid · 1565 ms</title></rect>
+<rect x="157.84" y="61" width="11.12" height="34" fill="#11675f"><title>Baseline · 1227 ms</title></rect>
+<rect x="169.96" y="61" width="8.12" height="34" fill="#11675f"><title>Reinforced · 923 ms</title></rect>
+<rect x="179.09" y="61" width="6.37" height="34" fill="#11675f"><title>Box · 746 ms</title></rect>
+<rect x="186.47" y="61" width="10.38" height="34" fill="#11675f"><title>Sensor lid · 1151 ms</title></rect>
+<rect x="197.85" y="61" width="6.62" height="34" fill="#11675f"><title>Baseline · 771 ms</title></rect>
+<rect x="205.47" y="61" width="7.99" height="34" fill="#11675f"><title>Reinforced · 910 ms</title></rect>
+<rect x="214.47" y="61" width="8.19" height="34" fill="#11675f"><title>Box · 929 ms</title></rect>
+<rect x="223.66" y="61" width="15.43" height="34" fill="#11675f"><title>Sensor lid · 1662 ms</title></rect>
+<rect x="240.09" y="61" width="8.26" height="34" fill="#11675f"><title>Baseline · 937 ms</title></rect>
+<rect x="249.35" y="61" width="9.26" height="34" fill="#11675f"><title>Reinforced · 1038 ms</title></rect>
+<rect x="259.62" y="61" width="7.78" height="34" fill="#11675f"><title>Box · 888 ms</title></rect>
+<rect x="268.40" y="61" width="12.64" height="34" fill="#11675f"><title>Sensor lid · 1380 ms</title></rect>
+<rect x="282.05" y="61" width="8.83" height="34" fill="#11675f"><title>Baseline · 995 ms</title></rect>
+<rect x="291.88" y="61" width="7.76" height="34" fill="#11675f"><title>Reinforced · 886 ms</title></rect>
+<rect x="300.64" y="61" width="7.85" height="34" fill="#11675f"><title>Box · 896 ms</title></rect>
+<rect x="309.50" y="61" width="14.69" height="34" fill="#11675f"><title>Sensor lid · 1587 ms</title></rect>
+<rect x="325.19" y="61" width="8.32" height="34" fill="#11675f"><title>Baseline · 943 ms</title></rect>
+<rect x="334.51" y="61" width="8.10" height="34" fill="#11675f"><title>Reinforced · 921 ms</title></rect>
+<rect x="343.62" y="61" width="7.75" height="34" fill="#11675f"><title>Box · 886 ms</title></rect>
+<rect x="352.37" y="61" width="11.68" height="34" fill="#11675f"><title>Sensor lid · 1283 ms</title></rect>
+<text x="375.06" y="84">26.82 s</text>
 <text x="24" y="137" font-weight="650">CAM</text>
-<rect x="100.00" y="114" width="43.67" height="34" fill="#ad4a19"><title>CTC 02 · 2360 ms</title></rect>
-<rect x="144.68" y="114" width="18.67" height="34" fill="#ad4a19"><title>CTC 03 · 1039 ms</title></rect>
-<rect x="164.35" y="114" width="26.45" height="34" fill="#ad4a19"><title>FTC 07 · 1450 ms</title></rect>
-<rect x="191.81" y="114" width="20.08" height="34" fill="#ad4a19"><title>FTC 09 · 1114 ms</title></rect>
-<rect x="212.90" y="114" width="41.43" height="34" fill="#ad4a19"><title>CTC 02 · 2242 ms</title></rect>
-<rect x="255.35" y="114" width="18.37" height="34" fill="#ad4a19"><title>CTC 03 · 1024 ms</title></rect>
-<rect x="274.72" y="114" width="26.96" height="34" fill="#ad4a19"><title>FTC 07 · 1477 ms</title></rect>
-<rect x="302.68" y="114" width="20.47" height="34" fill="#ad4a19"><title>FTC 09 · 1134 ms</title></rect>
-<rect x="324.17" y="114" width="41.54" height="34" fill="#ad4a19"><title>CTC 02 · 2247 ms</title></rect>
-<rect x="366.72" y="114" width="20.21" height="34" fill="#ad4a19"><title>CTC 03 · 1121 ms</title></rect>
-<rect x="387.93" y="114" width="24.81" height="34" fill="#ad4a19"><title>FTC 07 · 1364 ms</title></rect>
-<rect x="413.75" y="114" width="20.49" height="34" fill="#ad4a19"><title>FTC 09 · 1135 ms</title></rect>
-<rect x="435.25" y="114" width="41.04" height="34" fill="#ad4a19"><title>CTC 02 · 2221 ms</title></rect>
-<rect x="477.30" y="114" width="19.53" height="34" fill="#ad4a19"><title>CTC 03 · 1085 ms</title></rect>
-<rect x="497.83" y="114" width="24.90" height="34" fill="#ad4a19"><title>FTC 07 · 1368 ms</title></rect>
-<rect x="523.73" y="114" width="20.92" height="34" fill="#ad4a19"><title>FTC 09 · 1158 ms</title></rect>
-<rect x="545.66" y="114" width="40.78" height="34" fill="#ad4a19"><title>CTC 02 · 2207 ms</title></rect>
-<rect x="587.45" y="114" width="19.11" height="34" fill="#ad4a19"><title>CTC 03 · 1062 ms</title></rect>
-<rect x="607.56" y="114" width="24.91" height="34" fill="#ad4a19"><title>FTC 07 · 1369 ms</title></rect>
-<rect x="633.48" y="114" width="19.59" height="34" fill="#ad4a19"><title>FTC 09 · 1088 ms</title></rect>
-<rect x="654.08" y="114" width="48.01" height="34" fill="#ad4a19"><title>CTC 02 · 2589 ms</title></rect>
-<rect x="703.09" y="114" width="19.79" height="34" fill="#ad4a19"><title>CTC 03 · 1098 ms</title></rect>
-<rect x="723.89" y="114" width="28.87" height="34" fill="#ad4a19"><title>FTC 07 · 1578 ms</title></rect>
-<rect x="753.76" y="114" width="29.24" height="34" fill="#ad4a19"><title>FTC 09 · 1598 ms</title></rect>
-<text x="794.00" y="137">36.13 s</text>
+<rect x="100.00" y="114" width="62.37" height="34" fill="#ad4a19"><title>CTC 02 · 6412 ms</title></rect>
+<rect x="163.38" y="114" width="16.45" height="34" fill="#ad4a19"><title>CTC 03 · 1765 ms</title></rect>
+<rect x="180.83" y="114" width="25.24" height="34" fill="#ad4a19"><title>FTC 07 · 2655 ms</title></rect>
+<rect x="207.07" y="114" width="18.29" height="34" fill="#ad4a19"><title>FTC 09 · 1951 ms</title></rect>
+<rect x="226.37" y="114" width="48.32" height="34" fill="#ad4a19"><title>CTC 02 · 4990 ms</title></rect>
+<rect x="275.69" y="114" width="21.22" height="34" fill="#ad4a19"><title>CTC 03 · 2248 ms</title></rect>
+<rect x="297.91" y="114" width="25.64" height="34" fill="#ad4a19"><title>FTC 07 · 2696 ms</title></rect>
+<rect x="324.56" y="114" width="17.48" height="34" fill="#ad4a19"><title>FTC 09 · 1870 ms</title></rect>
+<rect x="343.05" y="114" width="33.91" height="34" fill="#ad4a19"><title>CTC 02 · 3532 ms</title></rect>
+<rect x="377.97" y="114" width="13.96" height="34" fill="#ad4a19"><title>CTC 03 · 1514 ms</title></rect>
+<rect x="392.93" y="114" width="18.72" height="34" fill="#ad4a19"><title>FTC 07 · 1995 ms</title></rect>
+<rect x="412.65" y="114" width="14.14" height="34" fill="#ad4a19"><title>FTC 09 · 1531 ms</title></rect>
+<rect x="427.79" y="114" width="27.62" height="34" fill="#ad4a19"><title>CTC 02 · 2896 ms</title></rect>
+<rect x="456.42" y="114" width="12.63" height="34" fill="#ad4a19"><title>CTC 03 · 1379 ms</title></rect>
+<rect x="470.05" y="114" width="17.20" height="34" fill="#ad4a19"><title>FTC 07 · 1841 ms</title></rect>
+<rect x="488.25" y="114" width="15.10" height="34" fill="#ad4a19"><title>FTC 09 · 1629 ms</title></rect>
+<rect x="504.36" y="114" width="32.56" height="34" fill="#ad4a19"><title>CTC 02 · 3395 ms</title></rect>
+<rect x="537.93" y="114" width="18.16" height="34" fill="#ad4a19"><title>CTC 03 · 1938 ms</title></rect>
+<rect x="557.09" y="114" width="54.01" height="34" fill="#ad4a19"><title>FTC 07 · 5566 ms</title></rect>
+<rect x="612.10" y="114" width="42.92" height="34" fill="#ad4a19"><title>FTC 09 · 4443 ms</title></rect>
+<rect x="656.02" y="114" width="55.03" height="34" fill="#ad4a19"><title>CTC 02 · 5669 ms</title></rect>
+<rect x="712.06" y="114" width="14.95" height="34" fill="#ad4a19"><title>CTC 03 · 1614 ms</title></rect>
+<rect x="728.01" y="114" width="42.21" height="34" fill="#ad4a19"><title>FTC 07 · 4372 ms</title></rect>
+<rect x="771.23" y="114" width="11.77" height="34" fill="#ad4a19"><title>FTC 09 · 1292 ms</title></rect>
+<text x="794.00" y="137">69.21 s</text>
 </g>
 </svg>

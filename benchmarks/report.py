@@ -124,7 +124,7 @@ def table(runs):
 
 
 def details(runs):
-    lines = [overview(runs, "performance.svg", "results/m3-pro.json"), "",
+    lines = [overview(runs, "performance.svg", "results/v0.0.1-beta.json"), "",
              "<details>", "<summary>View job counts, duration and latency</summary>", "",
              table(runs), "", "</details>", "", "### Mixed workload", "",
              "![Elapsed time of each job on the two workers](mixed.svg)", "",
@@ -196,8 +196,13 @@ def main():
             with args.graph.open("x") as graph:
                 graph.write(performance(runs))
         return
-    report = json.loads((HERE / "results/m3-pro.json").read_text())
+    report = json.loads((HERE / "results/v0.0.1-beta.json").read_text())
     validate(report)
+    proof = json.loads((HERE / "results/v0.0.1-beta-verification.json").read_text())
+    check(proof["sha256"] == "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6", "beta digest")
+    for label, worker in (("FDM", "orca"), ("CAM", "cam")):
+        pins = report["pins"][label]
+        check(pins == proof[worker]["pins"] and pins["workerSha256"] == proof["sha256"], label + " pins")
     runs = report["runs"]
     update(ROOT / "cli/performance.txt", terminal(runs), args.check)
     update(HERE / "performance.svg", performance(runs), args.check)

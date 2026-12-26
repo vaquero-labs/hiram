@@ -1,0 +1,32 @@
+{
+  "version": "hiram 0.0.1-beta",
+  "sha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6",
+  "bytes": 8663632,
+  "cam": {
+    "pins": {
+      "brepPackSha256": "1151996490055c6b29cd7c0931c9ca1723927e4109dbe7272f02bf14e7712141",
+      "workerSha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6"
+    },
+    "faces": 158,
+    "triangles": 6628
+  },
+  "orca": {
+    "pins": {
+      "packSha256": "d437c77669f6314ce7ef4386097c3932a537cfb3b5d7b7474ca659b7aadc8a05",
+      "profilesSha256": "8ec78b65f09cbb606ec7124976dd31b86e277fdd310d93cd12304a5634900ca0",
+      "workerSha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6"
+    },
+    "stdio": [
+      744.684,
+      760.756
+    ],
+    "socket": [
+      744.684,
+      760.756
+    ],
+    "one-shot": [
+      744.684,
+      760.756
+    ]
+  }
+}

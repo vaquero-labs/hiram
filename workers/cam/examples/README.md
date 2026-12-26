@@ -30,7 +30,8 @@ Check the committed bytes from the workspace root.
 (cd workers/cam/examples/fixtures && shasum -a 256 -c SHA256SUMS)
 ```
 
-The worker embeds only [the digest list](fixtures/SHA256SUMS). The
+The worker embeds [the digest list](fixtures/SHA256SUMS) and the original
+FTC 09 plate for `hiram cam demo`. The
 [benchmark](../../../benchmarks/README.md) uploads the corresponding STEP
 bytes and checks the returned units, volume, face count and mesh coverage.
 The files under [spec/v1](../spec/v1/) are synthetic wire examples.
