@@ -17,7 +17,7 @@ use std::{
 fn verify_binary_serves_stdio_and_unix_socket_with_isolated_profile() {
     let bin = env!("CARGO_BIN_EXE_hiram-cam");
     let good_nc = include_bytes!("../spec/v1/verify/program_pass.nc");
-    let good_ctx = include_bytes!("../spec/v1/verify/context.json");
+    let good_ctx = include_bytes!("../tests/fixtures/context.json");
     let bad_nc = std::str::from_utf8(good_nc).unwrap().replace("G1 Z-1.000 F200.0", "G1 Z-5.000 F200.0");
 
     let doctor_home = Scratch::new(&env::temp_dir()).unwrap();
@@ -61,20 +61,21 @@ fn verify_binary_serves_stdio_and_unix_socket_with_isolated_profile() {
     assert_eq!(caps["jobKinds"], json!(["verify.v1"]));
     let auth = caps["authority"].as_str().unwrap().to_owned();
 
-    let call_stdio = |c: &mut std::process::Child, op: &str, body: Value, payload: &[u8]| -> (Value, Vec<u8>) {
-        let hdr = json!({"v":1,"id":"s1","authority":auth,"op":op,"body":body});
-        write_frame(c.stdin.as_mut().unwrap(), Reply(hdr, payload.to_vec())).unwrap();
-        let raw = read_header(c.stdout.as_mut().unwrap()).unwrap();
-        let reply: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(reply["ok"], true, "{reply}");
-        let mut blob = Vec::new();
-        if op == "get" {
-            let n = reply["body"]["bytes"].as_u64().unwrap() as usize;
-            blob.resize(n, 0);
-            c.stdout.as_mut().unwrap().read_exact(&mut blob).unwrap();
-        }
-        (reply["body"].clone(), blob)
-    };
+    let call_stdio =
+        |c: &mut std::process::Child, op: &str, body: Value, payload: &[u8]| -> (Value, Vec<u8>) {
+            let hdr = json!({"v":1,"id":"s1","authority":auth,"op":op,"body":body});
+            write_frame(c.stdin.as_mut().unwrap(), Reply(hdr, payload.to_vec())).unwrap();
+            let raw = read_header(c.stdout.as_mut().unwrap()).unwrap();
+            let reply: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let mut blob = Vec::new();
+            if op == "get" {
+                let n = reply["body"]["bytes"].as_u64().unwrap() as usize;
+                blob.resize(n, 0);
+                c.stdout.as_mut().unwrap().read_exact(&mut blob).unwrap();
+            }
+            (reply["body"].clone(), blob)
+        };
 
     for (key, prog, want) in [
         ("stdio-pass", good_nc.as_slice(), VerifyVerdict::Pass),
@@ -87,9 +88,24 @@ fn verify_binary_serves_stdio_and_unix_socket_with_isolated_profile() {
             "context": {"sha256": sha256(good_ctx), "bytes": good_ctx.len()},
         }))
         .unwrap();
-        call_stdio(&mut child, "put", json!({"kind":"program","sha256":sha256(prog),"bytes":prog.len()}), prog);
-        call_stdio(&mut child, "put", json!({"kind":"context","sha256":sha256(good_ctx),"bytes":good_ctx.len()}), good_ctx);
-        call_stdio(&mut child, "put", json!({"kind":"manifest","sha256":sha256(&manifest),"bytes":manifest.len()}), &manifest);
+        call_stdio(
+            &mut child,
+            "put",
+            json!({"kind":"program","sha256":sha256(prog),"bytes":prog.len()}),
+            prog,
+        );
+        call_stdio(
+            &mut child,
+            "put",
+            json!({"kind":"context","sha256":sha256(good_ctx),"bytes":good_ctx.len()}),
+            good_ctx,
+        );
+        call_stdio(
+            &mut child,
+            "put",
+            json!({"kind":"manifest","sha256":sha256(&manifest),"bytes":manifest.len()}),
+            &manifest,
+        );
         call_stdio(&mut child, "submit", json!({"key":key,"manifestSha256":sha256(&manifest)}), &[]);
         let mut final_snap = Value::Null;
         for _ in 0..150 {
@@ -102,7 +118,8 @@ fn verify_binary_serves_stdio_and_unix_socket_with_isolated_profile() {
         }
         assert_eq!(final_snap["state"], "succeeded", "{key}");
         let rh = final_snap["receiptSha256"].as_str().unwrap();
-        let (_, fbytes) = call_stdio(&mut child, "get", json!({"key":key,"receiptSha256":rh,"role":"findings"}), &[]);
+        let (_, fbytes) =
+            call_stdio(&mut child, "get", json!({"key":key,"receiptSha256":rh,"role":"findings"}), &[]);
         let findings: VerifyFindings = serde_json::from_slice(&fbytes).unwrap();
         assert_eq!(findings.verdict, want, "{key}");
         call_stdio(&mut child, "ack", json!({"key":key,"receiptSha256":rh}), &[]);
@@ -127,7 +144,8 @@ fn verify_binary_serves_stdio_and_unix_socket_with_isolated_profile() {
     let mut srv_err = BufReader::new(srv.stderr.take().unwrap());
     let mut srv_line = String::new();
     srv_err.read_line(&mut srv_line).unwrap();
-    let scaps: Value = serde_json::from_str(&srv_line).unwrap_or_else(|e| panic!("bad greeting {srv_line:?}: {e}"));
+    let scaps: Value =
+        serde_json::from_str(&srv_line).unwrap_or_else(|e| panic!("bad greeting {srv_line:?}: {e}"));
     assert_eq!(scaps["ready"], true, "{scaps}");
     let sock_path = sock_home.path().join("cam-verify/run/worker.sock");
     let mut stream = UnixStream::connect(&sock_path).unwrap();

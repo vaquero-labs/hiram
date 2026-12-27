@@ -1,16 +1,16 @@
 //! Bounded offline RS-274 (LinuxCNC 3-axis subset) interpreter (`PARSE`)
 //! and geometric travel/clearance/retract/gouge checker (`SWEEP`).
 use crate::{
-    BoundsMm, ContextTool, VerifyCheckResult, VerifyContext, VerifyCoverage, VerifyFindings,
-    VerifyMotion, VerifyPins, VerifyReference, VerifyVerdict,
+    BoundsMm, ContextTool, VerifyCheckResult, VerifyContext, VerifyCoverage, VerifyFindings, VerifyMotion,
+    VerifyPins, VerifyReference, VerifyVerdict,
 };
 use hiram_runtime::{Result, sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DIALECT: &str = "linuxcnc-3axis-subset-v1";
-pub const INTERPRETER_TAG: &str = "hiram-rs274-subset-v1";
-pub const RULES_TAG: &str = "3axis-external-rules-v1";
-pub const SIMULATOR_TAG: &str = "swept-cylinder-aabb-v1";
+pub const INTERPRETER_TAG: &str = "hiram-rs274-subset-v2";
+pub const RULES_TAG: &str = "3axis-external-rules-v2";
+pub const SIMULATOR_TAG: &str = "bounded-linear-box-v2";
 pub const RESOLUTION_MM: f64 = 0.5;
 
 const MAX_LINES: usize = 200_000;
@@ -58,6 +58,8 @@ pub struct ParsedProgram {
     pub program_end_line: Option<u32>,
     pub max_feed_mm_min: f64,
     pub max_spindle_rpm: f64,
+    spindle_line: u32,
+    feed_line: u32,
     pub errors: Vec<ParseError>,
 }
 
@@ -231,7 +233,7 @@ fn tokenize_block(cleaned: &str) -> std::result::Result<Vec<Word>, String> {
 
 fn code_tenths(v: f64) -> Option<i32> {
     let scaled = (v * 10.0).round();
-    if (v * 10.0 - scaled).abs() > 1e-4 {
+    if !scaled.is_finite() || v < 0.0 || v * 10.0 != scaled {
         return None;
     }
     Some(scaled as i32)
@@ -254,13 +256,15 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
         program_end_line: None,
         max_feed_mm_min: 0.0,
         max_spindle_rpm: 0.0,
+        spindle_line: 0,
+        feed_line: 0,
         errors: Vec::new(),
     };
     let Ok(text) = std::str::from_utf8(data) else {
         out.errors.push(ParseError { line: 1, reason: "program is not valid UTF-8".into() });
         return out;
     };
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.lines().take(MAX_LINES + 1).collect();
     out.total_lines = lines.len() as u32;
     if lines.is_empty() {
         out.errors.push(ParseError { line: 1, reason: "empty NC program".into() });
@@ -300,10 +304,7 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
             break;
         }
         if raw_line.chars().any(|c| c.is_control() && c != '\t' && c != '\r') {
-            out.errors.push(ParseError {
-                line: line_no,
-                reason: "control character in NC line".into(),
-            });
+            out.errors.push(ParseError { line: line_no, reason: "control character in NC line".into() });
             break;
         }
         let cleaned = match strip_comments(raw_line) {
@@ -348,7 +349,13 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
         let mut block_err: Option<String> = None;
         let mut seen_axes = BTreeSet::new();
 
+        let mut letters = BTreeSet::new();
+        let mut groups = BTreeSet::new();
         for w in &words {
+            if w.letter != 'G' && !letters.insert(w.letter) {
+                block_err = Some(format!("duplicate or conflicting {} word", w.letter));
+                break;
+            }
             match w.letter {
                 'N' => {
                     if w.value < 0.0 || w.value.fract() != 0.0 {
@@ -361,6 +368,23 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                         block_err = Some(format!("unsupported G code G{}", w.raw));
                         break;
                     };
+                    let group = match code {
+                        0 | 10 | 20 | 30 | 800 => 0,
+                        170 | 180 | 190 => 170,
+                        200 | 210 => 200,
+                        540 | 550 | 560 | 570 | 580 | 590 => 540,
+                        900 | 910 => 900,
+                        930 | 940 | 950 => 940,
+                        _ => code,
+                    };
+                    if !groups.insert(group) {
+                        block_err = Some("duplicate or conflicting G codes in a modal group".into());
+                        break;
+                    }
+                    if group == 540 && wcs.as_ref().is_some_and(|prev| prev != &format!("G{}", code / 10)) {
+                        block_err = Some("changing work offsets is unsupported".into());
+                        break;
+                    }
                     match code {
                         0 => block_motion_set = Some(MotionMode::Rapid),
                         10 => block_motion_set = Some(MotionMode::Feed),
@@ -410,7 +434,7 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                             block_err = Some(format!("unsupported canned cycle G{}", w.raw));
                             break;
                         }
-                        800 => (),
+                        800 => motion_mode = None,
                         900 => dist_mode = Some(DistanceMode::Absolute),
                         910 => dist_mode = Some(DistanceMode::Incremental),
                         930 | 950 => {
@@ -461,12 +485,21 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                     spindle_rpm = w.value;
                     if spindle_rpm > out.max_spindle_rpm {
                         out.max_spindle_rpm = spindle_rpm;
+                        out.spindle_line = line_no;
                     }
                 }
                 'F' => {
                     if w.value <= 0.0 {
                         block_err = Some("feed rate must be positive".into());
                         break;
+                    }
+                    let Some(u) = units else {
+                        block_err = Some("feed before units".into());
+                        break;
+                    };
+                    if u.to_mm(w.value) > out.max_feed_mm_min {
+                        out.max_feed_mm_min = u.to_mm(w.value);
+                        out.feed_line = line_no;
                     }
                     feed_rate_raw = Some(w.value);
                 }
@@ -512,9 +545,17 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
             out.errors.push(ParseError { line: line_no, reason });
             break;
         }
+        if (block_m6 || block_end || block_dwell) && (block_motion_set.is_some() || !seen_axes.is_empty()) {
+            out.errors.push(ParseError {
+                line: line_no,
+                reason: "motion combined with tool change, dwell or end".into(),
+            });
+            break;
+        }
         if block_m6 {
             let Some(t) = staged_tool else {
-                out.errors.push(ParseError { line: line_no, reason: "M6 tool change without T selection".into() });
+                out.errors
+                    .push(ParseError { line: line_no, reason: "M6 tool change without T selection".into() });
                 break;
             };
             active_tool = Some(t);
@@ -524,34 +565,59 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
         if let Some(m) = block_motion_set {
             motion_mode = Some(m);
         }
-        let has_motion_word = target_x.is_some() || target_y.is_some() || target_z.is_some() || arc_i.is_some() || arc_j.is_some();
+        let has_motion_word = target_x.is_some()
+            || target_y.is_some()
+            || target_z.is_some()
+            || arc_i.is_some()
+            || arc_j.is_some();
         if has_motion_word {
             let Some(u) = units else {
-                out.errors.push(ParseError { line: line_no, reason: "motion before explicit units (G20/G21)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before explicit units (G20/G21)".into(),
+                });
                 break;
             };
             let Some(dm) = dist_mode else {
-                out.errors.push(ParseError { line: line_no, reason: "motion before explicit distance mode (G90/G91)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before explicit distance mode (G90/G91)".into(),
+                });
                 break;
             };
             if !plane_xy {
-                out.errors.push(ParseError { line: line_no, reason: "motion before explicit XY plane (G17)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before explicit XY plane (G17)".into(),
+                });
                 break;
             }
             if !comp_cancelled {
-                out.errors.push(ParseError { line: line_no, reason: "motion before explicit G40 cutter compensation cancel".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before explicit G40 cutter compensation cancel".into(),
+                });
                 break;
             }
             let Some(cur_wcs) = wcs.as_ref() else {
-                out.errors.push(ParseError { line: line_no, reason: "motion before explicit work offset (G54-G59)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before explicit work offset (G54-G59)".into(),
+                });
                 break;
             };
             let Some(mode) = motion_mode else {
-                out.errors.push(ParseError { line: line_no, reason: "axis coordinates without active motion mode (G0/G1/G2/G3)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "axis coordinates without active motion mode (G0/G1/G2/G3)".into(),
+                });
                 break;
             };
             let Some(tool) = active_tool else {
-                out.errors.push(ParseError { line: line_no, reason: "motion before active tool selection (T/M6)".into() });
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "motion before active tool selection (T/M6)".into(),
+                });
                 break;
             };
             let resolve = |cur: Option<f64>, val: Option<f64>| -> std::result::Result<f64, &'static str> {
@@ -562,35 +628,48 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                     (None, _, _) => Err("ambiguous initial axis state before first position is defined"),
                 }
             };
-            let next = match (
-                resolve(pos[0], target_x),
-                resolve(pos[1], target_y),
-                resolve(pos[2], target_z),
-            ) {
+            let next = match (resolve(pos[0], target_x), resolve(pos[1], target_y), resolve(pos[2], target_z))
+            {
                 (Ok(x), Ok(y), Ok(z)) => [x, y, z],
                 (Err(r), _, _) | (_, Err(r), _) | (_, _, Err(r)) => {
                     out.errors.push(ParseError { line: line_no, reason: r.into() });
                     break;
                 }
             };
-            let start = [
-                pos[0].unwrap_or(next[0]),
-                pos[1].unwrap_or(next[1]),
-                pos[2].unwrap_or(next[2]),
-            ];
+            if pos[0].is_none() && !matches!(mode, MotionMode::Rapid) {
+                out.errors.push(ParseError {
+                    line: line_no,
+                    reason: "first move must be explicit rapid positioning".into(),
+                });
+                break;
+            }
+            if (arc_i.is_some() || arc_j.is_some()) && matches!(mode, MotionMode::Rapid | MotionMode::Feed) {
+                out.errors.push(ParseError { line: line_no, reason: "arc offsets on linear motion".into() });
+                break;
+            }
+            let start = [pos[0].unwrap_or(next[0]), pos[1].unwrap_or(next[1]), pos[2].unwrap_or(next[2])];
             let feed_mm = match mode {
                 MotionMode::Rapid => 0.0,
                 MotionMode::Feed | MotionMode::ArcCW | MotionMode::ArcCCW => {
                     if !feed_per_min {
-                        out.errors.push(ParseError { line: line_no, reason: "cutting move before explicit G94 feed mode".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "cutting move before explicit G94 feed mode".into(),
+                        });
                         break;
                     }
                     let Some(f_raw) = feed_rate_raw else {
-                        out.errors.push(ParseError { line: line_no, reason: "cutting move without positive F feed rate".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "cutting move without positive F feed rate".into(),
+                        });
                         break;
                     };
                     if !spindle_on || spindle_rpm <= 0.0 {
-                        out.errors.push(ParseError { line: line_no, reason: "cutting move without active spindle (M3/M4 and positive S)".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "cutting move without active spindle (M3/M4 and positive S)".into(),
+                        });
                         break;
                     }
                     let f_mm = u.to_mm(f_raw);
@@ -603,7 +682,10 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
             match mode {
                 MotionMode::Rapid => {
                     if out.segments.len() >= MAX_SEGMENTS {
-                        out.errors.push(ParseError { line: line_no, reason: "expanded motion exceeds segment bound".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "expanded motion exceeds segment bound".into(),
+                        });
                         break;
                     }
                     out.rapid_moves += 1;
@@ -620,7 +702,10 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                 }
                 MotionMode::Feed => {
                     if out.segments.len() >= MAX_SEGMENTS {
-                        out.errors.push(ParseError { line: line_no, reason: "expanded motion exceeds segment bound".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "expanded motion exceeds segment bound".into(),
+                        });
                         break;
                     }
                     out.feed_moves += 1;
@@ -637,7 +722,10 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                 }
                 MotionMode::ArcCW | MotionMode::ArcCCW => {
                     if pos[0].is_none() || pos[1].is_none() || pos[2].is_none() {
-                        out.errors.push(ParseError { line: line_no, reason: "arc move from undefined initial position".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "arc move from undefined initial position".into(),
+                        });
                         break;
                     }
                     let i_mm = u.to_mm(arc_i.unwrap_or(0.0));
@@ -647,7 +735,10 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                     let r1 = (i_mm * i_mm + j_mm * j_mm).sqrt();
                     let r2 = ((next[0] - cx).powi(2) + (next[1] - cy).powi(2)).sqrt();
                     if r1 < 1e-4 || (r1 - r2).abs() > 0.05 {
-                        out.errors.push(ParseError { line: line_no, reason: "invalid arc radius or center offset (I/J)".into() });
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "invalid arc radius or center offset (I/J)".into(),
+                        });
                         break;
                     }
                     let a0 = (start[1] - cy).atan2(start[0] - cx);
@@ -657,9 +748,12 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                         sweep += std::f64::consts::TAU;
                     }
                     let arc_len = r1 * sweep;
-                    let steps = ((arc_len / RESOLUTION_MM).ceil() as usize).clamp(4, 2048);
-                    if out.segments.len() + steps > MAX_SEGMENTS {
-                        out.errors.push(ParseError { line: line_no, reason: "expanded arc exceeds segment bound".into() });
+                    let steps = ((arc_len / RESOLUTION_MM).ceil() as usize).max(4);
+                    if steps > 2048 || out.segments.len() + steps > MAX_SEGMENTS {
+                        out.errors.push(ParseError {
+                            line: line_no,
+                            reason: "expanded arc exceeds segment bound".into(),
+                        });
                         break;
                     }
                     out.arc_moves += 1;
@@ -785,7 +879,8 @@ fn cylinder_box_clearance(xy: [f64; 2], radius: f64, z_lo: f64, z_hi: f64, b: &B
 }
 
 fn tool_envelope_clearance(p: [f64; 3], tool: &ContextTool, box_b: &BoundsMm) -> f64 {
-    let tip = cylinder_box_clearance([p[0], p[1]], tool.diameter_mm * 0.5, p[2], p[2] + tool.stickout_mm, box_b);
+    let tip =
+        cylinder_box_clearance([p[0], p[1]], tool.diameter_mm * 0.5, p[2], p[2] + tool.stickout_mm, box_b);
     let holder = cylinder_box_clearance(
         [p[0], p[1]],
         tool.holder_diameter_mm * 0.5,
@@ -796,20 +891,22 @@ fn tool_envelope_clearance(p: [f64; 3], tool: &ContextTool, box_b: &BoundsMm) ->
     tip.min(holder)
 }
 
+fn segment_length(seg: &Segment) -> f64 {
+    (seg.end_mm[0] - seg.start_mm[0])
+        .hypot(seg.end_mm[1] - seg.start_mm[1])
+        .hypot(seg.end_mm[2] - seg.start_mm[2])
+}
+
 fn sample_segment(seg: &Segment) -> Vec<[f64; 3]> {
     let dx = seg.end_mm[0] - seg.start_mm[0];
     let dy = seg.end_mm[1] - seg.start_mm[1];
     let dz = seg.end_mm[2] - seg.start_mm[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    let steps = ((dist / RESOLUTION_MM).ceil() as usize).clamp(1, 4096);
+    let dist = segment_length(seg);
+    let steps = ((dist / RESOLUTION_MM).ceil() as usize).max(1);
     let mut pts = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
-        pts.push([
-            seg.start_mm[0] + dx * t,
-            seg.start_mm[1] + dy * t,
-            seg.start_mm[2] + dz * t,
-        ]);
+        pts.push([seg.start_mm[0] + dx * t, seg.start_mm[1] + dy * t, seg.start_mm[2] + dz * t]);
     }
     pts
 }
@@ -835,7 +932,27 @@ pub fn run_verification(
     let ctx_sha = sha256(context_bytes);
     let ref_sha = reference_bytes.map(sha256);
 
-    let parsed = parse_program(program_bytes);
+    let mut parsed = parse_program(program_bytes);
+    // The profile starts at machine home. Invert the rigid setup transform
+    // to include the entire approach in the travel and clearance checks.
+    if let (Some(first), Some(home)) = (parsed.segments.first_mut(), ctx.machine.home_position_mm) {
+        let m = &ctx.wcs.setup_to_machine;
+        first.start_mm =
+            std::array::from_fn(|i| (0..3).map(|j| m[4 * j + i] * (home[j] - m[4 * j + 3])).sum());
+    }
+    let mut work = 0usize;
+    for seg in &parsed.segments {
+        let length = segment_length(seg);
+        if !length.is_finite() || length > 4096. * RESOLUTION_MM {
+            return Err("resource_limit");
+        }
+        work = work.saturating_add(
+            ((length / RESOLUTION_MM).ceil() as usize + 2).saturating_mul(ctx.fixtures.len() + 3),
+        );
+        if work > 20_000_000 {
+            return Err("resource_limit");
+        }
+    }
     let required_set: BTreeSet<&str> = ctx.required_checks.iter().map(String::as_str).collect();
     let is_req = |id: &str| required_set.contains(id);
 
@@ -935,6 +1052,9 @@ pub fn run_verification(
     if ctx.machine.max_spindle_rpm.is_none() {
         missing_limits.push("machine.maxSpindleRpm".into());
     }
+    if ctx.machine.home_position_mm.is_none() {
+        missing_limits.push("machine.homePositionMm".into());
+    }
     let motion_check = if !missing_limits.is_empty() {
         VerifyCheckResult {
             id: "motion_limits".into(),
@@ -999,7 +1119,10 @@ pub fn run_verification(
                             mp[axis],
                             t_min[axis],
                             "mm",
-                            format!("machine {name}={:.3} mm below travel min {:.3} mm", mp[axis], t_min[axis]),
+                            format!(
+                                "machine {name}={:.3} mm below travel min {:.3} mm",
+                                mp[axis], t_min[axis]
+                            ),
                         ));
                         break;
                     }
@@ -1009,7 +1132,10 @@ pub fn run_verification(
                             mp[axis],
                             t_max[axis],
                             "mm",
-                            format!("machine {name}={:.3} mm exceeds travel max {:.3} mm", mp[axis], t_max[axis]),
+                            format!(
+                                "machine {name}={:.3} mm exceeds travel max {:.3} mm",
+                                mp[axis], t_max[axis]
+                            ),
                         ));
                         break;
                     }
@@ -1021,6 +1147,24 @@ pub fn run_verification(
             if fail.is_some() {
                 break;
             }
+        }
+        if fail.is_none() && parsed.max_spindle_rpm > max_rpm {
+            fail = Some((
+                parsed.spindle_line,
+                parsed.max_spindle_rpm,
+                max_rpm,
+                "rpm",
+                "spindle command exceeds machine limit".into(),
+            ));
+        }
+        if fail.is_none() && parsed.max_feed_mm_min > max_feed {
+            fail = Some((
+                parsed.feed_line,
+                parsed.max_feed_mm_min,
+                max_feed,
+                "mm/min",
+                "feed command exceeds machine limit".into(),
+            ));
         }
         if let Some((line, measured, limit, units, reason)) = fail {
             VerifyCheckResult {
@@ -1064,6 +1208,15 @@ pub fn run_verification(
             bad_tool = Some((line, t, format!("tool T{t} is not authorized by any ordered setup step")));
             break;
         }
+    }
+    if bad_tool.is_none()
+        && !parsed.tool_changes.iter().map(|x| x.1).eq(ctx.steps.iter().map(|step| step.tool_number))
+    {
+        bad_tool = Some((
+            parsed.tool_changes.last().map_or(1, |x| x.0),
+            0,
+            "ordered tool changes disagree with setup steps".into(),
+        ));
     }
     let tool_check = if let Some((line, t, ref reason)) = bad_tool {
         VerifyCheckResult {
@@ -1165,14 +1318,41 @@ pub fn run_verification(
                 let lateral = (seg.end_mm[0] - seg.start_mm[0]).hypot(seg.end_mm[1] - seg.start_mm[1]) > 1e-4;
                 let descending = seg.end_mm[2] < seg.start_mm[2] - 1e-4;
 
+                // Every point of a straight sweep lies at most half the
+                // sample spacing from a tested pose. Subtract this distance
+                // from clearance and keep the stock conservatively uncut.
+                let margin = segment_length(seg) / (2. * (pts.len() - 1) as f64);
                 for p in &pts {
+                    let non_cutting = cylinder_box_clearance(
+                        [p[0], p[1]],
+                        tool.diameter_mm * 0.5,
+                        p[2] + tool.flute_length_mm,
+                        p[2] + tool.stickout_mm,
+                        &ctx.stock.bounds_mm,
+                    )
+                    .min(cylinder_box_clearance(
+                        [p[0], p[1]],
+                        tool.holder_diameter_mm * 0.5,
+                        p[2] + tool.stickout_mm,
+                        p[2] + tool.stickout_mm + tool.holder_length_mm,
+                        &ctx.stock.bounds_mm,
+                    ));
+                    if non_cutting <= margin {
+                        fail = Some((
+                            seg.line,
+                            non_cutting,
+                            margin,
+                            "cannot exclude shank or holder contact with stock".into(),
+                        ));
+                        break;
+                    }
                     // Fixture & holder clearance
                     for fix in &ctx.fixtures {
-                        let c = tool_envelope_clearance(*p, tool, &fix.bounds_mm);
+                        let c = tool_envelope_clearance(*p, tool, &fix.bounds_mm) - margin;
                         if c < min_clr {
                             min_clr = c;
                         }
-                        if c + 1e-4 < ctx.clearances.min_fixture_clearance_mm {
+                        if c <= 0.0 || c < ctx.clearances.min_fixture_clearance_mm {
                             fail = Some((
                                 seg.line,
                                 c,
@@ -1189,8 +1369,11 @@ pub fn run_verification(
                         break;
                     }
                     // Lateral rapid below safe retract height over stock/part
-                    if seg.kind == MoveKind::Rapid && lateral && p[2] + 1e-4 < ctx.clearances.safe_retract_z_mm {
-                        let r = tool.diameter_mm * 0.5;
+                    if seg.kind == MoveKind::Rapid
+                        && lateral
+                        && p[2] - margin < ctx.clearances.safe_retract_z_mm
+                    {
+                        let r = tool.diameter_mm * 0.5 + margin;
                         let over_stock = p[0] + r >= ctx.stock.bounds_mm.min[0]
                             && p[0] - r <= ctx.stock.bounds_mm.max[0]
                             && p[1] + r >= ctx.stock.bounds_mm.min[1]
@@ -1218,7 +1401,7 @@ pub fn run_verification(
                             p[2],
                             p[2] + tool.stickout_mm,
                             &ctx.stock.bounds_mm,
-                        ) < -1e-4
+                        ) <= margin
                     {
                         fail = Some((
                             seg.line,
@@ -1286,7 +1469,23 @@ pub fn run_verification(
 
     // 5. material_gouge (against transformed target part envelope)
     let part_setup_bounds = transform_bounds(&ctx.wcs.model_to_setup, &ctx.part.bounds_mm);
-    let gouge_check = if !syntax_ok || bad_tool.is_some() {
+    // v1 carries a STEP digest, not geometry. Only a measured, embedded
+    // rectangular solid can be verified from a box. Never generalize this
+    // result to arbitrary imported parts or chordal arc approximations.
+    let model = include_bytes!("../tests/fixtures/box.step");
+    let qualified = ctx.part.step_sha256 == sha256(model)
+        && ctx.part.step_bytes == model.len()
+        && ctx.part.units == "mm"
+        && ctx.part.bounds_mm.min == [0., 0., -20.]
+        && ctx.part.bounds_mm.max == [100., 80., -2.]
+        && parsed.arc_moves == 0
+        && ctx.machine.home_position_mm.is_some()
+        && ctx.policy_revision == "3axis-external-v1"
+        && (0..3).all(|i| {
+            ctx.stock.bounds_mm.min[i] <= part_setup_bounds.min[i]
+                && ctx.stock.bounds_mm.max[i] >= part_setup_bounds.max[i]
+        });
+    let gouge_check = if !syntax_ok || bad_tool.is_some() || !qualified {
         VerifyCheckResult {
             id: "material_gouge".into(),
             status: VerifyVerdict::Unknown,
@@ -1296,7 +1495,7 @@ pub fn run_verification(
             measured: None,
             limit: Some(ctx.clearances.max_gouge_mm),
             units: Some("mm".into()),
-            reason: "gouge check blocked by upstream syntax or tool failure".into(),
+            reason: "unqualified solid, stock, motion, setup or upstream failure".into(),
         }
     } else {
         let mut max_pen = 0.0f64;
@@ -1307,19 +1506,21 @@ pub fn run_verification(
             first_line = first_line.min(seg.line);
             last_line = last_line.max(seg.line);
             let tool = tool_map[&seg.tool];
-            for p in sample_segment(seg) {
-                let clr = tool_envelope_clearance(p, tool, &part_setup_bounds);
+            let samples = sample_segment(seg);
+            let margin = segment_length(seg) / (2. * (samples.len() - 1) as f64);
+            for p in samples {
+                let clr = tool_envelope_clearance(p, tool, &part_setup_bounds) - margin;
                 if clr < 0.0 {
                     let pen = -clr;
                     if pen > max_pen {
                         max_pen = pen;
                     }
-                    if pen > ctx.clearances.max_gouge_mm + 1e-4 {
+                    if pen > ctx.clearances.max_gouge_mm {
                         fail = Some((
                             seg.line,
                             pen,
                             format!(
-                                "tool gouges target part envelope by {pen:.3} mm (limit {:.3} mm)",
+                                "possible penetration of target part up to {pen:.3} mm (limit {:.3} mm)",
                                 ctx.clearances.max_gouge_mm
                             ),
                         ));
@@ -1357,7 +1558,11 @@ pub fn run_verification(
             }
         }
     };
-    evaluated.push("material_gouge".into());
+    if gouge_check.status == VerifyVerdict::Unknown {
+        unavailable.push("material_gouge".into());
+    } else {
+        evaluated.push("material_gouge".into());
+    }
     checks.push(gouge_check);
 
     // 6. report_complete
@@ -1407,10 +1612,14 @@ pub fn run_verification(
                     && parsed.tools_used == ref_obj.tools_used
                     && parsed.feed_moves == ref_obj.feed_moves
                     && parsed.rapid_moves == ref_obj.rapid_moves;
-                evaluated.push("reference_motion".into());
+                if matched {
+                    unavailable.push("reference_motion".into());
+                } else {
+                    evaluated.push("reference_motion".into());
+                }
                 checks.push(VerifyCheckResult {
                     id: "reference_motion".into(),
-                    status: if matched { VerifyVerdict::Pass } else { VerifyVerdict::Fail },
+                    status: if matched { VerifyVerdict::Unknown } else { VerifyVerdict::Fail },
                     required: is_req("reference_motion"),
                     line_start: None,
                     line_end: None,
@@ -1418,14 +1627,14 @@ pub fn run_verification(
                     limit: Some(ref_obj.tolerance_mm),
                     units: Some("mm".into()),
                     reason: if matched {
-                        "interpreted motion matches reference bounds, tools and move counts".into()
+                        "summary agrees but cannot establish path equivalence".into()
                     } else {
                         format!(
                             "interpreted motion drifted from reference (max bound deviation {max_dev:.3} mm)"
                         )
                     },
                 });
-                if matched { "matched".to_owned() } else { "drifted".to_owned() }
+                if matched { "unavailable".to_owned() } else { "drifted".to_owned() }
             }
         } else {
             unavailable.push("reference_motion".into());
@@ -1555,11 +1764,11 @@ mod tests {
     }
 
     const GOOD_NC: &[u8] = include_bytes!("../spec/v1/verify/program_pass.nc");
-    const GOOD_CTX: &[u8] = include_bytes!("../spec/v1/verify/context.json");
+    const GOOD_CTX: &[u8] = include_bytes!("../tests/fixtures/context.json");
     const GOOD_REF: &[u8] = include_bytes!("../spec/v1/verify/reference.json");
 
     #[test]
-    fn golden_program_passes_all_required_checks_and_optional_reference() {
+    fn box_program_passes_required_checks_and_reports_old_reference_drift() {
         let pins = fixture_pins();
         let out = run_verification(GOOD_NC, GOOD_CTX, None, &pins).unwrap();
         assert_eq!(out.findings.verdict, VerifyVerdict::Pass);
@@ -1569,7 +1778,7 @@ mod tests {
 
         let with_ref = run_verification(GOOD_NC, GOOD_CTX, Some(GOOD_REF), &pins).unwrap();
         assert_eq!(with_ref.findings.verdict, VerifyVerdict::Pass);
-        assert_eq!(with_ref.motion.reference_comparison, "matched");
+        assert_eq!(with_ref.motion.reference_comparison, "drifted");
     }
 
     #[test]
@@ -1581,13 +1790,19 @@ mod tests {
         let wrong_units = good.replace("G21", "G20");
         let r = run_verification(wrong_units.as_bytes(), GOOD_CTX, None, &pins).unwrap();
         assert_eq!(r.findings.verdict, VerifyVerdict::Fail);
-        assert_eq!(r.findings.checks.iter().find(|c| c.id == "syntax_state").unwrap().status, VerifyVerdict::Fail);
+        assert_eq!(
+            r.findings.checks.iter().find(|c| c.id == "syntax_state").unwrap().status,
+            VerifyVerdict::Fail
+        );
 
         // 2. Work offset mismatch (G55 instead of G54)
         let wrong_wcs = good.replace("G54", "G55");
         let r = run_verification(wrong_wcs.as_bytes(), GOOD_CTX, None, &pins).unwrap();
         assert_eq!(r.findings.verdict, VerifyVerdict::Fail);
-        assert_eq!(r.findings.checks.iter().find(|c| c.id == "syntax_state").unwrap().status, VerifyVerdict::Fail);
+        assert_eq!(
+            r.findings.checks.iter().find(|c| c.id == "syntax_state").unwrap().status,
+            VerifyVerdict::Fail
+        );
 
         // 3. Wrong tool (T9 not in setup)
         let wrong_tool = good.replace("T1 M6", "T9 M6");
@@ -1609,7 +1824,10 @@ mod tests {
         let no_retract = good.replace("G0 Z25.000\nM5", "G0 Z2.000\nM5");
         let r = run_verification(no_retract.as_bytes(), GOOD_CTX, None, &pins).unwrap();
         assert_eq!(r.findings.verdict, VerifyVerdict::Fail);
-        assert_eq!(r.findings.checks.iter().find(|c| c.id == "clearance").unwrap().status, VerifyVerdict::Fail);
+        assert_eq!(
+            r.findings.checks.iter().find(|c| c.id == "clearance").unwrap().status,
+            VerifyVerdict::Fail
+        );
 
         // 6. Part gouge (Z-5.0 penetrates part top Z=-2.0 by 3mm > 0.05mm limit)
         let gouge = good.replace("G1 Z-1.000 F200.0", "G1 Z-5.000 F200.0");
@@ -1641,7 +1859,42 @@ mod tests {
         let ctx_no_limits = serde_json::to_vec(&ctx_val).unwrap();
         let r = run_verification(GOOD_NC, &ctx_no_limits, None, &pins).unwrap();
         assert_eq!(r.findings.verdict, VerifyVerdict::Unknown);
-        assert_eq!(r.findings.checks.iter().find(|c| c.id == "motion_limits").unwrap().status, VerifyVerdict::Unknown);
+        assert_eq!(
+            r.findings.checks.iter().find(|c| c.id == "motion_limits").unwrap().status,
+            VerifyVerdict::Unknown
+        );
         assert!(r.coverage.missing_limits.contains(&"machine.travelMaxMm".to_owned()));
+    }
+
+    #[test]
+    fn no_false_pass_from_reset_modal_conflict_or_summary_only() {
+        let nc = std::str::from_utf8(GOOD_NC).unwrap();
+        for block in [
+            "G55\nG0 Z5\nG54",
+            "G91 G90 G0 Z5",
+            "G0 G1 Z5",
+            "S400 S500",
+            "M3 M5",
+            "F9000\nF300",
+            "S15000\nS6000",
+        ] {
+            let candidate = nc.replace("G0 Z5.000", block);
+            let out = run_verification(candidate.as_bytes(), GOOD_CTX, None, &fixture_pins()).unwrap();
+            assert_eq!(out.findings.verdict, VerifyVerdict::Fail, "{block}");
+        }
+        let old = include_bytes!("../spec/v1/verify/context.json");
+        let out = run_verification(GOOD_NC, old, None, &fixture_pins()).unwrap();
+        assert_eq!(out.findings.verdict, VerifyVerdict::Unknown);
+        let mut r: serde_json::Value = serde_json::from_slice(GOOD_REF).unwrap();
+        r["boundsMinMm"] = serde_json::json!([-100., -100., -1.]);
+        r["boundsMaxMm"] = serde_json::json!([90., 70., 50.]);
+        let out =
+            run_verification(GOOD_NC, GOOD_CTX, Some(&serde_json::to_vec(&r).unwrap()), &fixture_pins())
+                .unwrap();
+        assert_eq!(out.motion.reference_comparison, "unavailable");
+        assert_eq!(
+            out.findings.checks.iter().find(|c| c.id == "reference_motion").unwrap().status,
+            VerifyVerdict::Unknown
+        );
     }
 }
