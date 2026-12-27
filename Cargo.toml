@@ -2,6 +2,12 @@
 resolver = "3"
 members = ["cli", "spec", "crates/runtime", "workers/orca", "workers/cam"]
 
+[workspace.package]
+version = "0.0.1-beta"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
 [workspace.dependencies]
 hiram-runtime = { path = "crates/runtime" }
 libc = "0.2"

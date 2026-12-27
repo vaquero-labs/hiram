@@ -1,5 +1,6 @@
 //! Keep platform interfaces out of the wire format and state machine.
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -56,6 +57,28 @@ fn random_bytes() -> crate::Result<[u8; 16]> {
 
 pub fn random_id() -> crate::Result<String> {
     Ok(hex(&random_bytes()?))
+}
+
+/// Own one freshly created private directory. Never adopt an existing path.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(parent: &Path) -> crate::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(random_id()?);
+        std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_| "storage_pressure")?;
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub fn job_id() -> crate::Result<String> {

@@ -97,7 +97,7 @@ impl Adapter for Orca {
             "sliced_package" => "SELECT package FROM outputs WHERE key=?",
             _ => return Err("unknown_role"),
         };
-        Ok(db.one(sql, &[Text(key)])?.bytes(0).to_vec())
+        db.one(sql, &[Text(key)])?.into_blob()
     }
 
     fn expire(db: &Db, key: &str) -> Result<()> {

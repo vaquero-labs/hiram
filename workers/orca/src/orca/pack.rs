@@ -110,16 +110,13 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::Scratch;
     use serde_json::json;
     use std::os::unix::fs::symlink;
 
     #[test]
     fn external_cli_is_bound_to_its_path_and_digest() {
-        let home = std::env::temp_dir().join(platform::random_id().unwrap());
-        fs::create_dir(&home).unwrap();
-        let _guard = Scratch(home.clone());
-        let home = home.canonicalize().unwrap();
+        let scratch = platform::Scratch::new(&std::env::temp_dir()).unwrap();
+        let home = scratch.path().canonicalize().unwrap();
         let pack = home.join("orca-2.5.3");
         fs::create_dir(&pack).unwrap();
         fs::create_dir(home.join("bin")).unwrap();

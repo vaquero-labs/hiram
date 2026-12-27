@@ -3,6 +3,8 @@
 .env
 /target/
 /dist/
+/result/
+/cam-result/
 .DS_Store
 /.venv-cam/
 __pycache__/

@@ -3,7 +3,7 @@ use crate::{ANALYZE, AnalysisPins, INPUT, Manifest};
 use hiram_runtime::{
     Result,
     journal::{Adapter, Journal, private_dir},
-    platform,
+    platform::{self, Scratch},
     protocol::*,
     service::{self, Executor},
     sha256,
@@ -101,10 +101,8 @@ impl Adapter for Analysis {
         Ok(())
     }
     fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>> {
-        Ok(db
-            .one("SELECT data FROM artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
-            .bytes(0)
-            .to_vec())
+        db.one("SELECT data FROM artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
+            .into_blob()
     }
     fn expire(db: &Db, key: &str) -> Result<()> {
         db.run("DELETE FROM artifacts WHERE key=?", &[Text(key)])?;
@@ -112,35 +110,19 @@ impl Adapter for Analysis {
     }
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-impl Scratch {
-    fn new(root: &Path) -> Result<Self> {
-        let path = root.join(platform::random_id()?);
-        private_dir(&path)?;
-        let dir = Self(path);
-        fs::write(dir.0.join("occt.py"), include_bytes!("../occt.py")).map_err(|_| "storage_pressure")?;
-        Ok(dir)
-    }
-
-    fn command(&self, python: &Path) -> Command {
-        let mut cmd = Command::new(python);
-        cmd.env_clear()
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env("TMPDIR", &self.0)
-            .env("PATH", "/usr/bin:/bin")
-            .args(["-I", "-B", "occt.py"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd
-    }
+fn occt(dir: &Path, python: &Path) -> Result<Command> {
+    fs::write(dir.join("occt.py"), include_bytes!("../occt.py")).map_err(|_| "storage_pressure")?;
+    let mut cmd = Command::new(python);
+    cmd.env_clear()
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-I", "-B", "occt.py"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
 }
 
 #[derive(Clone)]
@@ -161,9 +143,10 @@ impl Engine {
         if !python.is_absolute() || !python.is_file() {
             return Err("pack_missing");
         }
-        let scratch = Scratch::new(&home.join("data/probe"))?;
-        let out = scratch
-            .command(&python)
+        let probe = home.join("data/probe");
+        private_dir(&probe)?;
+        let scratch = Scratch::new(&probe)?;
+        let out = occt(scratch.path(), &python)?
             .arg("--probe")
             .stdout(Stdio::piped())
             .output()
@@ -284,8 +267,8 @@ impl Executor<Analysis> for Engine {
     ) -> Result<Files> {
         let Manifest::Analyze { step, .. } = manifest else { return Err("bad_manifest") };
         let dir = Scratch::new(&self.active)?;
-        fs::write(dir.0.join("input.step"), &inputs[0]).map_err(|_| "storage_pressure")?;
-        let mut cmd = dir.command(&self.python);
+        fs::write(dir.path().join("input.step"), &inputs[0]).map_err(|_| "storage_pressure")?;
+        let mut cmd = occt(dir.path(), &self.python)?;
         platform::prepare(&mut cmd, Some(lock));
         let mut child = cmd.arg(&self.pins.brep_pack_sha256).spawn().map_err(|_| "engine_unavailable")?;
         let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -302,7 +285,7 @@ impl Executor<Analysis> for Engine {
                 _ => return Err("analysis_failed"),
             }
         }
-        verified(&dir.0, &step.sha256)
+        verified(dir.path(), &step.sha256)
     }
 }
 
@@ -318,9 +301,11 @@ fn demo(home: &Path, out: &Path) -> Result<()> {
         "step":{"sha256":hash,"bytes":step.len()}}))
     .map_err(|_| "bad_manifest")?;
     // One-shot jobs stay outside the supervised worker's active directory.
-    let scratch = Scratch::new(&home.join("demo"))?;
-    let lock = File::open(&scratch.0).map_err(|_| "bad_spool")?;
-    let engine = Engine { active: scratch.0.clone(), ..engine };
+    let demo = home.join("demo");
+    private_dir(&demo)?;
+    let scratch = Scratch::new(&demo)?;
+    let lock = File::open(scratch.path()).map_err(|_| "bad_spool")?;
+    let engine = Engine { active: scratch.path().to_owned(), ..engine };
     let files =
         engine.run(vec![step.to_vec()], Analysis::parse(&raw)?, TIMEOUT, &AtomicBool::new(false), lock)?;
     fs::DirBuilder::new().mode(0o700).create(out).map_err(|_| "output_unavailable")?;
@@ -388,13 +373,13 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 pub fn entry(args: Vec<String>) -> ExitCode {
-    if args.is_empty() || args == ["--help"] {
+    if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!(
             "Hiram CAM · NIST STEP analysis preview\n  install [--from-dir DIR] | demo [--out NEW_DIR] | doctor | serve [--stdio]"
         );
         return ExitCode::SUCCESS;
     }
-    if args == ["--version"] {
+    if args == ["--version"] || args == ["-V"] {
         println!("hiram-cam {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }

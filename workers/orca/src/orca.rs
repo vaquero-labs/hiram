@@ -56,19 +56,6 @@ pub struct Engine {
     pub pins: Pins,
 }
 
-pub(crate) struct Scratch(pub(crate) PathBuf);
-impl Scratch {
-    pub(crate) fn new(parent: &Path) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = parent.join(platform::random_id()?);
-        fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|_| "storage_pressure")?;
-        Ok(Self(dir))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-}
-
 fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut log = Vec::new();
@@ -111,8 +98,8 @@ impl Engine {
         if cancel.load(Ordering::Acquire) { return Err("cancelled"); }
         let root = self.home.join(if lock.is_some() { "data/active" } else { "data/work" });
         private_dir(&root)?;
-        let scratch = Scratch::new(&root)?;
-        let dir = &scratch.0;
+        let scratch = platform::Scratch::new(&root)?;
+        let dir = scratch.path();
         let input = dir.join("prepared.3mf");
         let out = dir.join("out");
         let config = dir.join("config");

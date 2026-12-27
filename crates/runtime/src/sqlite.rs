@@ -49,6 +49,14 @@ pub enum Param<'a> {
 pub struct Row(Vec<Vec<u8>>);
 
 impl Row {
+    /// Transfer a single-column result without copying the SQLite buffer again.
+    pub fn into_blob(mut self) -> Result<Vec<u8>> {
+        if self.0.len() != 1 {
+            return Err("integrity_lost");
+        }
+        Ok(self.0.pop().unwrap())
+    }
+
     pub fn bytes(&self, col: usize) -> &[u8] {
         &self.0[col]
     }
@@ -140,8 +148,9 @@ impl Db {
             loop {
                 match sqlite3_step(s) {
                     100 => {
-                        let mut row = Vec::new();
-                        for col in 0..sqlite3_column_count(s) {
+                        let columns = sqlite3_column_count(s);
+                        let mut row = Vec::with_capacity(columns as usize);
+                        for col in 0..columns {
                             let p = sqlite3_column_blob(s, col);
                             let n = sqlite3_column_bytes(s, col);
                             if p.is_null() || n <= 0 {
@@ -157,4 +166,15 @@ impl Db {
             }
         }
     }
+}
+
+#[test]
+fn single_blob_transfers_ownership_without_a_second_copy() {
+    let data = vec![0, 255, 0, 128];
+    let ptr = data.as_ptr();
+    let bytes = Row(vec![data]).into_blob().unwrap();
+    assert_eq!(bytes.as_ptr(), ptr);
+    assert_eq!(bytes, [0, 255, 0, 128]);
+    assert_eq!(Row(vec![]).into_blob(), Err("integrity_lost"));
+    assert_eq!(Row(vec![bytes, vec![1]]).into_blob(), Err("integrity_lost"));
 }

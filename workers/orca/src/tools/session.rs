@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 pub(super) fn sandbox(source: &Path, parent: &Path) -> Result<Scratch> {
     let home = Scratch::new(parent)?;
-    new_dir(&home.0.join("orca"))?;
+    new_dir(&home.path().join("orca"))?;
     for entry in ["bin", "orca-2.5.3"] {
-        symlink(source.join(entry), home.0.join("orca").join(entry))?;
+        symlink(source.join(entry), home.path().join("orca").join(entry))?;
     }
     Ok(home)
 }

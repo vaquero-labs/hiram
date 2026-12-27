@@ -1,6 +1,23 @@
 use std::process::Command;
 
 #[test]
+fn short_flags_match_the_cli_and_both_workers() {
+    for name in ["", "orca", "cam"] {
+        let invoke = |flag| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hiram"));
+            if !name.is_empty() {
+                cmd.arg(name);
+            }
+            let output = cmd.env_clear().arg(flag).output().unwrap();
+            assert!(output.status.success(), "{name} {flag}");
+            output.stdout
+        };
+        assert_eq!(invoke("-h"), invoke("--help"));
+        assert_eq!(invoke("-V"), invoke("--version"));
+    }
+}
+
+#[test]
 fn worker_selection_never_falls_back_to_path() {
     for name in ["cam", "orca"] {
         let var = format!("HIRAM_{}_SOURCE_ROOT", name.to_ascii_uppercase());

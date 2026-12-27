@@ -310,8 +310,8 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
     let pack = home.join(PACK);
     let fresh = !pack.try_exists()?;
     let base = if fresh {
-        stage_pack(&stage.0, local.as_ref(), source)?;
-        &stage.0
+        stage_pack(stage.path(), local.as_ref(), source)?;
+        stage.path()
     } else {
         &home
     };
@@ -326,7 +326,7 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
         if path.is_symlink() || path.try_exists()? {
             return Err("Existing launcher without a pack".into());
         }
-        fs::rename(stage.0.join(PACK), &pack)?;
+        fs::rename(stage.path().join(PACK), &pack)?;
     }
     if !path.is_symlink() {
         symlink(launcher, path)?;
@@ -337,7 +337,7 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
         return Err("Installation changed during preflight".into());
     }
     if !engine_only {
-        publish(&home, &stage.0, layout)?;
+        publish(&home, stage.path(), layout)?;
         for (path, target) in &links {
             fs::create_dir_all(path.parent().unwrap())?;
             if !path.is_symlink() { symlink(target, path)?; }
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn upgrade_requires_matching_bytes_and_a_drained_queue() {
         let home = Scratch::new(&env::temp_dir()).unwrap();
-        let base = home.0.canonicalize().unwrap();
+        let base = home.path().canonicalize().unwrap();
         let root = base.join("orca");
         private_dir(&base.join("bin")).unwrap();
         let stage = Scratch::new(&base).unwrap();
@@ -442,7 +442,7 @@ mod tests {
         let target = base.join("bin/hiram-orca");
         let binary = root.join("build");
         fs::write(&binary, b"original").unwrap();
-        let publish = |bytes| publish_worker(&root, &stage.0, &binary, &sha256(bytes));
+        let publish = |bytes| publish_worker(&root, stage.path(), &binary, &sha256(bytes));
         publish(b"original").unwrap();
         let db = Db::open(&root.join("data/journal.sqlite3")).unwrap();
         db.run("CREATE TABLE jobs(receipt BLOB)", &[]).unwrap();

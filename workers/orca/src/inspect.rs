@@ -156,9 +156,8 @@ mod tests {
 
 #[test]
 fn embedded_profile_ids_are_part_of_slice_v1() {
-    let path = std::env::temp_dir().join(crate::platform::random_id().unwrap());
-    let _cleanup = crate::orca::Scratch(path.clone());
-    let paths = profiles(&path).unwrap();
+    let scratch = crate::platform::Scratch::new(&std::env::temp_dir()).unwrap();
+    let paths = profiles(scratch.path()).unwrap();
     for (file, (id, base)) in paths.iter().zip([
         ("Orca Worker process", "0.20mm Standard @BBL A1M"),
         ("Orca Worker machine", "Bambu Lab A1 mini 0.4 nozzle"),

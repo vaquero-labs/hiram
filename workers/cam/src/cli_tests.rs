@@ -6,15 +6,13 @@ fn upload(kind: &str, data: &[u8]) -> Op {
 }
 
 fn temp() -> Scratch {
-    let path = env::temp_dir().join(platform::random_id().unwrap());
-    private_dir(&path).unwrap();
-    Scratch(path)
+    Scratch::new(&env::temp_dir()).unwrap()
 }
 
 #[test]
 fn approved_step_bytes_and_capability_limits() {
     let dir = temp();
-    let db = Journal::<Analysis>::open(&dir.0, QUEUE).unwrap();
+    let db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     assert_eq!(FIXTURES.lines().count(), 4);
     for line in FIXTURES.lines() {
         let (hash, file) = line.split_once("  ").unwrap();
@@ -40,7 +38,7 @@ fn approved_step_bytes_and_capability_limits() {
 #[test]
 fn reserve_before_execution_and_recover_with_matching_pins() {
     let dir = temp();
-    let db = Journal::<Analysis>::open(&dir.0, QUEUE).unwrap();
+    let db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     let authority = db.authority.clone();
     let pins = AnalysisPins { worker_sha256: "1".repeat(64), brep_pack_sha256: "2".repeat(64) };
     let step = include_bytes!("../examples/fixtures/nist_ftc_09_asme1_rd.stp");
@@ -60,7 +58,7 @@ fn reserve_before_execution_and_recover_with_matching_pins() {
     }
     assert_eq!(db.handle(submit("d"), Some(&pins), &Value::Null).err(), Some("storage_pressure"));
     drop(db);
-    let db = Journal::<Analysis>::open(&dir.0, QUEUE).unwrap();
+    let db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     assert_eq!(authority, db.authority);
     assert_eq!(db.claim(&drift).err(), Some("pin_mismatch"));
     let current = db.claim(&pins).unwrap().unwrap();

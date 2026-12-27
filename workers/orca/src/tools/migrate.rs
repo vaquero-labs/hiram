@@ -190,7 +190,7 @@ fn pack(home: &Path) -> Result<Option<crate::journal::Pins>> {
 // Reject unfinished work *before* Journal::open could perform recovery.
 fn inspect(home: &Path) -> Result<(String, String, usize)> {
     let temp = Scratch::new(&std::env::temp_dir())?;
-    let data = temp.0.canonicalize()?;
+    let data = temp.path().canonicalize()?;
     for name in ["journal.sqlite3", "journal.sqlite3-wal", "authority"] {
         let path = home.join("data").join(name);
         if name != "journal.sqlite3" && !path.try_exists()? {
@@ -398,14 +398,14 @@ pub(super) fn run(home: &Path, args: &[String], layout: super::Layout) -> Result
     }
     let scratch = Scratch::new(&state)?;
     if !prior {
-        let tmp = scratch.0.join("plan");
+        let tmp = scratch.path().join("plan");
         save(&tmp, serde_json::to_vec(&plan)?)?;
         fs::rename(tmp, &record)?;
         sync(&state)?;
         sync(&root)?;
     }
     if !target.exists() {
-        let stage = scratch.0.join("orca");
+        let stage = scratch.path().join("orca");
         new_dir(&stage)?;
         if inventory(original, Some(&stage))? != plan.inventory || inventory(&stage, None)? != plan.inventory
         {
@@ -437,9 +437,9 @@ pub(super) fn run(home: &Path, args: &[String], layout: super::Layout) -> Result
         fs::rename(stage, &target)?;
         sync(&root)?;
     }
-    install::publish(&target, &scratch.0, layout)?;
+    install::publish(&target, scratch.path(), layout)?;
     verify(&target, &plan)?;
-    let tmp = scratch.0.join("ready");
+    let tmp = scratch.path().join("ready");
     save(&tmp, &plan.authority)?;
     fs::rename(tmp, ready)?;
     sync(&state)

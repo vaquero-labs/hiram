@@ -179,9 +179,8 @@ impl<A: Adapter> Journal<A> {
     }
 
     fn save(&self, job: &mut Job, state: &str, reason: &str) -> Result<()> {
-        let previous = job.state.clone();
+        let previous = std::mem::replace(&mut job.state, state.to_owned());
         job.revision += 1;
-        job.state = state.to_owned();
         let revision = job.revision.to_string();
         self.db.run(
             "INSERT INTO jobs(key,snapshot) VALUES(?,?)
@@ -198,11 +197,11 @@ impl<A: Adapter> Journal<A> {
     fn upload(&self, kind: &str, digest: &str) -> Result<Vec<u8>> {
         let mut rows =
             self.db.run("SELECT data FROM uploads WHERE kind=? AND hash=?", &[Text(kind), Text(digest)])?;
-        let row = rows.pop().ok_or("missing_input")?;
-        if sha256(row.bytes(0)) != digest {
+        let data = rows.pop().ok_or("missing_input")?.into_blob()?;
+        if sha256(&data) != digest {
             return Err("integrity_lost");
         }
-        Ok(row.bytes(0).to_vec())
+        Ok(data)
     }
 
     fn inputs(&self, hash: &str) -> Result<(A::Manifest, Vec<Vec<u8>>)> {
@@ -387,18 +386,17 @@ impl<A: Adapter> Journal<A> {
         if job.receipt_sha256.as_deref() != Some(hash) {
             return Err("receipt_mismatch");
         }
-        let receipt = self.db.one("SELECT receipt FROM jobs WHERE key=?", &[Text(key)])?;
-        let bytes = receipt.bytes(0);
-        if sha256(bytes) != hash {
+        let bytes = self.db.one("SELECT receipt FROM jobs WHERE key=?", &[Text(key)])?.into_blob()?;
+        if sha256(&bytes) != hash {
             return Err("integrity_lost");
         }
         if role == "receipt" {
-            return Ok(Reply(json!({"role":role,"sha256":hash,"bytes":bytes.len()}), bytes.to_vec()));
+            return Ok(Reply(json!({"role":role,"sha256":hash,"bytes":bytes.len()}), bytes));
         }
         if job.availability.as_deref() == Some("expired") {
             return Err("artifact_expired");
         }
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| "integrity_lost")?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| "integrity_lost")?;
         let desc = value["artifacts"]
             .as_array()
             .ok_or("integrity_lost")?

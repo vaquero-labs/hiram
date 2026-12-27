@@ -7,7 +7,7 @@ mod models;
 mod proof;
 mod session;
 
-use crate::{orca::Scratch, platform::installed_digest};
+use crate::platform::{Scratch, installed_digest};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};

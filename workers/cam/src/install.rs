@@ -84,11 +84,11 @@ pub(super) fn run(home: &Path, from: Option<&Path>) -> Result<Engine> {
         return Engine::load(home, false);
     }
     let stage = Scratch::new(&packs)?;
-    let python = stage.0.join("python");
+    let python = stage.path().join("python");
     let libs = python.join("lib/python3.12/site-packages");
     for (i, (url, hash)) in ARTIFACTS.into_iter().enumerate() {
-        let archive = fetch(&stage.0, from, url, hash, EMBEDDED.map(|a| a[i]))?;
-        let destination = if i == 0 { &stage.0 } else { &libs };
+        let archive = fetch(stage.path(), from, url, hash, EMBEDDED.map(|a| a[i]))?;
+        let destination = if i == 0 { stage.path() } else { &libs };
         // macOS ships bsdtar. These purelib wheels have no relocation hooks.
         checked(Command::new("/usr/bin/tar").arg("-xf").arg(archive).arg("-C").arg(destination))?;
     }
@@ -110,10 +110,10 @@ mod tests {
     fn never_extract_a_changed_package() {
         let dir = Scratch::new(&std::env::temp_dir()).unwrap();
         let name = Path::new("sample.whl");
-        fs::write(dir.0.join(name), b"invalid").unwrap();
-        let stage = Scratch::new(&dir.0).unwrap();
+        fs::write(dir.path().join(name), b"invalid").unwrap();
+        let stage = Scratch::new(dir.path()).unwrap();
         assert_eq!(
-            fetch(&stage.0, Some(&dir.0), "https://example.invalid/sample.whl", ARTIFACTS[1].1, None)
+            fetch(stage.path(), Some(dir.path()), "https://example.invalid/sample.whl", ARTIFACTS[1].1, None)
                 .unwrap_err(),
             "pack_digest_mismatch"
         );
