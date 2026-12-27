@@ -61,11 +61,14 @@ From a checkout, embed the original OrcaSlicer image for the target platform.
 make offline IMAGE=/path/to/original-release-image
 ```
 
-Copy `target/offline/release/hiram` to a host with the same OS and architecture. Run `./hiram orca install --link` there. To include CAM on Apple silicon, add `CAM_ASSETS=/path/to/downloads` to the build. Supply the [three pinned archives](../cam/src/assets.rs). Run `./hiram cam install` to extract them. Keep builds with embedded engines private pending review of the [third-party terms](../../THIRD_PARTY_NOTICES.txt).
+Copy `target/offline/release/hiram` to a host with the same OS and architecture.
+Run `./hiram orca install --link` there. The native STEP analyzer and NC verifier
+are linked into the same executable. The Orca image remains intact until setup
+extracts it. Keep the [upstream notices](../../THIRD_PARTY_NOTICES.txt) with the build.
 
-Use the original universal DMG on macOS or the Ubuntu 24.04 AppImage for your Linux architecture. The offline build includes the entire image, so allow space for both the larger worker and the extracted engine. Cargo still needs the locked crates at build time. Keep upstream notices with any distribution.
+Use the original universal DMG on macOS or the Ubuntu 24.04 AppImage for your Linux architecture. The offline build includes the entire image, so allow space for both the larger worker and the extracted engine. The locked crates are vendored. Keep upstream notices with any distribution.
 
-The smaller default build accepts `hiram orca install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
+The installer also accepts `hiram orca install --from-file IMAGE`. Without an explicit image, setup uses the embedded image, a matching file in `~/Downloads`, or an HTTPS download with system curl, in that order. The installer verifies the pinned SHA-256 before extraction and reuses a verified installation on subsequent runs.
 
 OrcaSlicer runs as a separate native process. macOS uses its built-in disk image, bundle and signature tools. Linux needs SQLite, libarchive, libcrypto and the slicer's shared libraries listed in the [Dockerfile](Dockerfile). The AppImage extracts during setup and needs no FUSE mount. No network access is needed to slice.
 

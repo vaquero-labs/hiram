@@ -284,7 +284,12 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
     let bin = home.parent().unwrap().join("bin");
     let mut links = Vec::new();
     if link {
-        for name in ["hiram", "hiram-orca"] {
+        let commands: &[&str] = if layout == super::Layout::Unified {
+            &["hiram", "hiram-orca", "hiram-cam"]
+        } else {
+            &["hiram", "hiram-orca"]
+        };
+        for &name in commands {
             let path = user()?.join(".local/bin").join(name);
             if path.is_symlink() {
                 if fs::read_link(&path)? != bin.join(name) {
@@ -371,6 +376,34 @@ pub(super) fn publish(home: &Path, stage: &Path, layout: super::Layout) -> Resul
     if target.is_symlink() || cli.is_symlink() || !cli.is_file() {
         return Err("Expected a trusted sibling hiram executable".into());
     }
+    // A CAM alias follows the unified binary on upgrade. Fence both CAM
+    // authorities before changing the executable their pending jobs pin.
+    let cam = bin.join("hiram-cam");
+    let mut guards = Vec::new();
+    if layout == super::Layout::Unified {
+        if cam.is_symlink() {
+            if fs::read_link(&cam)? != Path::new("hiram") {
+                return Err("Unexpected hiram-cam link".into());
+            }
+        } else if cam.try_exists()? {
+            return Err("Existing standalone hiram-cam executable".into());
+        }
+        if target.try_exists()? && installed_digest(&target)? != installed_digest(&cli)? {
+            for profile in ["cam", "cam-verify"] {
+                let data = home.parent().unwrap().join(profile).join("data");
+                if !data.try_exists()? { continue; }
+                let guard = File::options().append(true).create(true).mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW).open(data.join("worker.lock"))?;
+                guard.try_lock().map_err(|_| "Stop CAM services before upgrading")?;
+                let db = data.join("journal.sqlite3");
+                if db.try_exists()? && !Db::read_only(&db)?.run(
+                    "SELECT 1 FROM jobs WHERE receipt IS NULL LIMIT 1", &[])?.is_empty() {
+                    return Err("Drain CAM queues before upgrading".into());
+                }
+                guards.push(guard);
+            }
+        }
+    }
     let candidate = stage.join("hiram");
     if layout == super::Layout::Unified {
         // Preserve the historical worker path for Core, using one inode for
@@ -388,12 +421,15 @@ pub(super) fn publish(home: &Path, stage: &Path, layout: super::Layout) -> Resul
         publish_worker(home, stage, &exe, &installed_digest(&exe)?)?;
     }
     fs::rename(candidate, target)?;
+    if layout == super::Layout::Unified && !cam.is_symlink() {
+        symlink("hiram", cam)?;
+    }
     Ok(())
 }
 
 pub(super) fn package(args: &[String], layout: super::Layout) -> Result<()> {
-    if IMAGE.is_some() {
-        return Err("Use a build without an embedded engine for packaging".into());
+    if IMAGE.is_none() {
+        return Err("Run make build to embed the reviewed OrcaSlicer image before packaging".into());
     }
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err("The release preview currently supports Apple silicon".into());

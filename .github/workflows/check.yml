@@ -23,8 +23,10 @@ jobs:
           go-version-file: workers/orca/gateway/go.mod
           cache: false
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libsqlite3-dev libssl-dev
-      - run: make check build
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libarchive-dev libsqlite3-dev libssl-dev
+      - if: runner.os == 'macOS'
+        run: command -v ninja || brew install ninja
+      - run: make check build check-reports
       - run: target/release/hiram orca fixtures --check
       - run: target/release/hiram perf | diff -u cli/performance.txt -
       - if: runner.os == 'Linux'
@@ -35,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           make setup-cam
-          make check-cam
+          make check-cam check-live
       - if: runner.os == 'Linux'
         run: docker compose -f workers/orca/compose.yaml --profile web config --quiet
       - if: runner.os == 'macOS' && runner.arch == 'ARM64'

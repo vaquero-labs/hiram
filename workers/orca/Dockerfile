@@ -9,10 +9,10 @@ USER 10001:10001
 ENTRYPOINT ["/api"]
 
 FROM rust:1.99.1-slim-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev libsqlite3-dev libssl-dev
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build curl ca-certificates libarchive-dev libsqlite3-dev libssl-dev
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p hiram -p hiram-orca
+RUN sh scripts/vendor-orca.sh && HIRAM_ORCA_EMBED_IMAGE=vendored cargo build --release --frozen -p hiram -p hiram-orca
 
 FROM ubuntu:24.04 AS engine
 RUN apt-get update && apt-get install -y --no-install-recommends \

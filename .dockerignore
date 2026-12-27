@@ -13,7 +13,14 @@
 !workers/cam/Cargo.toml
 !workers/cam/build.rs
 !workers/cam/src/
-!workers/cam/occt.py
+!.cargo/
+!vendor/
+!workers/orca/asset.rs
+!workers/orca/images.sha256
+!scripts/vendor-orca.sh
+!workers/cam/native/
+!workers/cam/profiles/
+!workers/cam/tests/fixtures/box.step
 !workers/cam/examples/fixtures/SHA256SUMS
 !workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp
 !workers/orca/Cargo.toml

@@ -1,12 +1,17 @@
 #!/bin/sh
 # Build from the committed tree, with the exact Rust sources used to build it.
-# Keep engine packs outside both archives. Pass local inputs only to verification.
+# Stage the verified Orca image in the corresponding source archive.
 set -eu
-out=${1:?Usage: sh scripts/stage-release.sh NEW_DIR [--image FILE] [--cam-dir DIR]}
+out=${1:?Usage: sh scripts/stage-release.sh NEW_DIR [--image FILE]}
 shift
+image=
+if [ "$#" -ne 0 ]; then
+    test "$#" = 2 && test "$1" = --image || exit 2
+    image=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+fi
 test "$(uname -s)-$(uname -m)" = Darwin-arm64
 test -z "$(git status --porcelain --untracked-files=no)" || { echo "Commit tracked edits first" >&2; exit 1; }
-unset HIRAM_ORCA_EMBED_IMAGE HIRAM_CAM_EMBED_DIR HIRAM_ORCA_SOURCE_ROOT HIRAM_CAM_SOURCE_ROOT
+unset HIRAM_ORCA_EMBED_IMAGE HIRAM_ORCA_SOURCE_ROOT HIRAM_CAM_SOURCE_ROOT
 unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
 export COPYFILE_DISABLE=1
 stage=$(mktemp -d /private/tmp/hiram-stage.XXXXXXXX)
@@ -18,8 +23,7 @@ git archive --prefix="$name/" -o "$stage/tree.tar" HEAD
 tar -xf "$stage/tree.tar" -C "$stage"
 (
     cd "$stage/$name"
-    mkdir .cargo
-    cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
+    sh scripts/vendor-orca.sh "$image"
     cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" RUST-NOTICES.html
     python3 -B benchmarks/report.py --check
 )
@@ -31,11 +35,11 @@ src=$stage/build/$name
 (
     cd "$src"
     export RUSTFLAGS="--remap-path-prefix=$src=/hiram"
-    cargo build --release --frozen -p hiram --target-dir target
+    HIRAM_ORCA_EMBED_IMAGE=vendored cargo build --release --frozen -p hiram --target-dir target
 )
 "$src/target/release/hiram" orca package "$stage/package"
 binary=hiram-darwin-arm64
-python3 -B "$src/scripts/verify-release.py" "$stage/package/$binary" --out "$stage/verification.json" "$@"
+python3 -B "$src/scripts/verify-release.py" "$stage/package/$binary" --out "$stage/verification.json"
 mkdir "$out"
 cp "$stage/package/$binary" "$stage/package/LICENSE" "$stage/package/NOTICES.txt" \
     "$src/RUST-NOTICES.html" "$stage/verification.json" \

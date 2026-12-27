@@ -23,19 +23,10 @@ struct Profile { path: String, sha256: String }
 
 pub(crate) const PROFILES: [&str; 3] = ["BBL.opc", "OrcaFilamentLibrary.opc", "Custom.opc"];
 
+include!("../../asset.rs");
+
 pub(crate) fn managed_asset() -> Result<(&'static str, &'static str)> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64" | "x86_64") =>
-            Ok(("OrcaSlicer_Mac_universal_V2.5.3.dmg",
-                "7bc16298bf452f6c497e639c7e87d7f91725c0758ba97828fb48282a129af7bc")),
-        ("linux", "x86_64") =>
-            Ok(("OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.3.AppImage",
-                "9f267beb0d6264d0326c888616d2a5a81461acb847de1c44a5a3178b3049b89a")),
-        ("linux", "aarch64") =>
-            Ok(("OrcaSlicer_Linux_AppImage_Ubuntu2404_aarch64_V2.5.3.AppImage",
-                "c81ccb6553e92d138d3a67e887029cf82f7f68c44df7a6c9fea9eb0675f53810")),
-        _ => Err("invalid_pack"),
-    }
+    asset(std::env::consts::OS,std::env::consts::ARCH).ok_or("invalid_pack")
 }
 
 fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
