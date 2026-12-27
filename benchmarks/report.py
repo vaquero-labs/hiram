@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import json
 from math import ceil
+from statistics import median
 from pathlib import Path
 
 from run import ROOT, check, descriptor, digest, summarize
@@ -200,9 +201,16 @@ def main():
     validate(report)
     proof = json.loads((HERE / "results/v0.0.1-beta-verification.json").read_text())
     check(proof["sha256"] == "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6", "beta digest")
+    units = json.loads((HERE / "results/v0.0.1-beta-units.json").read_text())
+    check(units["sha256"] == proof["sha256"] and units["warmups"] == 1, "unit executable")
     for label, worker in (("FDM", "orca"), ("CAM", "cam")):
         pins = report["pins"][label]
         check(pins == proof[worker]["pins"] and pins["workerSha256"] == proof["sha256"], label + " pins")
+        series = units["runs"][worker]
+        check(series["pins"] == pins and len(series["samples"]) == 7, label + " demo pins or count")
+        for key in ("wallMs", "cpuMs", "outputBytes"):
+            samples = [r[key] for r in series["samples"]]
+            check(min(samples) > 0 and median(samples) == series["medians"][key], label + " " + key)
     runs = report["runs"]
     update(ROOT / "cli/performance.txt", terminal(runs), args.check)
     update(HERE / "performance.svg", performance(runs), args.check)

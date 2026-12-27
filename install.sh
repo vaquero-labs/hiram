@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install Hiram Orca from a Hiram source archive.
-set -eu
+# A separate shell keeps options, traps, variables and failures out of the caller.
+if /bin/sh -eu -s -- "$@" <<'HIRAM_INSTALL'
 install_hiram() {
     umask 077
     for tool in cargo tar; do
@@ -35,3 +36,18 @@ install_hiram() {
     printf 'Installed. Run %s/.local/bin/hiram orca doctor\n' "$HOME"
 }
 install_hiram "$@"
+HIRAM_INSTALL
+then
+    case ":${PATH:-}:" in
+        *":$HOME/.local/bin:"*) ;;
+        *)
+            export PATH="$HOME/.local/bin${PATH:+:$PATH}"
+            if [ -z "${ZSH_EVAL_CONTEXT:-}" ] && [ -z "${BASH_SOURCE:-}" ] && [ ! -x "$HOME/bin/hiram" ]; then
+                echo 'In the parent shell, run ~/.local/bin/hiram or add ~/.local/bin to PATH.'
+            fi
+            ;;
+    esac
+else
+    # A failed install must not exit an interactive shell or change PATH.
+    false
+fi

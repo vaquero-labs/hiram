@@ -7,14 +7,14 @@ See the [v1 wire contract](spec/v1/README.md) and [migration guide](../../docs/m
 
 ## Get started
 
-The [installer](../../install.sh) builds Hiram Orca from source and sets up OrcaSlicer 2.5.3.
+In zsh, the [source installer](../../install.sh) builds Hiram Orca from source and sets up OrcaSlicer 2.5.3.
 You'll need [rustup](https://rustup.rs/) with the [pinned toolchain](../../rust-toolchain.toml), `curl` and `tar`.
 
 - **macOS** — Install the Xcode Command Line Tools with `xcode-select --install`.
 - **Linux** — Install a C compiler, the SQLite 3.38+, libarchive and OpenSSL development packages, and the [slicer libraries](Dockerfile).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vaquero-labs/hiram/main/install.sh | sh
+source <(curl -fsSL https://raw.githubusercontent.com/vaquero-labs/hiram/main/install.sh)
 ~/.local/bin/hiram-orca demo
 ```
 

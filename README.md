@@ -5,7 +5,7 @@
 - [**FDM**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
 - [**CAM preview**](workers/cam/README.md) measures [four NIST STEP models](workers/cam/examples/README.md) and creates a 3D preview with a face map.
 
-[Get the Apple silicon beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) · [Quick start](#quick-start) · [API](#api-compatibility) · [Technical specs](https://hiram.sh/docs/specs)
+[Get the Apple silicon beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) · [Quick start](#quick-start) · [API](#api-compatibility) · [Technical specs](https://hiram.sh/docs/specs) · [CLI reference](https://hiram.sh/docs/cli)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/stack-dark.png">
@@ -22,19 +22,18 @@ We ran the published **v0.0.1-beta** executable on an Apple M3 Pro with 18 GiB o
 
 Timing starts at upload and ends when the client acknowledges the verified result. **All 144 results passed verification again after restart.** These times exclude printing and machining.
 
-[Method and results by part](benchmarks/README.md) · [Raw data](benchmarks/results/v0.0.1-beta.json) · [Offline diagram](docs/stack.html)
+[Method and results by part](benchmarks/README.md) · [Raw data](benchmarks/results/v0.0.1-beta.json) · [CPU time per job](https://hiram.sh/docs/performance#cpu-per-demo) · [Offline diagram](docs/stack.html)
 
 ## Quick start
 
-**macOS on Apple silicon** · If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
+**macOS on Apple silicon, zsh** · If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
 
 ```sh
-curl -fsSL https://hiram.sh/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+source <(curl -fsSL https://hiram.sh/install.sh)
 hiram --version
 ```
 
-The [installer](https://hiram.sh/install.sh) verifies a 1.09 MiB download and the 8.26 MiB executable. The [beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
+For Bash, use the [Bash install command](https://hiram.sh/docs#install-hiram). The [installer](https://hiram.sh/install.sh) adds `~/.local/bin` to the current shell and verifies a 1.09 MiB download and the 8.26 MiB executable. The [beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
 
 Install each engine once, before its first job. Hiram checks the downloads against pinned SHA-256 hashes and stores the engines in `~/.hiram`. You can use either worker independently.
 
@@ -76,6 +75,6 @@ Use `target/release/hiram` in the commands above. On Linux, use [Python 3.12 and
 
 Both workers use the [v1 job protocol](spec/v1/README.md) over standard input and output or a Unix socket. Send a job to the worker that supports its type. Use its key to retrieve the result after a restart.
 
-Hiram does not export a C ABI. A C application can use the [message format](workers/orca/spec/v1/README.md) to communicate with either worker. The executable also recognizes the legacy command names `hiram-orca` and `hiram-cam`.
+Hiram does not export a C ABI. See the [v1 API and tested C example](https://hiram.sh/docs/abi). A C application can use the [message format](workers/orca/spec/v1/README.md) to communicate with either worker. The executable also recognizes the legacy command names `hiram-orca` and `hiram-cam`.
 
 [Handoff](HANDOFF.md) · [Design](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) · [OrcaWorker import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca) · [AGPL-3.0-only](LICENSE) · [Third-party terms](DISTRIBUTION.md)

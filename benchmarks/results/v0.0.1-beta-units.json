@@ -1,0 +1,135 @@
+{
+  "sha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6",
+  "platform": "Darwin",
+  "arch": "arm64",
+  "osVersion": "27.2.1",
+  "warmups": 1,
+  "runs": {
+    "orca": {
+      "pins": {
+        "packSha256": "d437c77669f6314ce7ef4386097c3932a537cfb3b5d7b7474ca659b7aadc8a05",
+        "profilesSha256": "8ec78b65f09cbb606ec7124976dd31b86e277fdd310d93cd12304a5634900ca0",
+        "workerSha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6"
+      },
+      "medians": {
+        "wallMs": 2973.302,
+        "cpuMs": 3430.727,
+        "outputBytes": 448299
+      },
+      "samples": [
+        {
+          "wallMs": 16028.042,
+          "cpuMs": 4653.888,
+          "userMs": 2133.133,
+          "systemMs": 2520.755,
+          "outputBytes": 448299
+        },
+        {
+          "wallMs": 2918.279,
+          "cpuMs": 3397.705,
+          "userMs": 2009.769,
+          "systemMs": 1387.936,
+          "outputBytes": 448298
+        },
+        {
+          "wallMs": 2437.72,
+          "cpuMs": 3430.727,
+          "userMs": 2024.947,
+          "systemMs": 1405.78,
+          "outputBytes": 448298
+        },
+        {
+          "wallMs": 4641.07,
+          "cpuMs": 3468.664,
+          "userMs": 2036.602,
+          "systemMs": 1432.062,
+          "outputBytes": 448299
+        },
+        {
+          "wallMs": 7303.784,
+          "cpuMs": 3712.042,
+          "userMs": 2133.743,
+          "systemMs": 1578.299,
+          "outputBytes": 448299
+        },
+        {
+          "wallMs": 2973.302,
+          "cpuMs": 3429.868,
+          "userMs": 2009.603,
+          "systemMs": 1420.265,
+          "outputBytes": 448299
+        },
+        {
+          "wallMs": 2832.562,
+          "cpuMs": 3325.701,
+          "userMs": 2000.539,
+          "systemMs": 1325.162,
+          "outputBytes": 448298
+        }
+      ]
+    },
+    "cam": {
+      "pins": {
+        "brepPackSha256": "1151996490055c6b29cd7c0931c9ca1723927e4109dbe7272f02bf14e7712141",
+        "workerSha256": "e5b4c55322f361a94de56fd5fd6b0f90bf44bd117b2711661e71299f9d08c8a6"
+      },
+      "medians": {
+        "wallMs": 4202.753,
+        "cpuMs": 2931.187,
+        "outputBytes": 183023
+      },
+      "samples": [
+        {
+          "wallMs": 4202.753,
+          "cpuMs": 2931.187,
+          "userMs": 2613.586,
+          "systemMs": 317.601,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 6870.381,
+          "cpuMs": 2989.133,
+          "userMs": 2626.801,
+          "systemMs": 362.332,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 3906.007,
+          "cpuMs": 2834.901,
+          "userMs": 2513.114,
+          "systemMs": 321.787,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 6040.634,
+          "cpuMs": 3062.022,
+          "userMs": 2712.005,
+          "systemMs": 350.017,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 2906.589,
+          "cpuMs": 2611.326,
+          "userMs": 2339.903,
+          "systemMs": 271.423,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 2955.827,
+          "cpuMs": 2640.128,
+          "userMs": 2374.239,
+          "systemMs": 265.889,
+          "outputBytes": 183023
+        },
+        {
+          "wallMs": 7665.979,
+          "cpuMs": 3031.324,
+          "userMs": 2679.443,
+          "systemMs": 351.881,
+          "outputBytes": 183023
+        }
+      ]
+    }
+  },
+  "cpu": "Apple M3 Pro"
+}

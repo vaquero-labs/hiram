@@ -104,6 +104,29 @@ different scope.
   used another corpus and worker counts. Neither provides a like-for-like
   speed comparison.
 
+## CPU time per demo
+
+The [one-shot measurements](results/v0.0.1-beta-units.json) used the same
+published executable and engine hashes as the queue tests. The CLI started
+a new process and wrote all outputs for each run. We checked artifact
+digests and the expected plate estimate or mesh counts after each timer stopped.
+
+| Unit | Median CPU | Median wall | Observed wall range | Median output |
+| --- | ---: | ---: | ---: | ---: |
+| One baseline plate | 3.431 s | 2.973 s | 2.44–16.03 s | 448,299 B |
+| One FTC 09 solid | 2.931 s | 4.203 s | 2.91–7.67 s | 183,023 B |
+
+Each row summarizes seven runs after one warmup. CPU time is the change
+in user plus system time for child processes from `getrusage(RUSAGE_CHILDREN)`.
+A multithreaded job can use more CPU-seconds than elapsed seconds. Host load
+was uncontrolled. Neither series estimates energy or monetary cost.
+
+Install both engines and run the [measurement script](unit.py) from the repo root.
+
+```sh
+python3 -B benchmarks/unit.py "$HOME/.local/bin/hiram" --out units.json
+```
+
 ## Earlier measurements
 
 The [standalone workers](results/m3-pro.json) measured 91.91 FDM, 38.77 CAM
