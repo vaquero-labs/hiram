@@ -28,24 +28,41 @@ Timing starts at upload and ends when the client acknowledges the verified resul
 
 **macOS on Apple silicon · POSIX shell** · If you have an OrcaWorker installation, [migrate the stopped worker](docs/migration.md) first.
 
-In an empty directory, download the [beta installer](scripts/install-beta.sh), check its SHA-256 and run it with `sh`.
+### Standalone installer
 
 ```sh
-curl -qfsSO --no-clobber https://hiram.sh/install.sh &&
+curl -qfsS https://hiram.sh/install.sh | sh
+```
+
+This runs the [installer](https://hiram.sh/install.sh) in a separate shell. It verifies the 1.09 MiB download and 8.26 MiB executable, then installs `~/.local/bin/hiram` without editing your shell profile.
+
+<details>
+<summary>Verify the installer first or pin v0.0.1-beta</summary>
+
+[Inspect the script](https://hiram.sh/0.0.1-beta/install.sh). To check its SHA-256 before running it, use this instead in an empty directory with curl 7.83+.
+
+```sh
+curl -qfsSO --no-clobber https://hiram.sh/0.0.1-beta/install.sh &&
 echo 'dfbf03fe911e3ca0385b243a4887cba51246fc003a48c3447b746f03020542ca  install.sh' | shasum -a 256 -c - &&
 sh ./install.sh
 ```
 
-Run `"$HOME/.local/bin/hiram" --version` directly. To use the short command in this terminal, add the directory to `PATH` if needed.
+[Download the binary and checksums directly](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta).
+
+</details>
+
+### Check the installation
+
+If `~/.local/bin` is missing from `PATH`, run the export first.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 hiram --version
 ```
 
-The installer leaves your shell and startup files alone. A new terminal finds `hiram` only if its `PATH` includes `~/.local/bin`. For future sessions, add the export to the startup file your shell reads.
+Expect `hiram 0.0.1-beta`. New terminals need `~/.local/bin` on `PATH`. You can always run `"$HOME/.local/bin/hiram"` directly.
 
-The installer checks separate hashes for the 1.09 MiB download and the 8.26 MiB executable. The [beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta) has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
+The beta has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
 
 Install each engine once, before its first job. Hiram checks the downloads against pinned SHA-256 hashes and stores the engines in `~/.hiram`. You can use either worker independently.
 
