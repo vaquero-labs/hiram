@@ -17,6 +17,31 @@ for doc in README.md docs/releases/v0.0.1-beta.md; do
     }
 done
 
+# Execute the README block offline. Neither a failed fetch nor a failed
+# installer should fall through to an unrelated hiram on PATH.
+sed -n '/^setup=$(curl /,/^hiram --version$/p' README.md > "$work/quick-start.sh"
+test -s "$work/quick-start.sh"
+cat > "$HOME/bin/curl" <<'FETCH'
+#!/bin/sh
+[ "$*" = "-qfsS https://hiram.sh/install.sh" ] || exit 1
+case "$MODE" in
+    partial) echo 'touch "$HOME/executed"'; exit 22 ;;
+    rejected) echo 'exit 1' ;;
+    success) cat <<'INSTALL'
+printf '%s\n' '#!/bin/sh' 'echo "checked $1"' > "$HOME/.local/bin/hiram"
+chmod 700 "$HOME/.local/bin/hiram"
+INSTALL
+    ;;
+esac
+FETCH
+printf '%s\n' '#!/bin/sh' 'touch "$HOME/executed"' > "$HOME/bin/hiram"
+chmod 700 "$HOME/bin/curl" "$HOME/bin/hiram"
+for mode in partial rejected; do
+    if MODE=$mode sh "$work/quick-start.sh"; then exit 1; fi
+    test ! -e "$HOME/executed"
+done
+test "$(MODE=success sh "$work/quick-start.sh")" = "checked --version"
+
 dest="$HOME/.local/bin/hiram"
 printf '%s\n' '#!/bin/sh' 'touch "$HOME/executed"' > "$dest"
 chmod 700 "$dest"

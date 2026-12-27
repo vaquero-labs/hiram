@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Hiram Orca from this checkout or an explicitly supplied source archive.
+# Build unified Hiram from this checkout or an explicitly supplied source archive.
 (
     set -eu
     umask 077
@@ -25,7 +25,14 @@
         echo 'Usage: sh install.sh [--archive SOURCE.tar.gz]' >&2
         exit 2
     fi
-    cargo build -p hiram --locked --release --target-dir target
-    target/release/hiram orca install --link
-    echo 'Run "$HOME/.local/bin/hiram" orca doctor'
+    sh scripts/vendor-orca.sh "${IMAGE:-}"
+    HIRAM_ORCA_EMBED_IMAGE=vendored cargo build -p hiram --frozen --release --target-dir target
+    target/release/hiram orca install --link >/dev/null
+    cli="$HOME/.local/bin/hiram"
+    version=$("$cli" --version)
+    printf 'Installed %s at %s\n' "$version" "$cli"
+    if [ "$(command -v hiram || :)" != "$cli" ]; then
+        echo 'export PATH="$HOME/.local/bin:$PATH"'
+    fi
+    echo 'Try: hiram cam demo'
 )
