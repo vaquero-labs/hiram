@@ -4,7 +4,13 @@
 
 [Technical task list](work-packages.csv) · [Implementation plan](implementation.md) · [Research and baseline tests](../research/cam-programming.md)
 
-This is proposed work against Hiram `d22a820` and Faenor Core `c4f19a8`. The [existing CAM preview](../../workers/cam/README.md) remains analysis-only. All packages are open. The plan uses the same work-package format as Core’s manufacturing commerce backlog, with a repository column for cross-project work.
+The original plan targets Hiram `d22a820` and Faenor Core `c4f19a8`.
+The [native worker](../../workers/cam/README.md) now supports `analyze.v1` and
+`verify.v1`. The imported NC path has passed the local recovery, API and review
+tests with the qualified box. These tests do not qualify arbitrary STEP geometry,
+program generation, multi-setup machining or controller release. The planner
+shows dependencies. It does not infer completion from the working tree.
+See the [runtime architecture](../stack.html) for process and resource limits.
 
 ## Start here
 

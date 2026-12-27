@@ -223,29 +223,29 @@ Published stock predictions and measured stock are different evidence classes. K
 
 ### Run the checks
 
-From the Hiram root with the prepared [CAM environment](../../workers/cam/README.md#run-the-examples) and an adjacent Core checkout, use these existing entry points. Adjust the checkout and interpreter paths for the test host.
+From the Hiram root with the prepared [CAM environment](../../workers/cam/README.md#run-the-examples) and an adjacent Core checkout, use these existing entry points. Adjust the checkout paths for the test host.
 
 ```sh
 export HIRAM_REPO="$PWD"
 export CORE="$PWD/../../faenor-workspace/faenor-core"
-export HIRAM_CAM_PYTHON="$PWD/.venv-cam/bin/python"
 python3 -B docs/cam/check_plan.py --core "$CORE" --target REVIEW
 make check
 make check-cam
+make check-verify
 
 export FAENOR_TEST_HIRAM_CAM_BINARY="$HIRAM_REPO/target/release/hiram-cam"
-export FAENOR_TEST_HIRAM_CAM_PYTHON="$HIRAM_CAM_PYTHON"
 export FAENOR_TEST_HIRAM_CAM_FIXTURES="$HIRAM_REPO/workers/cam/examples/fixtures"
 export FAENOR_TEST_HIRAM_CAM_SPEC="$HIRAM_REPO/workers/cam/spec/v1"
 (
   cd "$CORE" || exit 1
   go test -count=1 ./internal/workflows ./internal/workeripc ./internal/service ./internal/natskv
   task test:hiram:cam
+  go test -tags=integration -count=1 -run '^Test(HiramCAMAnalyzer|HiramCAMVerifyRecoveryGate|CAMReviewGateWithHiramVerifier|CAMAPIAndRBACParity)$' ./internal/cam ./internal/app
   task check
 )
 ```
 
-Run `task openapi` in Core when changing contracts and inspect the generated diff. Extend both suites with the cases above. The existing commands alone cover only the baseline. Require native tests to run with explicit binary, interpreter, fixture and spec paths. Keep a separate fixture runner for each new optional profile. Verify public fixture checksums before trusting comparisons.
+Run `task openapi` in Core when changing contracts and inspect the generated diff. Extend both suites with the cases above. The existing commands alone cover only the baseline. Require native tests to run with explicit binary, fixture and spec paths. Keep a separate fixture runner for each new optional profile. Verify public fixture checksums before trusting comparisons.
 
 Log the paired commits, pack identities, scenario, pass/fail/skip, attempt count, archive digest checks, stalled requests and replay outcomes. Measure per-stage wall time, peak memory, disk high-water mark, WAL size, queue wait and collection lag. Keep raw NC, customer metadata and production paths out of shared logs.
 
