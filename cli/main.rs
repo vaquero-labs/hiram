@@ -10,6 +10,7 @@ const HELP: &str = "Hiram · local manufacturing workers
 
   hiram orca <command>    Slice approved 3MF plates
   hiram cam <command>     Analyze approved STEP solids
+  hiram cam verify <cmd>  Check external 3-axis NC programs
   hiram perf              Show verified benchmark results
   hiram notices           Show license and dependency notices
 
@@ -32,7 +33,12 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("notices") if args.len() == 0 => {
-            println!("{}", include_str!("../LICENSE"));
+            println!(
+                "{}\n{}\n{}",
+                include_str!("../LICENSE"),
+                include_str!("../workers/cam/native/LICENSE_LGPL_21.txt"),
+                include_str!("../workers/cam/native/OCCT_LGPL_EXCEPTION.txt")
+            );
             return hiram_orca::cli::entry(vec!["notices".into()], hiram_orca::tools::Layout::Unified);
         }
         Some("--version" | "-V") => {
@@ -68,10 +74,6 @@ fn main() -> ExitCode {
         .map(|(k, _)| k)
         .filter(|k| k.as_encoded_bytes().starts_with(other.as_bytes()))
         .collect();
-    if hiram_cam_contract::EMBEDDED && name == "orca" && argv.first().is_some_and(|s| s == "package") {
-        eprintln!("Use a build without an embedded CAM engine for packaging");
-        return ExitCode::FAILURE;
-    }
     let mut cmd = if let Some(root) = env::var_os(source) {
         let root = PathBuf::from(root);
         if !root.is_absolute() {
@@ -81,7 +83,9 @@ fn main() -> ExitCode {
         Command::new(root.join("target/release").join(format!("hiram-{name}")))
     } else if !remove.is_empty() {
         // Drop credentials for the other worker before entering the service.
-        let Ok(exe) = env::current_exe() else { return ExitCode::FAILURE };
+        let Ok(exe) = env::current_exe() else {
+            return ExitCode::FAILURE;
+        };
         let mut cmd = Command::new(exe);
         cmd.arg0(format!("hiram-{name}"));
         cmd

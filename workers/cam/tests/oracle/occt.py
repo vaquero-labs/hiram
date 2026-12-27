@@ -4,32 +4,10 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-import sys
 
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
-
-
-def pack_digest():
-    # Bind the adapter, interpreter and installed OCCT extension and libraries.
-    from importlib.metadata import distribution
-    h = hashlib.sha256()
-    h.update(sys.version.encode())
-    with open(sys.executable, "rb") as interpreter:
-        h.update(hashlib.file_digest(interpreter, "sha256").digest())
-    h.update(Path(__file__).read_bytes())
-    for name in ("cadquery-ocp-novtk", "cadquery-ocp-proxy"):
-        package = distribution(name)
-        if package.version != "8.0.1.2.0":
-            raise ValueError("unsupported OCCT binding")
-        for member in sorted(package.files, key=str):
-            if member.suffix == ".pyc" or member.name == "RECORD":
-                continue
-            with member.locate().open("rb") as stream:
-                h.update(str(member).encode() + b"\0")
-                h.update(hashlib.file_digest(stream, "sha256").digest())
-    return h.hexdigest()
 
 
 def glb(vertices, indices):
@@ -158,18 +136,3 @@ def analyze(path):
                 "pmi": "unknown", "requiresReview": True}
     mapping = {"stepSha256": source, "glbSha256": hashlib.sha256(model).hexdigest(), "faces": faces}
     return dict(metrics=encode(metrics), features=encode(features), glb=model, face_map=encode(mapping))
-
-
-if __name__ == "__main__":
-    try:
-        fingerprint = pack_digest()
-    except (OSError, ImportError, ValueError):
-        sys.exit(3)
-    if sys.argv[1:] == ["--probe"]:
-        import OCP
-        print(fingerprint)
-    elif sys.argv[1:] == [fingerprint]:
-        for role, data in analyze(Path("input.step")).items():
-            Path(role).write_bytes(data)
-    else:
-        sys.exit(3)

@@ -1,0 +1,74 @@
+{
+  "nist_ctc_02_asme1_rc.stp": {
+    "stepSha256": "e6df6d0ed68fd8a91bd3f8360c7047f2af3d61068b89050d84423fe8ddb93bcf",
+    "sourceUnit": "millimetre",
+    "units": "mm",
+    "volumeMm3": 47100535.4928198,
+    "areaMm2": 2481842.142083016,
+    "boundsMm": [
+      -340.0000001,
+      -40.000000100000015,
+      -360.00000000000233,
+      340.0000001,
+      820.0000001,
+      40.00000010000219
+    ],
+    "solidOccurrences": 1,
+    "faces": 663,
+    "triangles": 62056
+  },
+  "nist_ctc_03_asme1_ap242-e2.stp": {
+    "stepSha256": "196b665776e759282f80fc8fb27d7bceb995df77cf78b7ce48347535a4d6cb5f",
+    "sourceUnit": "millimetre",
+    "units": "mm",
+    "volumeMm3": 332122.9076266056,
+    "areaMm2": 354787.65017534414,
+    "boundsMm": [
+      -249.55754000099807,
+      0.0,
+      -7.105427357601e-15,
+      53.40224644323247,
+      485.444800001942,
+      162.6897370341233
+    ],
+    "solidOccurrences": 1,
+    "faces": 120,
+    "triangles": 3760
+  },
+  "nist_ftc_07_asme1_rd.stp": {
+    "stepSha256": "a0bc551656780b26d7a0ee1beedbc07d43f41efa092f74f3c2d8383417f04481",
+    "sourceUnit": "inch",
+    "units": "mm",
+    "volumeMm3": 1726247.5791699165,
+    "areaMm2": 391371.34727834346,
+    "boundsMm": [
+      -155.80295474387526,
+      -123.19000010000005,
+      -111.35295474387527,
+      155.80295474387526,
+      12.7000001,
+      111.35295474387526
+    ],
+    "solidOccurrences": 1,
+    "faces": 269,
+    "triangles": 12726
+  },
+  "nist_ftc_09_asme1_rd.stp": {
+    "stepSha256": "e29c09bd2d454601ff1a0d77c4c4ffaf2ed78eee71031ce49f7b7bb5a6d1d4e8",
+    "sourceUnit": "inch",
+    "units": "mm",
+    "volumeMm3": 136445.10482466174,
+    "areaMm2": 96614.23380062782,
+    "boundsMm": [
+      -95.25,
+      0.0,
+      -139.7,
+      95.25,
+      3.0378399999999997,
+      139.7
+    ],
+    "solidOccurrences": 1,
+    "faces": 158,
+    "triangles": 6628
+  }
+}

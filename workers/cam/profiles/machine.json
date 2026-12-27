@@ -1,0 +1,22 @@
+{
+  "id": "mill_3axis_01",
+  "name": "Review 3-Axis Mill",
+  "processPath": "mfg.cnc.mill.3axis",
+  "travelMinMm": [
+    0.0,
+    0.0,
+    -250.0
+  ],
+  "travelMaxMm": [
+    500.0,
+    400.0,
+    0.0
+  ],
+  "maxFeedMmMin": 5000.0,
+  "maxSpindleRpm": 12000.0,
+  "homePositionMm": [
+    0.0,
+    0.0,
+    0.0
+  ]
+}

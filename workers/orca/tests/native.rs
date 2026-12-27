@@ -169,7 +169,7 @@ fn source_layout_and_command_selection_are_explicit() {
     }
     let cli = root.join("bin/hiram");
     ok(Command::new(&cli).env_clear().args(["orca", "doctor"]));
-    assert!(!Command::new(&cli).args(["cam", "doctor"]).env_clear().output().unwrap().status.success());
+    ok(Command::new(&cli).env_clear().env("HIRAM_HOME", &root).args(["cam", "doctor"]));
     let output = t.command().arg("doctor").env("HIRAM_HOME", "relative").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stdout).contains("bad_config"));

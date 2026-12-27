@@ -231,15 +231,9 @@ impl Manifest {
             return false;
         }
         match self {
-            Self::Analyze { pins, .. } => {
-                serde_json::from_str::<AnalysisPins>(raw).is_ok_and(|p| &p == pins)
-            }
-            Self::Verify { pins, .. } => {
-                serde_json::from_str::<VerifyPins>(raw).is_ok_and(|p| &p == pins)
-            }
-            Self::Program { pins, .. } => {
-                serde_json::from_str::<ProgramPins>(raw).is_ok_and(|p| &p == pins)
-            }
+            Self::Analyze { pins, .. } => serde_json::from_str::<AnalysisPins>(raw).is_ok_and(|p| &p == pins),
+            Self::Verify { pins, .. } => serde_json::from_str::<VerifyPins>(raw).is_ok_and(|p| &p == pins),
+            Self::Program { pins, .. } => serde_json::from_str::<ProgramPins>(raw).is_ok_and(|p| &p == pins),
         }
     }
 
@@ -320,9 +314,7 @@ pub struct BoundsMm {
 
 impl BoundsMm {
     pub fn valid(&self) -> bool {
-        (0..3).all(|i| {
-            self.min[i].is_finite() && self.max[i].is_finite() && self.min[i] <= self.max[i]
-        })
+        (0..3).all(|i| self.min[i].is_finite() && self.max[i].is_finite() && self.min[i] <= self.max[i])
     }
 }
 
@@ -591,6 +583,18 @@ impl VerifyContext {
         {
             return Err("bad_context");
         }
+        for check in [
+            "syntax_state",
+            "motion_limits",
+            "tool_identity",
+            "clearance",
+            "material_gouge",
+            "report_complete",
+        ] {
+            if !self.required_checks.iter().any(|s| s == check) {
+                return Err("bad_context");
+            }
+        }
         let mut check_ids = BTreeSet::new();
         for id in self.required_checks.iter().chain(self.optional_checks.iter()) {
             if !identifier(id) || !check_ids.insert(id.as_str()) {
@@ -618,57 +622,17 @@ impl VerifyContext {
             || !self.wcs.origin_mm.iter().all(|v| v.is_finite())
             || !valid_rigid_transform(&self.wcs.model_to_setup)
             || !valid_rigid_transform(&self.wcs.setup_to_machine)
+            || (0..3).any(|i| self.wcs.origin_mm[i] != self.wcs.setup_to_machine[4 * i + 3])
         {
             return Err("bad_context");
         }
-        if !identifier(&self.machine.id)
-            || !safe_label(&self.machine.name, 128)
-            || self.machine.process_path != "mfg.cnc.mill.3axis"
-        {
-            return Err("bad_context");
-        }
-        if let (Some(lo), Some(hi)) = (self.machine.travel_min_mm, self.machine.travel_max_mm) {
-            if !(0..3).all(|i| lo[i].is_finite() && hi[i].is_finite() && lo[i] < hi[i]) {
-                return Err("bad_context");
-            }
-        }
-        if let Some(f) = self.machine.max_feed_mm_min
-            && (!f.is_finite() || f <= 0.0)
-        {
-            return Err("bad_context");
-        }
-        if let Some(s) = self.machine.max_spindle_rpm
-            && (!s.is_finite() || s <= 0.0)
-        {
-            return Err("bad_context");
-        }
-        if let Some(h) = self.machine.home_position_mm
-            && !h.iter().all(|v| v.is_finite())
-        {
-            return Err("bad_context");
-        }
+        validate_profiles(&self.machine, &self.tools)?;
         let mut fixture_ids = BTreeSet::new();
         for f in &self.fixtures {
             if !identifier(&f.id)
                 || !fixture_ids.insert(f.id.as_str())
                 || !safe_label(&f.name, 128)
                 || !f.bounds_mm.valid()
-            {
-                return Err("bad_context");
-            }
-        }
-        if self.tools.is_empty() || self.tools.len() > 256 {
-            return Err("bad_context");
-        }
-        let mut tool_nums = BTreeSet::new();
-        for t in &self.tools {
-            if !(1..=999).contains(&t.number)
-                || !tool_nums.insert(t.number)
-                || !safe_label(&t.name, 128)
-                || ![t.diameter_mm, t.flute_length_mm, t.stickout_mm, t.holder_diameter_mm, t.holder_length_mm]
-                    .iter()
-                    .all(|v| v.is_finite() && *v > 0.0)
-                || t.flute_length_mm > t.stickout_mm
             {
                 return Err("bad_context");
             }
@@ -688,8 +652,11 @@ impl VerifyContext {
         for step in &self.steps {
             if step.sequence <= prev_seq
                 || !safe_label(&step.name, 128)
-                || !matches!(step.strategy.as_str(), "face" | "drill" | "pocket" | "contour" | "chamfer" | "slot")
-                || !tool_nums.contains(&step.tool_number)
+                || !matches!(
+                    step.strategy.as_str(),
+                    "face" | "drill" | "pocket" | "contour" | "chamfer" | "slot"
+                )
+                || !self.tools.iter().any(|tool| tool.number == step.tool_number)
             {
                 return Err("bad_context");
             }
@@ -865,4 +832,48 @@ impl VerifyMotion {
 pub mod cli;
 pub mod verifier;
 
-pub const EMBEDDED: bool = cfg!(embedded_cam);
+fn validate_profiles(machine: &ContextMachine, tools: &[ContextTool]) -> Result<()> {
+    if !identifier(&machine.id)
+        || !safe_label(&machine.name, 128)
+        || machine.process_path != "mfg.cnc.mill.3axis"
+    {
+        return Err("bad_context");
+    }
+    if let (Some(lo), Some(hi)) = (machine.travel_min_mm, machine.travel_max_mm) {
+        if !(0..3).all(|i| lo[i].is_finite() && hi[i].is_finite() && lo[i] < hi[i]) {
+            return Err("bad_context");
+        }
+    }
+    if let Some(f) = machine.max_feed_mm_min
+        && (!f.is_finite() || f <= 0.0)
+    {
+        return Err("bad_context");
+    }
+    if let Some(s) = machine.max_spindle_rpm
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err("bad_context");
+    }
+    if let Some(h) = machine.home_position_mm
+        && !h.iter().all(|v| v.is_finite())
+    {
+        return Err("bad_context");
+    }
+    if tools.is_empty() || tools.len() > 256 {
+        return Err("bad_context");
+    }
+    let mut tool_nums = BTreeSet::new();
+    for t in tools {
+        if !(1..=999).contains(&t.number)
+            || !tool_nums.insert(t.number)
+            || !safe_label(&t.name, 128)
+            || ![t.diameter_mm, t.flute_length_mm, t.stickout_mm, t.holder_diameter_mm, t.holder_length_mm]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+            || t.flute_length_mm > t.stickout_mm
+        {
+            return Err("bad_context");
+        }
+    }
+    Ok(())
+}

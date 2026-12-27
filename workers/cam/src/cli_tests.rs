@@ -1,5 +1,9 @@
 use super::*;
 
+// A fork briefly inherits every lock until exec. Keep tests that fork from
+// racing the immediate lock reacquisition in the recovery test on Darwin.
+static PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn upload(kind: &str, data: &[u8]) -> Op {
     let put = Put { kind: kind.into(), bytes: data.len(), sha256: sha256(data) };
     Op::Put(put, data.to_vec())
@@ -47,6 +51,7 @@ fn approved_step_bytes_and_capability_limits() {
 
 #[test]
 fn reserve_before_execution_and_recover_with_matching_pins() {
+    let _guard = PROCESS_TEST.lock().unwrap();
     let dir = temp();
     let mut db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     let authority = db.authority.clone();
@@ -102,6 +107,7 @@ fn reserve_before_execution_and_recover_with_matching_pins() {
 /// a fresh job because history accounting is separated from live evidence reservations.
 #[test]
 fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
+    let _guard = PROCESS_TEST.lock().unwrap();
     let dir = temp();
     let pins = AnalysisPins { worker_sha256: "1".repeat(64), brep_pack_sha256: "2".repeat(64) };
     let step = include_bytes!("../examples/fixtures/nist_ftc_09_asme1_rd.stp");
@@ -117,10 +123,8 @@ fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
     let (probe_receipt, probe_snapshot) = {
         let db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
         for i in 0..6143 {
-            let job = db
-                .handle(Op::Cancel(format!("unused{i}"), unused_mh.clone()), None, &Value::Null)
-                .unwrap()
-                .0;
+            let job =
+                db.handle(Op::Cancel(format!("unused{i}"), unused_mh.clone()), None, &Value::Null).unwrap().0;
             assert_eq!(job["state"], "cancelled");
             assert_eq!(job["execution"], 0);
         }
@@ -170,7 +174,11 @@ fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
     db.handle(upload("step", step), None, &Value::Null).unwrap();
     db.handle(upload("manifest", &raw), None, &Value::Null).unwrap();
     let fresh = db
-        .handle(Op::Submit("fresh-after-6144".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null)
+        .handle(
+            Op::Submit("fresh-after-6144".into(), mh.clone(), Labels::default()),
+            Some(&pins),
+            &Value::Null,
+        )
         .unwrap()
         .0;
     assert_eq!(fresh["state"], "queued");
@@ -206,8 +214,12 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
     // Free-disk guard triggers retryable storage_pressure.
     db.adapter.quota.min_free_disk = u64::MAX - (ANALYZE.output as u64);
     assert_eq!(
-        db.handle(Op::Submit("disk-blocked".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null)
-            .err(),
+        db.handle(
+            Op::Submit("disk-blocked".into(), mh.clone(), Labels::default()),
+            Some(&pins),
+            &Value::Null
+        )
+        .err(),
         Some("storage_pressure")
     );
     db.adapter.quota.min_free_disk = MIN_FREE_DISK;
@@ -230,21 +242,12 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
 
 #[test]
 fn verify_profile_serves_pass_fail_and_unknown_over_stdio_and_unix_socket() {
+    let _guard = PROCESS_TEST.lock().unwrap();
     let home = temp();
-    let exe = env::current_exe().unwrap();
     // Directly exercise VerifyAdapter + VerifyEngine + service::serve on a Unix socket and stdio.
-    let engine = VerifyEngine {
-        pins: VerifyPins {
-            worker_sha256: platform::installed_digest(&exe).unwrap(),
-            interpreter_sha256: sha256(verifier::INTERPRETER_TAG.as_bytes()),
-            rules_sha256: sha256(verifier::RULES_TAG.as_bytes()),
-            simulator_sha256: sha256(verifier::SIMULATOR_TAG.as_bytes()),
-            machine_sha256: sha256(DEFAULT_MACHINE_PROFILE.as_bytes()),
-            tool_library_sha256: sha256(DEFAULT_TOOL_LIBRARY.as_bytes()),
-        },
-    };
+    let engine = VerifyEngine::load(&home.path().join("cam-verify"), false).unwrap();
     let good_nc = include_bytes!("../spec/v1/verify/program_pass.nc");
-    let good_ctx = include_bytes!("../spec/v1/verify/context.json");
+    let good_ctx = include_bytes!("../tests/fixtures/context.json");
     let bad_nc = std::str::from_utf8(good_nc).unwrap().replace("T1 M6", "T9 M6");
 
     let run_case = |db: &Journal<VerifyAdapter>, key: &str, prog: &[u8], ctx: &[u8]| -> VerifyFindings {
@@ -267,15 +270,21 @@ fn verify_profile_serves_pass_fail_and_unknown_over_stdio_and_unix_socket() {
         let snap = db.handle(Op::Lookup(key.into()), None, &Value::Null).unwrap().0;
         assert_eq!(snap["state"], "succeeded");
         let rhash = snap["receiptSha256"].as_str().unwrap();
-        let rbytes = db.handle(Op::Get(key.into(), rhash.into(), "receipt".into()), None, &Value::Null).unwrap().1;
+        let rbytes =
+            db.handle(Op::Get(key.into(), rhash.into(), "receipt".into()), None, &Value::Null).unwrap().1;
         Manifest::parse(&manifest).unwrap().verify(&rbytes, &snap).unwrap();
-        let fbytes = db.handle(Op::Get(key.into(), rhash.into(), "findings".into()), None, &Value::Null).unwrap().1;
-        let cbytes = db.handle(Op::Get(key.into(), rhash.into(), "coverage".into()), None, &Value::Null).unwrap().1;
-        let mbytes = db.handle(Op::Get(key.into(), rhash.into(), "motion".into()), None, &Value::Null).unwrap().1;
+        let fbytes =
+            db.handle(Op::Get(key.into(), rhash.into(), "findings".into()), None, &Value::Null).unwrap().1;
+        let cbytes =
+            db.handle(Op::Get(key.into(), rhash.into(), "coverage".into()), None, &Value::Null).unwrap().1;
+        let mbytes =
+            db.handle(Op::Get(key.into(), rhash.into(), "motion".into()), None, &Value::Null).unwrap().1;
         let parsed_ctx = VerifyContext::parse(ctx).unwrap();
-        VerifyCoverage::parse_and_check(&cbytes, &sha256(prog), &sha256(ctx), &parsed_ctx, &engine.pins).unwrap();
+        VerifyCoverage::parse_and_check(&cbytes, &sha256(prog), &sha256(ctx), &parsed_ctx, &engine.pins)
+            .unwrap();
         VerifyMotion::parse_and_check(&mbytes, &sha256(prog), &sha256(ctx), &engine.pins).unwrap();
-        VerifyFindings::parse_and_check(&fbytes, &sha256(prog), &sha256(ctx), None, &parsed_ctx, &engine.pins).unwrap()
+        VerifyFindings::parse_and_check(&fbytes, &sha256(prog), &sha256(ctx), None, &parsed_ctx, &engine.pins)
+            .unwrap()
     };
 
     // 1. Direct journal & engine checks: pass, blocking negative fail, and crash/failed receipt with 0 artifacts.
@@ -295,14 +304,19 @@ fn verify_profile_serves_pass_fail_and_unknown_over_stdio_and_unix_socket() {
         "context": {"sha256": sha256(good_ctx), "bytes": good_ctx.len()},
     }))
     .unwrap();
-    db.handle(Op::Submit("crash-case".into(), sha256(&manifest), Labels::default()), Some(&engine.pins), &Value::Null)
-        .unwrap();
+    db.handle(
+        Op::Submit("crash-case".into(), sha256(&manifest), Labels::default()),
+        Some(&engine.pins),
+        &Value::Null,
+    )
+    .unwrap();
     let claim = db.claim(&engine.pins).unwrap().unwrap();
     db.finish(&claim.key, &claim.token, Err("engine_failed")).unwrap();
     let failed_snap = db.handle(Op::Lookup("crash-case".into()), None, &Value::Null).unwrap().0;
     assert_eq!(failed_snap["state"], "failed");
     let frh = failed_snap["receiptSha256"].as_str().unwrap();
-    let frb = db.handle(Op::Get("crash-case".into(), frh.into(), "receipt".into()), None, &Value::Null).unwrap().1;
+    let frb =
+        db.handle(Op::Get("crash-case".into(), frh.into(), "receipt".into()), None, &Value::Null).unwrap().1;
     let fr: Value = serde_json::from_slice(&frb).unwrap();
     assert_eq!(fr["artifacts"], json!([]));
     Manifest::parse(&manifest).unwrap().verify_terminal(&frb, &failed_snap).unwrap();
@@ -313,4 +327,135 @@ fn reject_truncated_or_inconsistent_glb() {
     for bytes in [b"".as_slice(), b"glTF\x02\0\0\0\x14\0\0\0\xff\xff\xff\xffJSON", b"glTF\x02"] {
         assert_eq!(mesh_triangles(bytes), Err("invalid_output"));
     }
+}
+
+#[test]
+fn child_entry() {
+    if let Ok(mode) = env::var("TEST_MODE") {
+        child(&mode, &env::var("TEST_PIN").unwrap()).unwrap();
+    }
+}
+
+// Exercise the real native child in isolated scratch, including two located
+// occurrences. Test-only solids must never enter the production allowlist.
+#[test]
+#[cfg(feature = "native-occt")]
+fn native_analysis_matches_oracle_and_preserves_occurrences() {
+    let _guard = PROCESS_TEST.lock().unwrap();
+    let expected: Value = serde_json::from_str(include_str!("../tests/fixtures/oracle.json")).unwrap();
+    let mut cases = expected
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|name| {
+            (
+                name.as_str(),
+                fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures").join(name)).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    cases.push(("pair", include_bytes!("../tests/fixtures/pair.step").to_vec()));
+    cases.push(("box", include_bytes!("../tests/fixtures/box.step").to_vec()));
+    let worker = worker_hash().unwrap();
+    for (name, bytes) in cases {
+        let dir = temp();
+        let hash = sha256(&bytes);
+        fs::write(dir.path().join("input.step"), bytes).unwrap();
+        let lock = File::open(dir.path()).unwrap();
+        supervise(dir.path(), "__step", &worker, 60, &AtomicBool::new(false), lock).unwrap();
+        let files = verified(dir.path(), &hash).unwrap();
+        let json_role = |role: &str| {
+            serde_json::from_slice::<Value>(&files.iter().find(|(r, _)| *r == role).unwrap().1).unwrap()
+        };
+        let actual = json_role("metrics");
+        let features = json_role("features");
+        let mapping = json_role("face_map");
+        if name == "pair" || name == "box" {
+            let (vol, area, bounds, n) = if name == "box" {
+                (144000., 22480., [0., 0., -20., 100., 80., -2.], 1)
+            } else {
+                (12000., 4400., [0., 0., 0., 50., 20., 30.], 2)
+            };
+            assert_eq!(actual["solidOccurrences"], n);
+            assert_eq!(actual["faces"], 6 * n);
+            assert!((actual["volumeMm3"].as_f64().unwrap() - vol).abs() < 1e-5);
+            assert!((actual["areaMm2"].as_f64().unwrap() - area).abs() < 1e-5);
+            for (i, val) in bounds.iter().enumerate() {
+                assert!((actual["boundsMm"][i].as_f64().unwrap() - val).abs() < 1e-5);
+            }
+        } else {
+            let oracle = &expected[name];
+            for k in ["solidOccurrences", "triangles", "faces", "stepSha256", "units", "sourceUnit"] {
+                assert_eq!(actual[k], oracle[k], "{name} {k}");
+            }
+            for k in ["volumeMm3", "areaMm2"] {
+                assert!(
+                    (actual[k].as_f64().unwrap() / oracle[k].as_f64().unwrap() - 1.).abs() < 1e-8,
+                    "{name} {k}"
+                );
+            }
+            for i in 0..6 {
+                assert!(
+                    (actual["boundsMm"][i].as_f64().unwrap() - oracle["boundsMm"][i].as_f64().unwrap()).abs()
+                        < 1e-5
+                );
+            }
+        }
+        let surfaces = features["surfaces"].as_array().unwrap();
+        for (i, face) in surfaces.iter().enumerate() {
+            let neighbors = face["neighbors"].as_array().unwrap();
+            if name == "pair" || name == "box" {
+                assert_eq!(neighbors.len(), 4);
+            }
+            for n in neighbors {
+                let j = n.as_u64().unwrap() as usize;
+                assert_ne!(i, j);
+                assert_eq!(mapping["faces"][i]["solid"], mapping["faces"][j]["solid"]);
+                assert!(surfaces[j]["neighbors"].as_array().unwrap().contains(&json!(i)));
+            }
+        }
+    }
+}
+
+#[test]
+fn child_deadline_and_cancellation_leave_no_published_roles() {
+    let _guard = PROCESS_TEST.lock().unwrap();
+    for (cancel, code) in [(true, "cancelled"), (false, "deadline")] {
+        let dir = temp();
+        let lock = File::open(dir.path()).unwrap();
+        assert_eq!(
+            supervise(dir.path(), "__verify", &worker_hash().unwrap(), 0, &AtomicBool::new(cancel), lock),
+            Err(code)
+        );
+        assert!(!dir.path().join("findings").exists());
+    }
+}
+
+#[test]
+fn reject_machine_and_tool_substitutions_before_verification() {
+    let home = temp();
+    let mut engine = VerifyEngine::load(home.path(), false).unwrap();
+    let program = include_bytes!("../spec/v1/verify/program_pass.nc");
+    let context = include_bytes!("../tests/fixtures/context.json");
+    let run = |engine: &VerifyEngine| {
+        let manifest = Manifest::Verify {
+            pins: engine.pins.clone(),
+            reference: None,
+            program: crate::Blob { sha256: sha256(program), bytes: program.len() },
+            context: crate::Blob { sha256: sha256(context), bytes: context.len() },
+        };
+        let lock = File::open(home.path()).unwrap();
+        engine.run(
+            vec![program.to_vec(), context.to_vec()],
+            manifest,
+            VERIFY_TIMEOUT,
+            &AtomicBool::new(false),
+            lock,
+        )
+    };
+    engine.machine.max_feed_mm_min = Some(250.);
+    assert_eq!(run(&engine).unwrap_err(), "pin_mismatch");
+    engine.machine = serde_json::from_str(DEFAULT_MACHINE_PROFILE).unwrap();
+    engine.tools.retain(|t| t.number != 1);
+    assert_eq!(run(&engine).unwrap_err(), "pin_mismatch");
 }
