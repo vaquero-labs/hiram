@@ -4,6 +4,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Atomic in-flight memory budget reserved before allocating binary upload payloads.
+pub struct MemoryBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+pub struct MemoryGuard<'a> {
+    budget: &'a MemoryBudget,
+    bytes: usize,
+}
+
+impl Drop for MemoryGuard<'_> {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+impl MemoryBudget {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, used: AtomicUsize::new(0) }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub fn reserve(&self, bytes: usize) -> Result<MemoryGuard<'_>> {
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err("storage_pressure");
+            };
+            if next > self.limit {
+                return Err("storage_pressure");
+            }
+            match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(MemoryGuard { budget: self, bytes }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
 
 pub const MAX_HEADER: usize = 65536;
 #[derive(Clone, Copy)]
@@ -174,7 +218,50 @@ pub fn object(data: &[u8], arrays: bool) -> bool {
             }
         }
     }
-    true
+    no_duplicate_keys(data)
+}
+
+/// Strictly validate UTF-8 JSON with bounded nesting and no duplicate object keys.
+pub fn no_duplicate_keys(data: &[u8]) -> bool {
+    struct UniqueValue(u8);
+    impl<'de> serde::de::DeserializeSeed<'de> for UniqueValue {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            if self.0 > 16 {
+                return Err(serde::de::Error::custom("nesting limit exceeded"));
+            }
+            struct Vis(u8);
+            impl<'de> serde::de::Visitor<'de> for Vis {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("valid json value with unique object keys")
+                }
+                fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_unit<E>(self) -> std::result::Result<(), E> { Ok(()) }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                    while seq.next_element_seed(UniqueValue(self.0 + 1))?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+                    let mut seen = std::collections::BTreeSet::<String>::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        if !seen.insert(k) {
+                            return Err(serde::de::Error::custom("duplicate key"));
+                        }
+                        map.next_value_seed(UniqueValue(self.0 + 1))?;
+                    }
+                    Ok(())
+                }
+            }
+            d.deserialize_any(Vis(self.0))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(data);
+    serde::de::DeserializeSeed::deserialize(UniqueValue(0), &mut de).is_ok() && de.end().is_ok()
 }
 
 pub enum Op {
@@ -201,14 +288,34 @@ pub fn read_header(input: &mut impl Read) -> Result<Vec<u8>> {
 
 impl Wire {
     pub fn read_request(&self, input: &mut impl Read, authority: &str, id: &mut String) -> Result<Op> {
-        let op = self.read_message(input, authority, id)?;
+        self.read_request_bounded(input, authority, id, None).map(|(op, _)| op)
+    }
+
+    pub fn read_request_bounded<'a>(
+        &self,
+        input: &mut impl Read,
+        authority: &str,
+        id: &mut String,
+        mem: Option<&'a MemoryBudget>,
+    ) -> Result<(Op, Option<MemoryGuard<'a>>)> {
+        let res = self.read_message_bounded(input, authority, id, mem)?;
         if !matches!(input.read(&mut [0]), Ok(0)) {
             return Err("bad_frame");
         }
-        Ok(op)
+        Ok(res)
     }
 
     pub fn read_message(&self, input: &mut impl Read, authority: &str, id: &mut String) -> Result<Op> {
+        self.read_message_bounded(input, authority, id, None).map(|(op, _)| op)
+    }
+
+    pub fn read_message_bounded<'a>(
+        &self,
+        input: &mut impl Read,
+        authority: &str,
+        id: &mut String,
+        mem: Option<&'a MemoryBudget>,
+    ) -> Result<(Op, Option<MemoryGuard<'a>>)> {
         let data = read_header(input)?;
         if !object(&data, true) {
             return Err("bad_frame");
@@ -228,6 +335,7 @@ impl Wire {
         if !body.starts_with('{') {
             return Err("bad_request");
         }
+        let mut guard = None;
         let op = match h.op.as_str() {
             "capabilities" => {
                 let _: Empty = serde_json::from_str(body).map_err(|_| "bad_request")?;
@@ -241,6 +349,9 @@ impl Wire {
                 };
                 if !digest(&p.sha256) || !(1..=limit).contains(&p.bytes) {
                     return Err("bad_request");
+                }
+                if let Some(budget) = mem {
+                    guard = Some(budget.reserve(p.bytes)?);
                 }
                 let mut bytes = vec![0; p.bytes];
                 input.read_exact(&mut bytes).map_err(|_| "bad_frame")?;
@@ -292,7 +403,7 @@ impl Wire {
             }
             _ => return Err("bad_request"),
         };
-        Ok(op)
+        Ok((op, guard))
     }
 }
 

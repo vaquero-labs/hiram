@@ -100,8 +100,18 @@ impl Adapter for Orca {
         db.one(sql, &[Text(key)])?.into_blob()
     }
 
-    fn expire(db: &Db, key: &str) -> Result<()> {
+    fn retained_bytes(db: &Db) -> Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(package)+length(report)),0) FROM outputs", &[])?;
+        row.text(0)?.parse::<usize>().map_err(|_| "journal_error")
+    }
+
+    fn expire(db: &Db, key: &str) -> Result<usize> {
+        let row = db.one(
+            "SELECT coalesce(sum(length(package)+length(report)),0) FROM outputs WHERE key=?",
+            &[Text(key)],
+        )?;
+        let removed = row.text(0)?.parse::<usize>().map_err(|_| "journal_error")?;
         db.run("DELETE FROM outputs WHERE key=?", &[Text(key)])?;
-        Ok(())
+        Ok(removed)
     }
 }

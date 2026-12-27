@@ -119,6 +119,22 @@ pub fn same_user(stream: &UnixStream) -> bool {
 }
 
 pub fn prepare(cmd: &mut Command, lock: Option<std::fs::File>) {
+    prepare_bounded(cmd, lock, ProcessLimits::default());
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessLimits {
+    pub max_file_bytes: u64,
+    pub max_cpu_secs: u64,
+}
+
+impl Default for ProcessLimits {
+    fn default() -> Self {
+        Self { max_file_bytes: 64 << 20, max_cpu_secs: 0 }
+    }
+}
+
+pub fn prepare_bounded(cmd: &mut Command, lock: Option<std::fs::File>, limits: ProcessLimits) {
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
     let parent = std::process::id() as i32;
@@ -135,13 +151,98 @@ pub fn prepare(cmd: &mut Command, lock: Option<std::fs::File>) {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent {
                 return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
             }
-            let limit = libc::rlimit { rlim_cur: 64 << 20, rlim_max: 64 << 20 };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
+            if limits.max_file_bytes > 0 {
+                let limit = libc::rlimit {
+                    rlim_cur: limits.max_file_bytes as libc::rlim_t,
+                    rlim_max: limits.max_file_bytes as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if limits.max_cpu_secs > 0 {
+                let limit = libc::rlimit {
+                    rlim_cur: limits.max_cpu_secs as libc::rlim_t,
+                    rlim_max: limits.max_cpu_secs as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
+}
+
+/// Available unprivileged disk bytes on the filesystem backing `path`.
+pub fn available_bytes(path: &Path) -> crate::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad_spool")?;
+    // SAFETY: zero-initialized statvfs struct filled by POSIX statvfs for a valid NUL-terminated path.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err("storage_pressure");
+    }
+    let frag = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+    Ok((stat.f_bavail as u64).saturating_mul(frag))
+}
+
+/// Run a child command in its own process group with a wall-clock timeout and
+/// optional cancellation flag, capturing bounded stdout bytes.
+pub fn run_bounded_stdout(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    max_stdout: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    lock: Option<std::fs::File>,
+    limits: ProcessLimits,
+) -> crate::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    prepare_bounded(cmd, lock, limits);
+    cmd.stdout(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| "engine_unavailable")?;
+    let pid = child.id();
+    let stdout = child.stdout.take().ok_or("engine_unavailable")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take((max_stdout + 1) as u64).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("cancelled");
+        }
+        if Instant::now() >= deadline {
+            kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("deadline");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                kill_group(pid);
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("engine_unavailable");
+            }
+        }
+    };
+    let out = reader.join().map_err(|_| "engine_unavailable")?;
+    if out.len() > max_stdout {
+        return Err("resource_limit");
+    }
+    Ok((status, out))
 }
 
 pub fn kill_group(pid: u32) {

@@ -22,3 +22,9 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE TABLE IF NOT EXISTS job_inputs(
     key TEXT REFERENCES jobs(key), hash TEXT NOT NULL, PRIMARY KEY(key,hash)
 );
+CREATE TABLE IF NOT EXISTS accounting(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    unfinished_jobs INTEGER NOT NULL DEFAULT 0,
+    retained_bytes INTEGER NOT NULL DEFAULT 0,
+    history_bytes INTEGER NOT NULL DEFAULT 0
+);

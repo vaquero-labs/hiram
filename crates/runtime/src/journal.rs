@@ -1,6 +1,11 @@
 //! Single writer. Small uploads and outputs live inside SQLite so publication
 //! and recovery require no coordination with a second object store.
-use crate::platform::random_id;
+//!
+//! Authority rotation procedure: drain all queued and running work on the old
+//! profile, archive its journal and authority file read-only so prior keys
+//! remain retrievable via lookup/get, then initialize a fresh home directory
+//! which mints a distinct authority and empty key space.
+use crate::platform::{available_bytes, random_id};
 use crate::protocol::*;
 use crate::sqlite::{
     Db,
@@ -9,9 +14,17 @@ use crate::sqlite::{
 use crate::{Result, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Accounting {
+    pub unfinished_jobs: usize,
+    pub retained_bytes: usize,
+    pub history_bytes: usize,
+}
 
 /// The worker owns its typed inputs, deployment pins and artifact storage.
 /// The runtime owns transactions and fences all mutations by job identity.
@@ -22,19 +35,31 @@ pub trait Adapter: Default {
     const SCHEMA: &'static str;
     const STAGING: usize;
     const WIRE: Wire;
+    /// Maximum single artifact byte size enforced before terminal publication.
+    const MAX_ARTIFACT_FILE: usize = Self::WIRE.output;
+    /// Maximum aggregate in-flight payload bytes reserved before allocation.
+    const IN_FLIGHT_MEMORY: usize = Self::STAGING;
     fn parse(data: &[u8]) -> Result<Self::Manifest>;
     fn validate(&self, put: &Put, data: &[u8]) -> Result<()>;
     fn inputs(m: &Self::Manifest) -> Vec<(&str, &str, usize)>;
     fn check(pins: &Self::Pins, manifest: &Self::Manifest) -> Result<()>;
     fn receipt(manifest: Option<&Self::Manifest>) -> Value;
     fn artifacts(output: &Self::Outputs) -> Vec<(&str, &[u8])>;
-    fn store(db: &Db, key: &str, output: &Self::Outputs) -> Result<()>;
-    fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>>;
-    /// Check space for a newly admitted key inside the same writer transaction.
-    fn reserve(_db: &Db, _cancel: bool) -> Result<()> {
+    fn validate_outputs(_manifest: Option<&Self::Manifest>, _output: &Self::Outputs) -> Result<()> {
         Ok(())
     }
-    fn expire(db: &Db, key: &str) -> Result<()>;
+    fn store(db: &Db, key: &str, output: &Self::Outputs) -> Result<()>;
+    fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>>;
+    /// Sum of persisted artifact bytes owned by this adapter.
+    fn retained_bytes(_db: &Db) -> Result<usize> {
+        Ok(0)
+    }
+    /// Check capacity for a newly admitted key inside the same writer transaction.
+    fn reserve(&self, _db: &Db, _acc: Accounting, _available_disk: u64, _cancel: bool) -> Result<()> {
+        Ok(())
+    }
+    /// Remove artifacts for an expired job and return the exact bytes reclaimed.
+    fn expire(db: &Db, key: &str) -> Result<usize>;
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,6 +91,7 @@ pub struct Claim<A: Adapter> {
 
 pub struct Journal<A: Adapter> {
     db: Db,
+    data_dir: PathBuf,
     pub authority: String,
     pub lock: File,
     limit: usize,
@@ -79,6 +105,65 @@ pub fn private_dir(path: &Path) -> Result<()> {
         return Err("insecure_directory");
     }
     Ok(())
+}
+
+fn parse_usize(row: &crate::sqlite::Row, col: usize) -> Result<usize> {
+    row.text(col)?.parse::<usize>().map_err(|_| "journal_error")
+}
+
+fn recount_db<A: Adapter>(db: &Db) -> Result<Accounting> {
+    let jobs = db.one(
+        "SELECT count(*) FILTER (WHERE receipt IS NULL),
+                coalesce(sum(length(CAST(snapshot AS BLOB)) + coalesce(length(receipt), 0)), 0)
+         FROM jobs",
+        &[],
+    )?;
+    let events = db.one(
+        "SELECT coalesce(sum(length(CAST(key AS BLOB)) + length(CAST(prior AS BLOB))
+                + length(CAST(state AS BLOB)) + length(CAST(reason AS BLOB)) + 16), 0)
+         FROM events",
+        &[],
+    )?;
+    Ok(Accounting {
+        unfinished_jobs: parse_usize(&jobs, 0)?,
+        retained_bytes: A::retained_bytes(db)?,
+        history_bytes: parse_usize(&jobs, 1)? + parse_usize(&events, 0)?,
+    })
+}
+
+fn write_accounting(db: &Db, acc: Accounting) -> Result<()> {
+    let u = acc.unfinished_jobs.to_string();
+    let r = acc.retained_bytes.to_string();
+    let h = acc.history_bytes.to_string();
+    db.run(
+        "INSERT INTO accounting(singleton,unfinished_jobs,retained_bytes,history_bytes) VALUES(1,?,?,?)
+         ON CONFLICT(singleton) DO UPDATE SET
+           unfinished_jobs=excluded.unfinished_jobs,
+           retained_bytes=excluded.retained_bytes,
+           history_bytes=excluded.history_bytes",
+        &[Text(&u), Text(&r), Text(&h)],
+    )?;
+    Ok(())
+}
+
+fn read_accounting(db: &Db) -> Result<Accounting> {
+    let row = db.one(
+        "SELECT unfinished_jobs, retained_bytes, history_bytes FROM accounting WHERE singleton=1",
+        &[],
+    )?;
+    Ok(Accounting {
+        unfinished_jobs: parse_usize(&row, 0)?,
+        retained_bytes: parse_usize(&row, 1)?,
+        history_bytes: parse_usize(&row, 2)?,
+    })
+}
+
+fn apply_delta(cur: usize, delta: isize) -> Result<usize> {
+    if delta >= 0 {
+        cur.checked_add(delta as usize).ok_or("journal_error")
+    } else {
+        cur.checked_sub(delta.unsigned_abs()).ok_or("integrity_lost")
+    }
 }
 
 impl<A: Adapter> Journal<A> {
@@ -133,6 +218,9 @@ impl<A: Adapter> Journal<A> {
             {
                 return Err("authority_mismatch");
             }
+            // Backfill and reconcile transactional counters under the spool lock.
+            let reconciled = recount_db::<A>(&db)?;
+            write_accounting(&db, reconciled)?;
             Ok(authority.to_owned())
         })?;
         if !identity.exists() {
@@ -161,9 +249,27 @@ impl<A: Adapter> Journal<A> {
             }
             fs::remove_dir_all(entry.path()).map_err(|_| "bad_spool")?;
         }
-        let journal = Self { db, authority, lock, limit, adapter: A::default() };
+        let journal = Self { db, data_dir: data, authority, lock, limit, adapter: A::default() };
         journal.recover()?;
         Ok(journal)
+    }
+
+    pub fn accounting(&self) -> Result<Accounting> {
+        read_accounting(&self.db)
+    }
+
+    pub fn recount(&self) -> Result<Accounting> {
+        recount_db::<A>(&self.db)
+    }
+
+    fn adjust_accounting(&self, unfinished_delta: isize, retained_delta: isize, history_delta: isize) -> Result<()> {
+        let cur = read_accounting(&self.db)?;
+        let next = Accounting {
+            unfinished_jobs: apply_delta(cur.unfinished_jobs, unfinished_delta)?,
+            retained_bytes: apply_delta(cur.retained_bytes, retained_delta)?,
+            history_bytes: apply_delta(cur.history_bytes, history_delta)?,
+        };
+        write_accounting(&self.db, next)
     }
 
     fn load(&self, key: &str) -> Result<Option<Job>> {
@@ -179,19 +285,30 @@ impl<A: Adapter> Journal<A> {
     }
 
     fn save(&self, job: &mut Job, state: &str, reason: &str) -> Result<()> {
+        let old_len = self
+            .db
+            .run("SELECT length(CAST(snapshot AS BLOB)) FROM jobs WHERE key=?", &[Text(&job.key)])?
+            .first()
+            .map(|row| parse_usize(row, 0))
+            .transpose()?
+            .unwrap_or(0);
         let previous = std::mem::replace(&mut job.state, state.to_owned());
         job.revision += 1;
         let revision = job.revision.to_string();
+        let encoded = json!(job).to_string();
         self.db.run(
             "INSERT INTO jobs(key,snapshot) VALUES(?,?)
                      ON CONFLICT(key) DO UPDATE SET snapshot=excluded.snapshot",
-            &[Text(&job.key), Text(&json!(job).to_string())],
+            &[Text(&job.key), Text(&encoded)],
         )?;
         self.db.run(
             "INSERT INTO events(key,revision,prior,state,reason) VALUES(?,?,?,?,?)",
             &[Text(&job.key), Text(&revision), Text(&previous), Text(state), Text(reason)],
         )?;
-        Ok(())
+        let event_bytes = job.key.len() + previous.len() + state.len() + reason.len() + 16;
+        let history_delta = (encoded.len() as isize - old_len as isize) + event_bytes as isize;
+        let unfinished_delta = if previous == "absent" && state == "queued" { 1 } else { 0 };
+        self.adjust_accounting(unfinished_delta, 0, history_delta)
     }
 
     fn upload(&self, kind: &str, digest: &str) -> Result<Vec<u8>> {
@@ -265,7 +382,9 @@ impl<A: Adapter> Journal<A> {
             }
             return Ok(job);
         }
-        A::reserve(&self.db, cancel)?;
+        let acc = read_accounting(&self.db)?;
+        let disk = available_bytes(&self.data_dir)?;
+        self.adapter.reserve(&self.db, acc, disk, cancel)?;
         let mut job = Job {
             authority: self.authority.clone(),
             key,
@@ -335,28 +454,65 @@ impl<A: Adapter> Journal<A> {
         })
     }
 
+    fn validate_publication(
+        manifest: Option<&A::Manifest>,
+        outputs: &A::Outputs,
+    ) -> Result<(Vec<Value>, usize)> {
+        let items = A::artifacts(outputs);
+        if items.len() != A::WIRE.roles.len() {
+            return Err("invalid_output");
+        }
+        let expected: BTreeSet<&str> = A::WIRE.roles.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        let mut remaining = A::WIRE.output;
+        let mut total_bytes = 0usize;
+        let mut descriptors = Vec::with_capacity(items.len());
+        for (role, data) in items {
+            if !expected.contains(role) || !seen.insert(role) {
+                return Err("invalid_output");
+            }
+            if data.is_empty() || data.len() > A::MAX_ARTIFACT_FILE || data.len() > remaining {
+                return Err("resource_limit");
+            }
+            remaining -= data.len();
+            total_bytes += data.len();
+            descriptors.push(json!({"role": role, "sha256": sha256(data), "bytes": data.len()}));
+        }
+        if seen.len() != expected.len() {
+            return Err("invalid_output");
+        }
+        A::validate_outputs(manifest, outputs)?;
+        Ok((descriptors, total_bytes))
+    }
+
     fn terminal(&self, job: &mut Job, outcome: Result<A::Outputs>) -> Result<()> {
+        let was_unfinished = job.state != "absent";
         let manifest = if job.state == "absent" {
             None
         } else {
             Some(A::parse(&self.upload("manifest", &job.manifest_sha256)?)?)
         };
-        let (state, code) = match &outcome {
+        // Validate adapter outputs before terminal publication. Any invalid role set,
+        // duplicate/missing role, or size overflow becomes a stable failed receipt
+        // with zero published artifacts.
+        let mut artifacts = Vec::new();
+        let mut stored_bytes = 0usize;
+        let validated = match outcome {
+            Ok(outputs) => match Self::validate_publication(manifest.as_ref(), &outputs) {
+                Ok((descs, total)) => {
+                    artifacts = descs;
+                    stored_bytes = total;
+                    Ok(outputs)
+                }
+                Err(code) => Err(code),
+            },
+            Err(code) => Err(code),
+        };
+        let (state, code) = match &validated {
             Ok(_) => ("succeeded", "ok"),
             Err("cancelled") => ("cancelled", "cancelled"),
             Err(code) => ("failed", *code),
         };
-        let mut artifacts = Vec::new();
-        if let Ok(outputs) = &outcome {
-            let mut budget = A::WIRE.output;
-            for (role, data) in A::artifacts(outputs) {
-                if !(1..=budget).contains(&data.len()) {
-                    return Err("resource_limit");
-                }
-                budget -= data.len();
-                artifacts.push(json!({"role":role,"sha256":sha256(data),"bytes":data.len()}));
-            }
-        }
         let time = self.db.one("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", &[])?;
         let mut receipt = json!({
             "v":1,"authority":job.authority,"jobId":job.job_id,"key":job.key,
@@ -375,9 +531,11 @@ impl<A: Adapter> Journal<A> {
             &[Blob(receipt.as_bytes()), Text(&job.key)],
         )?;
         self.db.run("DELETE FROM job_inputs WHERE key=?", &[Text(&job.key)])?;
-        if let Ok(outputs) = outcome {
+        if let Ok(outputs) = validated {
             A::store(&self.db, &job.key, &outputs)?;
         }
+        let unfinished_delta = if was_unfinished { -1 } else { 0 };
+        self.adjust_accounting(unfinished_delta, stored_bytes as isize, receipt.len() as isize)?;
         Ok(())
     }
 
@@ -423,23 +581,41 @@ impl<A: Adapter> Journal<A> {
                     self.save(&mut job, "queued", "owner_lost")?;
                 }
             }
+            let reconciled = recount_db::<A>(&self.db)?;
+            write_accounting(&self.db, reconciled)?;
             Ok(())
         })
     }
 
-    pub fn collect(&self) -> Result<()> {
+    /// Drain at most `batch` expired jobs in one transaction without locking out
+    /// concurrent lookups across a large expiry backlog. Returns the count drained.
+    pub fn collect_batch(&self, batch: usize) -> Result<usize> {
+        let cap = batch.clamp(1, 256).to_string();
         self.db.transaction(|| {
             self.db.run(include_str!("collect.sql"), &[])?;
-            for row in self.db.run("SELECT key FROM jobs WHERE expires <= unixepoch() LIMIT 64", &[])? {
+            let rows = self.db.run(
+                "SELECT key FROM jobs WHERE expires <= unixepoch() ORDER BY expires ASC, rowid ASC LIMIT ?",
+                &[Text(&cap)],
+            )?;
+            let count = rows.len();
+            let mut reclaimed = 0usize;
+            for row in rows {
                 let mut job = self.job(row.text(0)?)?;
-                A::expire(&self.db, &job.key)?;
+                reclaimed += A::expire(&self.db, &job.key)?;
                 self.db.run("UPDATE jobs SET expires=NULL WHERE key=?", &[Text(&job.key)])?;
                 job.availability = Some("expired".into());
                 let state = job.state.clone();
                 self.save(&mut job, &state, "expired")?;
             }
-            Ok(())
+            if reclaimed > 0 {
+                self.adjust_accounting(0, -(reclaimed as isize), 0)?;
+            }
+            Ok(count)
         })
+    }
+
+    pub fn collect(&self) -> Result<()> {
+        self.collect_batch(64).map(|_| ())
     }
 
     pub fn handle(&self, op: Op, pins: Option<&A::Pins>, caps: &Value) -> Result<Reply> {
@@ -467,5 +643,176 @@ impl<A: Adapter> Journal<A> {
                 Ok(json!(job).into())
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Scratch;
+
+    const TEST_WIRE: Wire = Wire {
+        uploads: &[("blob", 1024)],
+        roles: &["alpha", "beta"],
+        output: 64,
+    };
+
+    #[derive(Default)]
+    struct TestAdapter {
+        max_history: Option<usize>,
+    }
+
+    impl Adapter for TestAdapter {
+        type Manifest = String;
+        type Pins = ();
+        type Outputs = Vec<(String, Vec<u8>)>;
+        const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS test_artifacts(
+            key TEXT REFERENCES jobs(key), role TEXT, data BLOB NOT NULL, PRIMARY KEY(key,role));";
+        const STAGING: usize = 4096;
+        const WIRE: Wire = TEST_WIRE;
+        const MAX_ARTIFACT_FILE: usize = 40;
+
+        fn parse(data: &[u8]) -> Result<String> {
+            let v: Value = serde_json::from_slice(data).map_err(|_| "bad_manifest")?;
+            v["blob"].as_str().map(str::to_owned).ok_or("bad_manifest")
+        }
+        fn validate(&self, _: &Put, _: &[u8]) -> Result<()> { Ok(()) }
+        fn inputs(m: &String) -> Vec<(&str, &str, usize)> { vec![("blob", m.as_str(), 4)] }
+        fn check(_: &(), _: &String) -> Result<()> { Ok(()) }
+        fn receipt(_: Option<&String>) -> Value { json!({"kind":"test.v1"}) }
+        fn artifacts(output: &Self::Outputs) -> Vec<(&str, &[u8])> {
+            output.iter().map(|(r, d)| (r.as_str(), d.as_slice())).collect()
+        }
+        fn store(db: &Db, key: &str, output: &Self::Outputs) -> Result<()> {
+            for (role, data) in output {
+                db.run("INSERT INTO test_artifacts VALUES(?,?,?)", &[Text(key), Text(role), Blob(data)])?;
+            }
+            Ok(())
+        }
+        fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>> {
+            db.one("SELECT data FROM test_artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
+                .into_blob()
+        }
+        fn retained_bytes(db: &Db) -> Result<usize> {
+            let row = db.one("SELECT coalesce(sum(length(data)),0) FROM test_artifacts", &[])?;
+            row.text(0)?.parse::<usize>().map_err(|_| "journal_error")
+        }
+        fn reserve(&self, _db: &Db, acc: Accounting, _disk: u64, _cancel: bool) -> Result<()> {
+            if let Some(limit) = self.max_history
+                && acc.history_bytes + (acc.unfinished_jobs + 1) * 512 > limit
+            {
+                return Err("history_exhausted");
+            }
+            Ok(())
+        }
+        fn expire(db: &Db, key: &str) -> Result<usize> {
+            let row = db.one("SELECT coalesce(sum(length(data)),0) FROM test_artifacts WHERE key=?", &[Text(key)])?;
+            let bytes = row.text(0)?.parse::<usize>().map_err(|_| "journal_error")?;
+            db.run("DELETE FROM test_artifacts WHERE key=?", &[Text(key)])?;
+            Ok(bytes)
+        }
+    }
+
+    fn stage(j: &Journal<TestAdapter>) -> String {
+        let blob = b"1234";
+        let bh = sha256(blob);
+        let manifest = serde_json::to_vec(&json!({"blob": bh})).unwrap();
+        let mh = sha256(&manifest);
+        j.handle(Op::Put(Put { kind: "blob".into(), sha256: bh, bytes: blob.len() }, blob.to_vec()), None, &Value::Null).unwrap();
+        j.handle(Op::Put(Put { kind: "manifest".into(), sha256: mh.clone(), bytes: manifest.len() }, manifest), None, &Value::Null).unwrap();
+        mh
+    }
+
+    #[test]
+    fn publish_rejects_wrong_missing_duplicate_and_oversized_roles_with_zero_artifacts() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+        let mh = stage(&j);
+
+        let bad_cases: Vec<(&str, Vec<(String, Vec<u8>)>, &str)> = vec![
+            ("missing_role", vec![("alpha".into(), b"ok".to_vec())], "invalid_output"),
+            ("duplicate_role", vec![("alpha".into(), b"a".to_vec()), ("alpha".into(), b"b".to_vec())], "invalid_output"),
+            ("foreign_role", vec![("alpha".into(), b"a".to_vec()), ("gamma".into(), b"b".to_vec())], "invalid_output"),
+            ("empty_role", vec![("alpha".into(), vec![]), ("beta".into(), b"b".to_vec())], "resource_limit"),
+            ("per_file_overflow", vec![("alpha".into(), vec![1u8; 41]), ("beta".into(), b"b".to_vec())], "resource_limit"),
+            ("aggregate_overflow", vec![("alpha".into(), vec![1u8; 35]), ("beta".into(), vec![2u8; 35])], "resource_limit"),
+        ];
+        for (key, outputs, expected_code) in bad_cases {
+            j.handle(Op::Submit(key.into(), mh.clone(), Labels::default()), Some(&()), &Value::Null).unwrap();
+            let claim = j.claim(&()).unwrap().unwrap();
+            assert_eq!(claim.key, key);
+            // Stale token is rejected first without publishing anything.
+            assert_eq!(j.finish(key, "wrong-token", Ok(outputs.clone())), Err("stale_execution"));
+            // Real token converts invalid output into a stable failed receipt with zero artifacts.
+            j.finish(key, &claim.token, Ok(outputs)).unwrap();
+            let snap = j.handle(Op::Lookup(key.into()), None, &Value::Null).unwrap().0;
+            assert_eq!(snap["state"], "failed", "{key}");
+            assert_eq!(snap["code"], expected_code, "{key}");
+            let rhash = snap["receiptSha256"].as_str().unwrap();
+            let rbytes = j.handle(Op::Get(key.into(), rhash.into(), "receipt".into()), None, &Value::Null).unwrap().1;
+            let receipt: Value = serde_json::from_slice(&rbytes).unwrap();
+            assert_eq!(receipt["artifacts"], json!([]), "{key}");
+            assert_eq!(j.accounting().unwrap().retained_bytes, 0, "{key}");
+            assert_eq!(j.accounting().unwrap(), j.recount().unwrap(), "{key}");
+        }
+
+        // Valid publication succeeds and tracks exact retained bytes.
+        j.handle(Op::Submit("good".into(), mh, Labels::default()), Some(&()), &Value::Null).unwrap();
+        let claim = j.claim(&()).unwrap().unwrap();
+        j.finish("good", &claim.token, Ok(vec![("alpha".into(), b"hello".to_vec()), ("beta".into(), b"world!".to_vec())])).unwrap();
+        assert_eq!(j.accounting().unwrap().retained_bytes, 11);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+    }
+
+    #[test]
+    fn gc_drains_large_expiry_backlog_in_bounded_batches_and_preserves_accounting() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let j = Journal::<TestAdapter>::open(dir.path(), 128).unwrap();
+        let mh = stage(&j);
+        for i in 0..80 {
+            let key = format!("job-{i:03}");
+            j.handle(Op::Submit(key.clone(), mh.clone(), Labels::default()), Some(&()), &Value::Null).unwrap();
+            let claim = j.claim(&()).unwrap().unwrap();
+            j.finish(&key, &claim.token, Ok(vec![("alpha".into(), b"aaaa".to_vec()), ("beta".into(), b"bbbb".to_vec())])).unwrap();
+        }
+        assert_eq!(j.accounting().unwrap().retained_bytes, 80 * 8);
+        j.db.run("UPDATE jobs SET expires = unixepoch() - 10", &[]).unwrap();
+
+        let first = j.collect_batch(64).unwrap();
+        assert_eq!(first, 64);
+        assert_eq!(j.accounting().unwrap().retained_bytes, 16 * 8);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        // Lookups still succeed between batches.
+        let s0 = j.handle(Op::Lookup("job-000".into()), None, &Value::Null).unwrap().0;
+        assert_eq!(s0["availability"], "expired");
+        let s79 = j.handle(Op::Lookup("job-079".into()), None, &Value::Null).unwrap().0;
+        assert_eq!(s79["availability"], "retained");
+
+        let second = j.collect_batch(64).unwrap();
+        assert_eq!(second, 16);
+        assert_eq!(j.accounting().unwrap().retained_bytes, 0);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+    }
+
+    #[test]
+    fn history_exhaustion_blocks_new_keys_while_existing_work_completes() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut j = Journal::<TestAdapter>::open(dir.path(), 4).unwrap();
+        let mh = stage(&j);
+        j.handle(Op::Submit("inflight".into(), mh.clone(), Labels::default()), Some(&()), &Value::Null).unwrap();
+        let claim = j.claim(&()).unwrap().unwrap();
+        // Force history budget tight enough to reject any fresh key.
+        j.adapter.max_history = Some(j.accounting().unwrap().history_bytes + 256);
+        assert_eq!(
+            j.handle(Op::Submit("fresh".into(), mh.clone(), Labels::default()), Some(&()), &Value::Null).err(),
+            Some("history_exhausted")
+        );
+        // Existing in-flight job can still finish, be looked up, fetched, and ACKed!
+        j.finish("inflight", &claim.token, Ok(vec![("alpha".into(), b"aa".to_vec()), ("beta".into(), b"bb".to_vec())])).unwrap();
+        let snap = j.handle(Op::Lookup("inflight".into()), None, &Value::Null).unwrap().0;
+        let rhash = snap["receiptSha256"].as_str().unwrap();
+        j.handle(Op::Ack("inflight".into(), rhash.into()), None, &Value::Null).unwrap();
+        assert_eq!(j.handle(Op::Submit("inflight".into(), mh, Labels::default()), Some(&()), &Value::Null).unwrap().0["availability"], "acknowledged");
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
     }
 }

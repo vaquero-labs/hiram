@@ -49,7 +49,13 @@ fn dispatch(op: Op, calls: &mpsc::SyncSender<Call>) -> Result<Reply> {
     rx.recv_timeout(IO_LIMIT).map_err(|_| "unavailable")?
 }
 
-fn connection(wire: Wire, mut stream: UnixStream, authority: &str, calls: &mpsc::SyncSender<Call>) {
+fn connection(
+    wire: Wire,
+    mut stream: UnixStream,
+    authority: &str,
+    calls: &mpsc::SyncSender<Call>,
+    mem: &MemoryBudget,
+) {
     if !same_user(&stream)
         || stream.set_read_timeout(Some(READ_INTERVAL)).is_err()
         || stream.set_write_timeout(Some(IO_LIMIT)).is_err()
@@ -58,8 +64,8 @@ fn connection(wire: Wire, mut stream: UnixStream, authority: &str, calls: &mpsc:
     }
     let mut id = String::from("invalid");
     let outcome = wire
-        .read_request(&mut Timed(&mut stream, Instant::now()), authority, &mut id)
-        .and_then(|op| dispatch(op, calls));
+        .read_request_bounded(&mut Timed(&mut stream, Instant::now()), authority, &mut id, Some(mem))
+        .and_then(|(op, _guard)| dispatch(op, calls));
     let _ = write_frame(&mut stream, response(&id, outcome));
 }
 
@@ -71,12 +77,13 @@ fn stdio(
     mut out: impl Write,
     authority: &str,
     calls: &mpsc::SyncSender<Call>,
+    mem: &MemoryBudget,
 ) -> io::Result<()> {
     while !input.fill_buf()?.is_empty() {
         let mut id = String::from("invalid");
-        let op = wire.read_message(&mut input, authority, &mut id);
+        let op = wire.read_message_bounded(&mut input, authority, &mut id, Some(mem));
         let malformed = op.is_err();
-        let outcome = op.and_then(|op| dispatch(op, calls));
+        let outcome = op.and_then(|(op, _guard)| dispatch(op, calls));
         write_frame(&mut out, response(&id, outcome))?;
         out.flush()?;
         if malformed {
@@ -86,7 +93,13 @@ fn stdio(
     Ok(())
 }
 
-fn listen(wire: Wire, path: &Path, authority: String, calls: mpsc::SyncSender<Call>) -> Result<()> {
+fn listen(
+    wire: Wire,
+    path: &Path,
+    authority: String,
+    calls: mpsc::SyncSender<Call>,
+    mem: Arc<MemoryBudget>,
+) -> Result<()> {
     private_dir(path.parent().ok_or("bad_socket")?)?;
     if let Ok(meta) = path.symlink_metadata() {
         if !meta.file_type().is_socket() || UnixStream::connect(path).is_ok() {
@@ -102,13 +115,14 @@ fn listen(wire: Wire, path: &Path, authority: String, calls: mpsc::SyncSender<Ca
         let queue = queue.clone();
         let calls = calls.clone();
         let authority = authority.clone();
+        let mem = mem.clone();
         thread::spawn(move || {
             loop {
                 let stream = queue.lock().unwrap().recv();
                 let Ok(stream) = stream else {
                     break;
                 };
-                connection(wire, stream, &authority, &calls);
+                connection(wire, stream, &authority, &calls, &mem);
             }
         });
     }
@@ -142,13 +156,14 @@ pub fn serve<A: Adapter, E: Executor<A>>(
     socket: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let wire = A::WIRE;
+    let mem = Arc::new(MemoryBudget::new(A::IN_FLIGHT_MEMORY.max(MAX_HEADER)));
     let (tx, rx) = mpsc::sync_channel(16);
     if let Some(path) = socket {
-        listen(wire, &path, db.authority.clone(), tx)?;
+        listen(wire, &path, db.authority.clone(), tx, mem)?;
     } else {
         let authority = db.authority.clone();
         thread::spawn(move || {
-            let _ = stdio(wire, io::stdin().lock(), io::stdout().lock(), &authority, &tx);
+            let _ = stdio(wire, io::stdin().lock(), io::stdout().lock(), &authority, &tx, &mem);
         });
     }
     eprintln!("{capabilities}");
@@ -166,6 +181,7 @@ fn supervise<A: Adapter, E: Executor<A>>(
     let mut active: Vec<(String, String, Arc<AtomicBool>)> = Vec::new();
     let (send, results) = mpsc::sync_channel::<(String, Result<A::Outputs>)>(workers);
     let mut collected = Instant::now();
+    let mut gc_backlog = false;
     let mut schedule = true;
     let mut draining = false;
     loop {
@@ -185,8 +201,9 @@ fn supervise<A: Adapter, E: Executor<A>>(
             db.finish(&key, &token, output)?;
             schedule = true;
         }
-        if collected.elapsed() > Duration::from_secs(60) {
-            db.collect()?;
+        if gc_backlog || collected.elapsed() > Duration::from_secs(60) {
+            let drained = db.collect_batch(64)?;
+            gc_backlog = drained >= 64;
             collected = Instant::now();
         }
         if let Some(engine) = engine.filter(|_| schedule) {
@@ -225,20 +242,39 @@ fn supervise<A: Adapter, E: Executor<A>>(
             thread::sleep(Duration::from_millis(40));
             continue;
         }
-        match calls.recv_timeout(Duration::from_millis(40)) {
+        let wait = if gc_backlog { Duration::from_millis(2) } else { Duration::from_millis(40) };
+        let mut handle_call = |op: Op, tx: mpsc::SyncSender<Result<Reply>>| -> Result<()> {
+            let cancel = matches!(op, Op::Cancel(..));
+            schedule |= cancel || matches!(op, Op::Submit(..));
+            let admission = engine.filter(|_| caps["ready"] == true).map(|e| e.pins());
+            let outcome = db.handle(op, admission, &caps);
+            if cancel && outcome.is_ok() {
+                for (key, _, flag) in &active {
+                    if db.cancelling(key)? {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            let _ = tx.send(outcome);
+            Ok(())
+        };
+        match calls.recv_timeout(wait) {
             Ok((op, tx)) => {
-                let cancel = matches!(op, Op::Cancel(..));
-                schedule |= cancel || matches!(op, Op::Submit(..));
-                let admission = engine.filter(|_| caps["ready"] == true).map(|e| e.pins());
-                let outcome = db.handle(op, admission, &caps);
-                if cancel && outcome.is_ok() {
-                    for (key, _, flag) in &active {
-                        if db.cancelling(key)? {
-                            flag.store(true, Ordering::Release);
+                handle_call(op, tx)?;
+                // When draining a GC backlog, service any immediately queued lookups/calls
+                // before the next 64-job collection batch.
+                if gc_backlog {
+                    for _ in 0..16 {
+                        match calls.try_recv() {
+                            Ok((op, tx)) => handle_call(op, tx)?,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                draining = true;
+                                break;
+                            }
                         }
                     }
                 }
-                let _ = tx.send(outcome);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(_) => draining = true,
@@ -288,7 +324,9 @@ mod tests {
     fn socket_pair_uses_the_v1_codec() {
         let (mut peer, server) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || connection(TEST, server, "test", &tx));
+        let mem = Arc::new(MemoryBudget::new(MAX_HEADER));
+        let mem_c = mem.clone();
+        let worker = thread::spawn(move || connection(TEST, server, "test", &tx, &mem_c));
         let msg = json!({"v":1,"id":"one","authority":"test","op":"lookup","body":{"key":"lost"}});
         write_frame(&mut peer, msg.into()).unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
@@ -298,5 +336,24 @@ mod tests {
         let frame: Value = serde_json::from_slice(&read_header(&mut peer).unwrap()).unwrap();
         assert_eq!(frame["error"]["code"], "unknown_key");
         worker.join().unwrap();
+        assert_eq!(mem.used(), 0);
+    }
+
+    #[test]
+    fn memory_budget_blocks_oversized_inflight_put_before_allocation() {
+        let wire = Wire { uploads: &[("blob", 1024)], roles: &[], output: 0 };
+        let budget = MemoryBudget::new(8);
+        let _held = budget.reserve(6).unwrap();
+        let header = json!({"v":1,"id":"m1","authority":"test","op":"put",
+            "body":{"kind":"blob","sha256":crate::sha256(b"abcd"),"bytes":4}}).to_string();
+        let frame = [&(header.len() as u32).to_be_bytes()[..], header.as_bytes(), b"abcd"].concat();
+        assert_eq!(
+            wire.read_request_bounded(&mut frame.as_slice(), "test", &mut String::new(), Some(&budget)).err(),
+            Some("storage_pressure")
+        );
+        drop(_held);
+        assert_eq!(budget.used(), 0);
+        assert!(wire.read_request_bounded(&mut frame.as_slice(), "test", &mut String::new(), Some(&budget)).is_ok());
+        assert_eq!(budget.used(), 0);
     }
 }

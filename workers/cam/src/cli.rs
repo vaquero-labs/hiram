@@ -2,8 +2,8 @@
 use crate::{ANALYZE, AnalysisPins, INPUT, Manifest};
 use hiram_runtime::{
     Result,
-    journal::{Adapter, Journal, private_dir},
-    platform::{self, Scratch},
+    journal::{Accounting, Adapter, Journal, private_dir},
+    platform::{self, ProcessLimits, Scratch},
     protocol::*,
     service::{self, Executor},
     sha256,
@@ -27,11 +27,65 @@ mod install;
 
 const FIXTURES: &str = include_str!("../examples/fixtures/SHA256SUMS");
 const EVIDENCE: usize = 512 << 20;
+const HISTORY_BUDGET: usize = 256 << 20;
+const HISTORY_MIN_HEADROOM: usize = 1 << 20;
+const MIN_FREE_DISK: u64 = 16 << 20;
+const MAX_CHILD_FILE: usize = 64 << 20;
+const PROBE_TIMEOUT: u64 = 15;
 const QUEUE: usize = 2;
 const TIMEOUT: u64 = 60;
 
-#[derive(Default)]
-struct Analysis;
+#[derive(Clone, Copy, Debug)]
+struct QuotaPolicy {
+    evidence_budget: usize,
+    history_budget: usize,
+    history_headroom: usize,
+    min_free_disk: u64,
+    wire_output: usize,
+}
+
+impl QuotaPolicy {
+    fn check(&self, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
+        let history_need = acc
+            .history_bytes
+            .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(MAX_HEADER))
+            .saturating_add(self.history_headroom);
+        if history_need > self.history_budget {
+            return Err("history_exhausted");
+        }
+        if !cancel {
+            let live_need = acc
+                .retained_bytes
+                .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(self.wire_output));
+            if live_need > self.evidence_budget {
+                return Err("storage_pressure");
+            }
+            let disk_need = self.min_free_disk.saturating_add(self.wire_output as u64);
+            if available_disk < disk_need {
+                return Err("storage_pressure");
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Analysis {
+    quota: QuotaPolicy,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Self {
+            quota: QuotaPolicy {
+                evidence_budget: EVIDENCE,
+                history_budget: HISTORY_BUDGET,
+                history_headroom: HISTORY_MIN_HEADROOM,
+                min_free_disk: MIN_FREE_DISK,
+                wire_output: ANALYZE.output,
+            },
+        }
+    }
+}
 
 type Files = Vec<(&'static str, Vec<u8>)>;
 
@@ -43,6 +97,8 @@ impl Adapter for Analysis {
         key TEXT REFERENCES jobs(key), role TEXT, data BLOB NOT NULL, PRIMARY KEY(key,role));";
     const STAGING: usize = 2 * (INPUT + MAX_HEADER);
     const WIRE: Wire = ANALYZE;
+    const MAX_ARTIFACT_FILE: usize = MAX_CHILD_FILE;
+    const IN_FLIGHT_MEMORY: usize = 2 * INPUT;
 
     fn parse(data: &[u8]) -> Result<Manifest> {
         match Manifest::parse(data)? {
@@ -79,20 +135,12 @@ impl Adapter for Analysis {
     fn artifacts(output: &Files) -> Vec<(&str, &[u8])> {
         output.iter().map(|(r, d)| (*r, d.as_slice())).collect()
     }
-    fn reserve(db: &Db, cancel: bool) -> Result<()> {
-        // Include a control frame for each retained receipt and metadata.
-        // Unfinished jobs retain their full output reservation until commit.
-        let used = db.one(
-            "SELECT (SELECT coalesce(sum(length(data)),0) FROM artifacts),
-                     count(*), count(*) FILTER (WHERE receipt IS NULL) FROM jobs",
-            &[],
-        )?;
-        let n = |i| used.text(i)?.parse::<usize>().map_err(|_| "journal_error");
-        let outstanding = n(2)? + usize::from(!cancel);
-        if n(0)? + (n(1)? + 1) * MAX_HEADER + outstanding * ANALYZE.output > EVIDENCE {
-            return Err("storage_pressure");
-        }
-        Ok(())
+    fn retained_bytes(db: &Db) -> Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts", &[])?;
+        row.text(0)?.parse::<usize>().map_err(|_| "journal_error")
+    }
+    fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
+        self.quota.check(acc, available_disk, cancel)
     }
     fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
         for (role, data) in output {
@@ -104,9 +152,11 @@ impl Adapter for Analysis {
         db.one("SELECT data FROM artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
             .into_blob()
     }
-    fn expire(db: &Db, key: &str) -> Result<()> {
+    fn expire(db: &Db, key: &str) -> Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts WHERE key=?", &[Text(key)])?;
+        let bytes = row.text(0)?.parse::<usize>().map_err(|_| "journal_error")?;
         db.run("DELETE FROM artifacts WHERE key=?", &[Text(key)])?;
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -146,13 +196,18 @@ impl Engine {
         let probe = home.join("data/probe");
         private_dir(&probe)?;
         let scratch = Scratch::new(&probe)?;
-        let out = occt(scratch.path(), &python)?
-            .arg("--probe")
-            .stdout(Stdio::piped())
-            .output()
-            .map_err(|_| "engine_unavailable")?;
-        let hash = String::from_utf8(out.stdout).map_err(|_| "invalid_pack")?;
-        if !out.status.success() || !digest(hash.trim()) {
+        let mut cmd = occt(scratch.path(), &python)?;
+        cmd.arg("--probe");
+        let (status, stdout) = platform::run_bounded_stdout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            MAX_HEADER,
+            None,
+            None,
+            ProcessLimits { max_file_bytes: MAX_CHILD_FILE as u64, max_cpu_secs: PROBE_TIMEOUT + 5 },
+        )?;
+        let hash = String::from_utf8(stdout).map_err(|_| "invalid_pack")?;
+        if !status.success() || !digest(hash.trim()) {
             return Err("invalid_pack");
         }
         let pins = AnalysisPins {
@@ -213,7 +268,7 @@ fn verified(dir: &Path, hash: &str) -> Result<Files> {
     for &role in ANALYZE.roles {
         let path = dir.join(role);
         let meta = path.symlink_metadata().map_err(|_| "invalid_output")?;
-        if !meta.is_file() || !(1..=budget as u64).contains(&meta.len()) {
+        if !meta.is_file() || !(1..=budget.min(MAX_CHILD_FILE) as u64).contains(&meta.len()) {
             return Err("resource_limit");
         }
         budget -= meta.len() as usize;
@@ -269,7 +324,11 @@ impl Executor<Analysis> for Engine {
         let dir = Scratch::new(&self.active)?;
         fs::write(dir.path().join("input.step"), &inputs[0]).map_err(|_| "storage_pressure")?;
         let mut cmd = occt(dir.path(), &self.python)?;
-        platform::prepare(&mut cmd, Some(lock));
+        platform::prepare_bounded(
+            &mut cmd,
+            Some(lock),
+            ProcessLimits { max_file_bytes: MAX_CHILD_FILE as u64, max_cpu_secs: timeout.saturating_add(5) },
+        );
         let mut child = cmd.arg(&self.pins.brep_pack_sha256).spawn().map_err(|_| "engine_unavailable")?;
         let deadline = Instant::now() + Duration::from_secs(timeout);
         loop {
