@@ -61,7 +61,7 @@ From a checkout, embed the original OrcaSlicer image for the target platform.
 make offline IMAGE=/path/to/original-release-image
 ```
 
-Copy `target/offline/release/hiram` to a host with the same OS and architecture. Run `./hiram orca install --link` there. To include CAM on Apple silicon, add `CAM_ASSETS=/path/to/downloads` to the build. Supply the [three pinned archives](../cam/src/assets.rs). Run `./hiram cam install` to extract them. Keep this build private under the [distribution guidelines](../../DISTRIBUTION.md).
+Copy `target/offline/release/hiram` to a host with the same OS and architecture. Run `./hiram orca install --link` there. To include CAM on Apple silicon, add `CAM_ASSETS=/path/to/downloads` to the build. Supply the [three pinned archives](../cam/src/assets.rs). Run `./hiram cam install` to extract them. Keep builds with embedded engines private pending review of the [third-party terms](../../THIRD_PARTY_NOTICES.txt).
 
 Use the original universal DMG on macOS or the Ubuntu 24.04 AppImage for your Linux architecture. The offline build includes the entire image, so allow space for both the larger worker and the extracted engine. Cargo still needs the locked crates at build time. Keep upstream notices with any distribution.
 
@@ -250,6 +250,6 @@ These checks do not establish print safety.
 Drain the queue before changing builds. Back up the data and keep the pinned worker.
 On Apple silicon, `make package` stages a local preview. Verify it with `(cd dist && shasum -a 256 -c SHA256SUMS)`.
 For a local install from that preview, run `sh dist/install.sh --assets dist`. The bootstrap verifies the Hiram executable against the expected SHA-256 before it starts the installer.
-Before publication, follow the [distribution checks](../../DISTRIBUTION.md).
+Publish the corresponding source, license and notices alongside the executable.
 
 </details>

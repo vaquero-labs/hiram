@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("notices") if args.len() == 0 => {
-            println!("{}\n{}", include_str!("../LICENSE"), include_str!("../DISTRIBUTION.md"));
+            println!("{}", include_str!("../LICENSE"));
             return hiram_orca::cli::entry(vec!["notices".into()], hiram_orca::tools::Layout::Unified);
         }
         Some("--version" | "-V") => {

@@ -79,4 +79,4 @@ memory. The analysis subprocess has a 60-second deadline.
 
 The preview measures geometry. It does not calculate cutting time, produce
 NC, simulate machining or authorize production. Keep customer intake
-disabled during qualification. See [dependency terms](../../DISTRIBUTION.md).
+disabled during qualification. See [third-party notices](../../THIRD_PARTY_NOTICES.txt).

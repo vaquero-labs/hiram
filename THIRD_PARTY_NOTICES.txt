@@ -1,3 +1,23 @@
+Hiram examples and separately installed engines
+
+The CAM demo embeds the unmodified NIST FTC 09 STEP model from the MBE PMI
+Validation and Conformance Testing project. NIST does not endorse Hiram.
+https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0
+
+The standard executable excludes the following engine downloads. Their
+licenses, asset terms and third-party notices remain in effect.
+
+OrcaSlicer 2.5.3 runs as a separate process.
+https://github.com/OrcaSlicer/OrcaSlicer/blob/v2.5.3/LICENSE.txt
+
+The managed CAM installation uses CPython, OCP (Apache-2.0) and Open CASCADE
+Technology 8.0.1, copyright © OPEN CASCADE SAS (LGPL-2.1-only with the OCCT
+exception 1.0). Keep the wheel's licenses, notices, build manifest and
+corresponding source information together.
+https://github.com/astral-sh/python-build-standalone/releases/tag/20261110
+https://pypi.org/project/cadquery-ocp-novtk/8.0.1.2.0/
+https://github.com/Open-Cascade-SAS/OCCT/tree/V8_0_1
+
 Hiram Rust dependency notices
 
 For dual-licensed dependencies the MIT option is reproduced here.

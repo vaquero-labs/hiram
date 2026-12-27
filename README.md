@@ -108,4 +108,4 @@ Both workers use the [v1 job protocol](spec/v1/README.md) over standard input an
 
 Hiram does not export a C ABI. See the [v1 API and tested C example](https://hiram.sh/docs/abi). A C application can use the [message format](workers/orca/spec/v1/README.md) to communicate with either worker. The executable also recognizes the legacy command names `hiram-orca` and `hiram-cam`.
 
-[Handoff](HANDOFF.md) · [Design](docs/PRD_CNC_BREP_DURABLE_WORKFLOW.md) · [OrcaWorker import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca) · [AGPL-3.0-only](LICENSE) · [Third-party terms](DISTRIBUTION.md)
+[AGPL-3.0-only](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt) · [OrcaWorker import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca)

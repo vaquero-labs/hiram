@@ -413,7 +413,6 @@ pub(super) fn package(args: &[String], layout: super::Layout) -> Result<()> {
     }
     save(&dir.join("LICENSE"), include_bytes!("../../../../LICENSE"))?;
     save(&dir.join("logo.svg"), include_bytes!("../../../../docs/logo.svg"))?;
-    save(&dir.join("DISTRIBUTION.md"), include_bytes!("../../../../DISTRIBUTION.md"))?;
     let script = include_str!("preview.sh")
         .replace("@CLI_DIGEST@", &installed_digest(&cli)?)
         .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
