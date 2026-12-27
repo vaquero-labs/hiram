@@ -4,6 +4,11 @@ use super::*;
 // racing the immediate lock reacquisition in the recovery test on Darwin.
 static PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn process_test() -> std::sync::MutexGuard<'static, ()> {
+    // This lock only serializes forks. A failed test leaves no shared data to repair.
+    PROCESS_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn upload(kind: &str, data: &[u8]) -> Op {
     let put = Put { kind: kind.into(), bytes: data.len(), sha256: sha256(data) };
     Op::Put(put, data.to_vec())
@@ -51,7 +56,7 @@ fn approved_step_bytes_and_capability_limits() {
 
 #[test]
 fn reserve_before_execution_and_recover_with_matching_pins() {
-    let _guard = PROCESS_TEST.lock().unwrap();
+    let _guard = process_test();
     let dir = temp();
     let mut db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     let authority = db.authority.clone();
@@ -107,7 +112,7 @@ fn reserve_before_execution_and_recover_with_matching_pins() {
 /// a fresh job because history accounting is separated from live evidence reservations.
 #[test]
 fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
-    let _guard = PROCESS_TEST.lock().unwrap();
+    let _guard = process_test();
     let dir = temp();
     let pins = AnalysisPins { worker_sha256: "1".repeat(64), brep_pack_sha256: "2".repeat(64) };
     let step = include_bytes!("../examples/fixtures/nist_ftc_09_asme1_rd.stp");
@@ -242,7 +247,7 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
 
 #[test]
 fn verify_profile_serves_pass_fail_and_unknown_over_stdio_and_unix_socket() {
-    let _guard = PROCESS_TEST.lock().unwrap();
+    let _guard = process_test();
     let home = temp();
     // Directly exercise VerifyAdapter + VerifyEngine + service::serve on a Unix socket and stdio.
     let engine = VerifyEngine::load(&home.path().join("cam-verify"), false).unwrap();
@@ -341,7 +346,7 @@ fn child_entry() {
 #[test]
 #[cfg(feature = "native-occt")]
 fn native_analysis_matches_oracle_and_preserves_occurrences() {
-    let _guard = PROCESS_TEST.lock().unwrap();
+    let _guard = process_test();
     let expected: Value = serde_json::from_str(include_str!("../tests/fixtures/oracle.json")).unwrap();
     let mut cases = expected
         .as_object()
@@ -358,12 +363,15 @@ fn native_analysis_matches_oracle_and_preserves_occurrences() {
     cases.push(("box", include_bytes!("../tests/fixtures/box.step").to_vec()));
     let worker = worker_hash().unwrap();
     for (name, bytes) in cases {
-        let dir = temp();
         let hash = sha256(&bytes);
-        fs::write(dir.path().join("input.step"), bytes).unwrap();
-        let lock = File::open(dir.path()).unwrap();
-        supervise(dir.path(), "__step", &worker, 60, &AtomicBool::new(false), lock).unwrap();
-        let files = verified(dir.path(), &hash).unwrap();
+        let analyze = || {
+            let dir = temp();
+            fs::write(dir.path().join("input.step"), &bytes).unwrap();
+            let lock = File::open(dir.path()).unwrap();
+            supervise(dir.path(), "__step", &worker, 60, &AtomicBool::new(false), lock).unwrap();
+            verified(dir.path(), &hash).unwrap()
+        };
+        let files = analyze();
         let json_role = |role: &str| {
             serde_json::from_slice::<Value>(&files.iter().find(|(r, _)| *r == role).unwrap().1).unwrap()
         };
@@ -378,6 +386,7 @@ fn native_analysis_matches_oracle_and_preserves_occurrences() {
             };
             assert_eq!(actual["solidOccurrences"], n);
             assert_eq!(actual["faces"], 6 * n);
+            assert_eq!(actual["triangles"], 12 * n);
             assert!((actual["volumeMm3"].as_f64().unwrap() - vol).abs() < 1e-5);
             assert!((actual["areaMm2"].as_f64().unwrap() - area).abs() < 1e-5);
             for (i, val) in bounds.iter().enumerate() {
@@ -385,7 +394,16 @@ fn native_analysis_matches_oracle_and_preserves_occurrences() {
             }
         } else {
             let oracle = &expected[name];
-            for k in ["solidOccurrences", "triangles", "faces", "stepSha256", "units", "sourceUnit"] {
+            // OCCT may tessellate curved faces differently across targets. The
+            // frozen mesh counts come from the Apple silicon release. Require
+            // byte-identical roles from a second child of the same build everywhere.
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                assert_eq!(actual["triangles"], oracle["triangles"], "{name} triangles");
+            }
+            for ((role, first), (_, second)) in files.iter().zip(analyze()) {
+                assert_eq!(sha256(first), sha256(&second), "{name} {role} changed on replay");
+            }
+            for k in ["solidOccurrences", "faces", "stepSha256", "units", "sourceUnit"] {
                 assert_eq!(actual[k], oracle[k], "{name} {k}");
             }
             for k in ["volumeMm3", "areaMm2"] {
@@ -419,7 +437,7 @@ fn native_analysis_matches_oracle_and_preserves_occurrences() {
 
 #[test]
 fn child_deadline_and_cancellation_leave_no_published_roles() {
-    let _guard = PROCESS_TEST.lock().unwrap();
+    let _guard = process_test();
     for (cancel, code) in [(true, "cancelled"), (false, "deadline")] {
         let dir = temp();
         let lock = File::open(dir.path()).unwrap();
