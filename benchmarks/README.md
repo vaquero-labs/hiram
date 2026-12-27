@@ -173,8 +173,7 @@ Use a new output name for each run to keep the previous results.
 
 To use an existing installation, set `HIRAM_HOME` to its absolute path.
 By default, Make uses the Orca installation in `.hiram/` in this checkout
-if available, then `~/.hiram/`. Set `HIRAM_CAM_PYTHON` to use a Python
-environment other than `.venv-cam/`. The runner uses the installed Orca
+if available, then `~/.hiram/`. The runner uses the installed Orca
 launcher and pack. It creates separate temporary queues.
 
 ### Test the released executable
@@ -189,19 +188,16 @@ mkdir -p target/release
 ln -s "$BETA" target/release/hiram-orca
 ln -s "$BETA" target/release/hiram-cam
 export HIRAM_HOME="${HIRAM_HOME:-$HOME/.hiram}"
-export HIRAM_CAM_PYTHON="$HIRAM_HOME/cam/packs/occt-8.0.1-python-3.12.16-arm64/bin/python3.12"
 python3 -B benchmarks/run.py --jobs 48 --out beta.json
 python3 -B benchmarks/report.py --show beta.json --graph beta.svg
 ```
 
 ### Test one worker
 
-Build the worker with `make build` or `make build-cam`. Set the paths
-explicitly when calling the Python runner directly. For example, test
-CAM alone with the environment from `make setup-cam`.
+Build the worker with `make build` or `make build-cam`. The optional Python
+benchmark driver exercises the native workers over IPC.
 
 ```sh
-export HIRAM_CAM_PYTHON="$PWD/.venv-cam/bin/python"
 python3 -B benchmarks/run.py --mode CAM --jobs 8 --out /tmp/analysis.json
 python3 -B benchmarks/report.py --show /tmp/analysis.json --graph /tmp/analysis.svg
 ```

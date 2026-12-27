@@ -23,7 +23,7 @@ class AnalysisOnly(unittest.TestCase):
             worker.replay()
             # Preserve read access after removing or replacing the engine.
             for override, reason in [({"HIRAM_CAM_BREP_PACK_SHA256": "0"*64}, "pin_mismatch"),
-                                     ({"HIRAM_CAM_PYTHON": ""}, "pack_missing")]:
+                                     ({"HIRAM_CAM_WORKER_SHA256": "0"*64}, "pin_mismatch")]:
                 with sp.Popen([worker.binary, "serve", "--stdio"], env={**worker.env, **override},
                               stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as proc:
                     worker.proc = proc

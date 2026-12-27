@@ -99,7 +99,6 @@ class Worker:
             sp.run([self.binary, "prepare", prepared], env=self.env, check=True, stdout=sp.DEVNULL)
             paths = [fixtures / (n + ".3mf") for n in PLATES] + [prepared / "box.3mf", prepared / "lid.3mf"]
         else:
-            self.env["HIRAM_CAM_PYTHON"] = os.environ["HIRAM_CAM_PYTHON"]
             paths = [fixtures / (n + ".stp") for n in SOLIDS]
         self.parts = {p.stem: p.read_bytes() for p in paths}
         self.pins = json.loads(sp.check_output([self.binary, "doctor"], env=self.env, timeout=60))["pins"]

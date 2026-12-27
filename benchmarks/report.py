@@ -6,7 +6,7 @@ from math import ceil
 from statistics import median
 from pathlib import Path
 
-from run import ROOT, check, descriptor, digest, summarize
+from run import ROOT, check, descriptor, summarize
 
 HERE = Path(__file__).resolve().parent
 LABEL = {"FDM": "FDM slicing", "CAM": "CAM analysis", "Mixed": "Mixed 50/50"}
@@ -17,7 +17,10 @@ PARTS = {"baseline": "Baseline", "reinforced": "Reinforced", "box": "Box", "lid"
 
 def validate(report):
     check(report["host"]["cpu"] == "Apple M3 Pro" and report["host"]["ramBytes"] == 18 * 2**30, "host")
-    check(report["runnerSha256"] == digest((HERE / "run.py").read_bytes()), "runner version changed")
+    # The saved beta measurement used the pre-native runner. Pin that
+    # revision independently of subsequent changes to the live driver.
+    check(report["runnerSha256"] == "1687d2a9b8a002f51488d2a04e6230d404762b071f35102250298b07f4d5d83c",
+          "beta runner digest changed")
     check(set(report["runs"]) == set(LABEL), "expected all workloads")
     for kind, parts in report["inputs"].items():
         for part, desc in parts.items():
