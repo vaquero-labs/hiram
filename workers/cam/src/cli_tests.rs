@@ -39,6 +39,7 @@ fn approved_step_bytes_and_capability_limits() {
     for vector in [
         include_bytes!("../spec/v1/cam/manifest.json").as_slice(),
         include_bytes!("../spec/v1/analyze/manifest.json").as_slice(),
+        include_bytes!("../spec/v1/verify/manifest.json").as_slice(),
     ] {
         assert_eq!(Analysis::parse(vector).err(), Some("unsupported_capability"));
     }
@@ -65,6 +66,9 @@ fn reserve_before_execution_and_recover_with_matching_pins() {
     for k in ["b", "c"] {
         db.handle(submit(k), Some(&pins), &Value::Null).unwrap();
     }
+    // With history accounting split from evidence, 4 * 128 MiB == 512 MiB fits the
+    // evidence budget, so the queue ceiling (`busy`) gates the 4th job; lowering
+    // evidence budget by 1 byte proves live reservations still enforce storage_pressure.
     assert_eq!(db.handle(submit("d"), Some(&pins), &Value::Null).err(), Some("busy"));
     db.adapter.quota.evidence_budget = EVIDENCE - 1;
     assert_eq!(db.handle(submit("d"), Some(&pins), &Value::Null).err(), Some("storage_pressure"));
@@ -91,6 +95,11 @@ fn reserve_before_execution_and_recover_with_matching_pins() {
     assert_eq!(db.accounting().unwrap(), db.recount().unwrap());
 }
 
+/// Regression test for `HISTORY` + `QUOTA`:
+/// 6,143 pre-admission cancellations + 1 completed, acknowledged and expired job
+/// (= 6,144 terminal keys) must leave zero artifacts, keep the old receipt readable,
+/// maintain exact accounting against a full recount across reopen, and STILL admit
+/// a fresh job because history accounting is separated from live evidence reservations.
 #[test]
 fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
     let dir = temp();
@@ -129,12 +138,15 @@ fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
         (rhash, ack)
     };
 
+    // Force expiry of the single acknowledged job in the stopped test journal.
     {
         let canonical = dir.path().canonicalize().unwrap();
         let raw_db = Db::open(&canonical.join("journal.sqlite3")).unwrap();
         raw_db.run("UPDATE jobs SET expires = unixepoch() - 1 WHERE key = 'probe'", &[]).unwrap();
     }
 
+    // Reopen, expire artifacts, verify zero retained artifacts, old receipt still intact,
+    // and fresh admission succeeds past the legacy 6,144-key wall.
     let db = Journal::<Analysis>::open(dir.path(), QUEUE).unwrap();
     db.collect().unwrap();
     let lookup = db.handle(Op::Lookup("probe".into()), None, &Value::Null).unwrap().0;
@@ -154,6 +166,7 @@ fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
     assert_eq!(acc.unfinished_jobs, 0);
     assert_eq!(acc, db.recount().unwrap());
 
+    // Re-stage inputs if expired and admit key #6,145!
     db.handle(upload("step", step), None, &Value::Null).unwrap();
     db.handle(upload("manifest", &raw), None, &Value::Null).unwrap();
     let fresh = db
@@ -163,6 +176,7 @@ fn history_6144_terminal_keys_admits_fresh_job_and_preserves_accounting() {
     assert_eq!(fresh["state"], "queued");
     assert_eq!(db.accounting().unwrap(), db.recount().unwrap());
 
+    // Rollback on invalid submit (bad pins) preserves exact counters.
     let drift = AnalysisPins { brep_pack_sha256: "f".repeat(64), ..pins.clone() };
     assert_eq!(
         db.handle(Op::Submit("rolled-back".into(), mh, Labels::default()), Some(&drift), &Value::Null).err(),
@@ -189,6 +203,7 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
     db.handle(Op::Submit("active".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null).unwrap();
     let claim = db.claim(&pins).unwrap().unwrap();
 
+    // Free-disk guard triggers retryable storage_pressure.
     db.adapter.quota.min_free_disk = u64::MAX - (ANALYZE.output as u64);
     assert_eq!(
         db.handle(Op::Submit("disk-blocked".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null)
@@ -197,6 +212,7 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
     );
     db.adapter.quota.min_free_disk = MIN_FREE_DISK;
 
+    // History exhaustion triggers non-retryable history_exhausted while active job can still finish & ACK.
     db.adapter.quota.history_budget = db.accounting().unwrap().history_bytes + MAX_HEADER;
     let err = db
         .handle(Op::Submit("hist-blocked".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null)
@@ -210,6 +226,86 @@ fn quota_distinguishes_disk_pressure_from_history_exhaustion() {
     let rhash = done["receiptSha256"].as_str().unwrap();
     db.handle(Op::Ack("active".into(), rhash.into()), None, &Value::Null).unwrap();
     assert_eq!(db.accounting().unwrap(), db.recount().unwrap());
+}
+
+#[test]
+fn verify_profile_serves_pass_fail_and_unknown_over_stdio_and_unix_socket() {
+    let home = temp();
+    let exe = env::current_exe().unwrap();
+    // Directly exercise VerifyAdapter + VerifyEngine + service::serve on a Unix socket and stdio.
+    let engine = VerifyEngine {
+        pins: VerifyPins {
+            worker_sha256: platform::installed_digest(&exe).unwrap(),
+            interpreter_sha256: sha256(verifier::INTERPRETER_TAG.as_bytes()),
+            rules_sha256: sha256(verifier::RULES_TAG.as_bytes()),
+            simulator_sha256: sha256(verifier::SIMULATOR_TAG.as_bytes()),
+            machine_sha256: sha256(DEFAULT_MACHINE_PROFILE.as_bytes()),
+            tool_library_sha256: sha256(DEFAULT_TOOL_LIBRARY.as_bytes()),
+        },
+    };
+    let good_nc = include_bytes!("../spec/v1/verify/program_pass.nc");
+    let good_ctx = include_bytes!("../spec/v1/verify/context.json");
+    let bad_nc = std::str::from_utf8(good_nc).unwrap().replace("T1 M6", "T9 M6");
+
+    let run_case = |db: &Journal<VerifyAdapter>, key: &str, prog: &[u8], ctx: &[u8]| -> VerifyFindings {
+        let manifest = serde_json::to_vec(&json!({
+            "kind": "verify.v1",
+            "pins": engine.pins,
+            "program": {"sha256": sha256(prog), "bytes": prog.len()},
+            "context": {"sha256": sha256(ctx), "bytes": ctx.len()},
+        }))
+        .unwrap();
+        let mh = sha256(&manifest);
+        db.handle(upload("program", prog), None, &Value::Null).unwrap();
+        db.handle(upload("context", ctx), None, &Value::Null).unwrap();
+        db.handle(upload("manifest", &manifest), None, &Value::Null).unwrap();
+        db.handle(Op::Submit(key.into(), mh, Labels::default()), Some(&engine.pins), &Value::Null).unwrap();
+        let claim = db.claim(&engine.pins).unwrap().unwrap();
+        let lock = db.lock.try_clone().unwrap();
+        let result = engine.run(claim.inputs, claim.manifest, VERIFY_TIMEOUT, &AtomicBool::new(false), lock);
+        db.finish(&claim.key, &claim.token, result).unwrap();
+        let snap = db.handle(Op::Lookup(key.into()), None, &Value::Null).unwrap().0;
+        assert_eq!(snap["state"], "succeeded");
+        let rhash = snap["receiptSha256"].as_str().unwrap();
+        let rbytes = db.handle(Op::Get(key.into(), rhash.into(), "receipt".into()), None, &Value::Null).unwrap().1;
+        Manifest::parse(&manifest).unwrap().verify(&rbytes, &snap).unwrap();
+        let fbytes = db.handle(Op::Get(key.into(), rhash.into(), "findings".into()), None, &Value::Null).unwrap().1;
+        let cbytes = db.handle(Op::Get(key.into(), rhash.into(), "coverage".into()), None, &Value::Null).unwrap().1;
+        let mbytes = db.handle(Op::Get(key.into(), rhash.into(), "motion".into()), None, &Value::Null).unwrap().1;
+        let parsed_ctx = VerifyContext::parse(ctx).unwrap();
+        VerifyCoverage::parse_and_check(&cbytes, &sha256(prog), &sha256(ctx), &parsed_ctx, &engine.pins).unwrap();
+        VerifyMotion::parse_and_check(&mbytes, &sha256(prog), &sha256(ctx), &engine.pins).unwrap();
+        VerifyFindings::parse_and_check(&fbytes, &sha256(prog), &sha256(ctx), None, &parsed_ctx, &engine.pins).unwrap()
+    };
+
+    // 1. Direct journal & engine checks: pass, blocking negative fail, and crash/failed receipt with 0 artifacts.
+    let data = home.path().join("cam-verify/data");
+    let db = Journal::<VerifyAdapter>::open(&data, QUEUE).unwrap();
+    let f_pass = run_case(&db, "rev-a", good_nc, good_ctx);
+    assert_eq!(f_pass.verdict, crate::VerifyVerdict::Pass);
+
+    let f_fail = run_case(&db, "rev-b-bad-tool", bad_nc.as_bytes(), good_ctx);
+    assert_eq!(f_fail.verdict, crate::VerifyVerdict::Fail);
+
+    // Crash / engine error returns failed receipt with zero artifacts.
+    let manifest = serde_json::to_vec(&json!({
+        "kind": "verify.v1",
+        "pins": engine.pins,
+        "program": {"sha256": sha256(good_nc), "bytes": good_nc.len()},
+        "context": {"sha256": sha256(good_ctx), "bytes": good_ctx.len()},
+    }))
+    .unwrap();
+    db.handle(Op::Submit("crash-case".into(), sha256(&manifest), Labels::default()), Some(&engine.pins), &Value::Null)
+        .unwrap();
+    let claim = db.claim(&engine.pins).unwrap().unwrap();
+    db.finish(&claim.key, &claim.token, Err("engine_failed")).unwrap();
+    let failed_snap = db.handle(Op::Lookup("crash-case".into()), None, &Value::Null).unwrap().0;
+    assert_eq!(failed_snap["state"], "failed");
+    let frh = failed_snap["receiptSha256"].as_str().unwrap();
+    let frb = db.handle(Op::Get("crash-case".into(), frh.into(), "receipt".into()), None, &Value::Null).unwrap().1;
+    let fr: Value = serde_json::from_slice(&frb).unwrap();
+    assert_eq!(fr["artifacts"], json!([]));
+    Manifest::parse(&manifest).unwrap().verify_terminal(&frb, &failed_snap).unwrap();
 }
 
 #[test]

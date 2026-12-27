@@ -1,5 +1,9 @@
-//! Analysis preview for the fixed NIST corpus. No programming engine.
-use crate::{ANALYZE, AnalysisPins, INPUT, Manifest};
+//! CAM worker services: NIST STEP analysis preview (`analyze.v1`) and isolated
+//! independent NC verification profile (`verify.v1`). No programming engine.
+use crate::{
+    ANALYZE, AnalysisPins, INPUT, Manifest, VERIFY, VerifyContext, VerifyCoverage, VerifyFindings,
+    VerifyMotion, VerifyPins, VerifyReference, verifier,
+};
 use hiram_runtime::{
     Result,
     journal::{Accounting, Adapter, Journal, private_dir},
@@ -34,6 +38,9 @@ const MAX_CHILD_FILE: usize = 64 << 20;
 const PROBE_TIMEOUT: u64 = 15;
 const QUEUE: usize = 2;
 const TIMEOUT: u64 = 60;
+const VERIFY_TIMEOUT: u64 = 30;
+const DEFAULT_MACHINE_PROFILE: &str = "hiram-3axis-machine-profile-v1";
+const DEFAULT_TOOL_LIBRARY: &str = "hiram-3axis-tool-library-v1";
 
 #[derive(Clone, Copy, Debug)]
 struct QuotaPolicy {
@@ -46,6 +53,8 @@ struct QuotaPolicy {
 
 impl QuotaPolicy {
     fn check(&self, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
+        // Reserve conservative per-unfinished-job history headroom so completions,
+        // ACKs, cancellations and expiry transitions always succeed even at limit.
         let history_need = acc
             .history_bytes
             .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(MAX_HEADER))
@@ -160,6 +169,107 @@ impl Adapter for Analysis {
     }
 }
 
+struct VerifyAdapter {
+    quota: QuotaPolicy,
+}
+
+impl Default for VerifyAdapter {
+    fn default() -> Self {
+        Self {
+            quota: QuotaPolicy {
+                evidence_budget: EVIDENCE,
+                history_budget: HISTORY_BUDGET,
+                history_headroom: HISTORY_MIN_HEADROOM,
+                min_free_disk: MIN_FREE_DISK,
+                wire_output: VERIFY.output,
+            },
+        }
+    }
+}
+
+impl Adapter for VerifyAdapter {
+    type Manifest = Manifest;
+    type Pins = VerifyPins;
+    type Outputs = Files;
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS artifacts(
+        key TEXT REFERENCES jobs(key), role TEXT, data BLOB NOT NULL, PRIMARY KEY(key,role));";
+    const STAGING: usize = 2 * (INPUT + MAX_HEADER);
+    const WIRE: Wire = VERIFY;
+    const MAX_ARTIFACT_FILE: usize = MAX_CHILD_FILE;
+    const IN_FLIGHT_MEMORY: usize = 2 * INPUT;
+
+    fn parse(data: &[u8]) -> Result<Manifest> {
+        match Manifest::parse(data)? {
+            m @ Manifest::Verify { .. } => Ok(m),
+            _ => Err("unsupported_capability"),
+        }
+    }
+    fn validate(&self, put: &Put, data: &[u8]) -> Result<()> {
+        match put.kind.as_str() {
+            "program" => {
+                if std::str::from_utf8(data).is_err() {
+                    return Err("bad_request");
+                }
+                Ok(())
+            }
+            "context" => VerifyContext::parse(data).map(|_| ()).map_err(|_| "bad_request"),
+            "reference" => VerifyReference::parse(data).map(|_| ()).map_err(|_| "bad_request"),
+            _ => Err("unapproved_input"),
+        }
+    }
+    fn inputs(m: &Manifest) -> Vec<(&str, &str, usize)> {
+        let Manifest::Verify { program, context, reference, .. } = m else { unreachable!() };
+        let mut out = vec![
+            ("program", program.sha256.as_str(), program.bytes),
+            ("context", context.sha256.as_str(), context.bytes),
+        ];
+        if let Some(r) = reference {
+            out.push(("reference", r.sha256.as_str(), r.bytes));
+        }
+        out
+    }
+    fn check(pins: &VerifyPins, m: &Manifest) -> Result<()> {
+        if matches!(m, Manifest::Verify { pins: actual, .. } if actual == pins) {
+            Ok(())
+        } else {
+            Err("pin_mismatch")
+        }
+    }
+    fn receipt(m: Option<&Manifest>) -> Value {
+        let pins = m.and_then(|m| match m {
+            Manifest::Verify { pins, .. } => Some(pins),
+            _ => None,
+        });
+        json!({"kind":"verify.v1","pins":pins})
+    }
+    fn artifacts(output: &Files) -> Vec<(&str, &[u8])> {
+        output.iter().map(|(r, d)| (*r, d.as_slice())).collect()
+    }
+    fn retained_bytes(db: &Db) -> Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts", &[])?;
+        row.text(0)?.parse::<usize>().map_err(|_| "journal_error")
+    }
+    fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
+        self.quota.check(acc, available_disk, cancel)
+    }
+    fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
+        for (role, data) in output {
+            db.run("INSERT INTO artifacts VALUES(?,?,?)", &[Text(key), Text(role), Blob(data)])?;
+        }
+        Ok(())
+    }
+    fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>> {
+        db.one("SELECT data FROM artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
+            .into_blob()
+    }
+    fn expire(db: &Db, key: &str) -> Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts WHERE key=?", &[Text(key)])?;
+        let bytes = row.text(0)?.parse::<usize>().map_err(|_| "journal_error")?;
+        db.run("DELETE FROM artifacts WHERE key=?", &[Text(key)])?;
+        Ok(bytes)
+    }
+}
+
 fn occt(dir: &Path, python: &Path) -> Result<Command> {
     fs::write(dir.join("occt.py"), include_bytes!("../occt.py")).map_err(|_| "storage_pressure")?;
     let mut cmd = Command::new(python);
@@ -221,6 +331,109 @@ impl Engine {
             return Err("pin_mismatch");
         }
         Ok(Self { python, pins, active: home.join("data/active") })
+    }
+}
+
+#[derive(Clone)]
+struct VerifyEngine {
+    pins: VerifyPins,
+}
+
+impl VerifyEngine {
+    fn load(require_pins: bool) -> Result<Self> {
+        let worker_sha256 =
+            platform::installed_digest(&env::current_exe().map_err(|_| "worker_mismatch")?)?;
+        let machine_sha256 = match env::var_os("HIRAM_CAM_VERIFY_MACHINE_FILE") {
+            Some(path) => platform::installed_digest(Path::new(&path))?,
+            None => sha256(DEFAULT_MACHINE_PROFILE.as_bytes()),
+        };
+        let tool_library_sha256 = match env::var_os("HIRAM_CAM_VERIFY_TOOLS_FILE") {
+            Some(path) => platform::installed_digest(Path::new(&path))?,
+            None => sha256(DEFAULT_TOOL_LIBRARY.as_bytes()),
+        };
+        let pins = VerifyPins {
+            worker_sha256,
+            interpreter_sha256: sha256(verifier::INTERPRETER_TAG.as_bytes()),
+            rules_sha256: sha256(verifier::RULES_TAG.as_bytes()),
+            simulator_sha256: sha256(verifier::SIMULATOR_TAG.as_bytes()),
+            machine_sha256,
+            tool_library_sha256,
+        };
+        if require_pins {
+            let checks = [
+                ("HIRAM_CAM_VERIFY_WORKER_SHA256", &pins.worker_sha256),
+                ("HIRAM_CAM_VERIFY_INTERPRETER_SHA256", &pins.interpreter_sha256),
+                ("HIRAM_CAM_VERIFY_RULES_SHA256", &pins.rules_sha256),
+                ("HIRAM_CAM_VERIFY_SIMULATOR_SHA256", &pins.simulator_sha256),
+                ("HIRAM_CAM_VERIFY_MACHINE_SHA256", &pins.machine_sha256),
+                ("HIRAM_CAM_VERIFY_TOOL_LIBRARY_SHA256", &pins.tool_library_sha256),
+            ];
+            for (var, expected) in checks {
+                if env::var(var).as_ref() != Ok(expected) {
+                    return Err("pin_mismatch");
+                }
+            }
+        }
+        Ok(Self { pins })
+    }
+}
+
+impl Executor<VerifyAdapter> for VerifyEngine {
+    fn pins(&self) -> &VerifyPins {
+        &self.pins
+    }
+    fn blocks_queue(code: &str) -> bool {
+        matches!(code, "engine_unavailable" | "invalid_pack")
+    }
+    fn run(
+        &self,
+        inputs: Vec<Vec<u8>>,
+        manifest: Manifest,
+        _timeout: u64,
+        cancel: &AtomicBool,
+        _lock: File,
+    ) -> Result<Files> {
+        let Manifest::Verify { pins, program, context, reference } = manifest else {
+            return Err("bad_manifest");
+        };
+        if pins != self.pins || inputs.len() < 2 {
+            return Err("pin_mismatch");
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        let prog = &inputs[0];
+        let ctx_bytes = &inputs[1];
+        let ref_bytes = inputs.get(2).map(Vec::as_slice);
+        if sha256(prog) != program.sha256 || sha256(ctx_bytes) != context.sha256 {
+            return Err("integrity_lost");
+        }
+        if let Some(ref_blob) = &reference
+            && ref_bytes.map(sha256).as_deref() != Some(ref_blob.sha256.as_str())
+        {
+            return Err("integrity_lost");
+        }
+        let ctx = VerifyContext::parse(ctx_bytes).map_err(|_| "verification_failed")?;
+        let out = verifier::run_verification(prog, ctx_bytes, ref_bytes, &self.pins)
+            .map_err(|_| "verification_failed")?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        let findings = serde_json::to_vec(&out.findings).map_err(|_| "invalid_output")?;
+        let coverage = serde_json::to_vec(&out.coverage).map_err(|_| "invalid_output")?;
+        let motion = serde_json::to_vec(&out.motion).map_err(|_| "invalid_output")?;
+        // Self-verify all three roles strictly against the frozen inputs & pins before publication.
+        VerifyFindings::parse_and_check(
+            &findings,
+            &program.sha256,
+            &context.sha256,
+            reference.as_ref().map(|r| r.sha256.as_str()),
+            &ctx,
+            &self.pins,
+        )?;
+        VerifyCoverage::parse_and_check(&coverage, &program.sha256, &context.sha256, &ctx, &self.pins)?;
+        VerifyMotion::parse_and_check(&motion, &program.sha256, &context.sha256, &self.pins)?;
+        Ok(vec![("findings", findings), ("coverage", coverage), ("motion", motion)])
     }
 }
 
@@ -383,6 +596,63 @@ fn demo(home: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_verify_profile(root: &Path, args: &[String]) -> Result<()> {
+    let home = root.join("cam-verify");
+    private_dir(&home)?;
+    match args {
+        [cmd] if cmd == "doctor" => {
+            let engine = VerifyEngine::load(false)?;
+            println!(
+                "{}",
+                json!({
+                    "pins": engine.pins,
+                    "jobKinds": ["verify.v1"],
+                    "dialect": verifier::DIALECT,
+                })
+            );
+            return Ok(());
+        }
+        _ => (),
+    }
+    let pipes = args == ["serve", "--stdio"];
+    if !pipes && args != ["serve"] {
+        return Err("bad_arguments");
+    }
+    let db = Journal::<VerifyAdapter>::open(&home.join("data"), QUEUE)?;
+    db.collect()?;
+    let engine = VerifyEngine::load(true);
+    let caps = json!({
+        "authority": db.authority,
+        "protocol": 1,
+        "profile": "verify",
+        "jobKinds": ["verify.v1"],
+        "dialect": verifier::DIALECT,
+        "ready": engine.is_ok(),
+        "blocked": engine.as_ref().err(),
+        "pins": engine.as_ref().ok().map(|e| &e.pins),
+        "limits": {
+            "inputBytes": INPUT,
+            "manifestBytes": MAX_HEADER,
+            "outputBytes": VERIFY.output,
+            "maxArtifactFileBytes": MAX_CHILD_FILE,
+            "stagingBytes": VerifyAdapter::STAGING,
+            "evidenceBytes": EVIDENCE,
+            "historyBytes": HISTORY_BUDGET,
+            "workers": 1,
+            "queue": QUEUE,
+            "timeoutSeconds": VERIFY_TIMEOUT
+        }
+    });
+    service::serve(
+        &db,
+        engine.ok(),
+        caps,
+        1,
+        VERIFY_TIMEOUT,
+        (!pipes).then_some(home.join("run/worker.sock")),
+    )
+}
+
 fn run(args: &[String]) -> Result<()> {
     let root = if let Some(p) = env::var_os("HIRAM_HOME") {
         PathBuf::from(p)
@@ -397,6 +667,9 @@ fn run(args: &[String]) -> Result<()> {
         return Err("bad_config");
     }
     private_dir(&root)?;
+    if args.first().map(String::as_str) == Some("verify") {
+        return run_verify_profile(&root, &args[1..]);
+    }
     let home = root.join("cam");
     private_dir(&home)?;
     match args {
@@ -423,6 +696,7 @@ fn run(args: &[String]) -> Result<()> {
     let db = Journal::<Analysis>::open(&home.join("data"), QUEUE)?;
     db.collect()?;
     let engine = Engine::load(&home, true);
+    // Preserve exact legacy analyze.v1 capabilities shape for existing Core probes.
     let caps = json!({"authority":db.authority,"protocol":1,"jobKinds":["analyze.v1"],"ready":engine.is_ok(),
         "blocked":engine.as_ref().err(),"pins":engine.as_ref().ok().map(|e|&e.pins),
         "approvedSteps":FIXTURES.lines().filter_map(|s|s.split_whitespace().next()).collect::<Vec<_>>(),
@@ -434,7 +708,7 @@ fn run(args: &[String]) -> Result<()> {
 pub fn entry(args: Vec<String>) -> ExitCode {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!(
-            "Hiram CAM · NIST STEP analysis preview\n  install [--from-dir DIR] | demo [--out NEW_DIR] | doctor | serve [--stdio]"
+            "Hiram CAM · NIST STEP analysis preview & independent NC verifier\n  install [--from-dir DIR] | demo [--out NEW_DIR] | doctor | serve [--stdio]\n  verify doctor | verify serve [--stdio]"
         );
         return ExitCode::SUCCESS;
     }

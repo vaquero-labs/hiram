@@ -863,5 +863,6 @@ impl VerifyMotion {
 }
 
 pub mod cli;
+pub mod verifier;
 
 pub const EMBEDDED: bool = cfg!(embedded_cam);
