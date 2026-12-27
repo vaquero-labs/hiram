@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify.coverage.v1",
+  "programSha256": "475b80888837860d857bc919ef91c130e58dee85b1e7b82a94a5f80ceb98a955",
+  "contextSha256": "b7614ac5181b578746ccdb11e755cefc046e0b586b28b3c3bc4ce0e3dbfcc8ae",
+  "policyRevision": "3axis-external-v1",
+  "pins": {
+    "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "interpreterSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "rulesSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "simulatorSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "machineSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "toolLibrarySha256": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "dialect": "linuxcnc-3axis-subset-v1",
+  "requiredChecks": [
+    "syntax_state",
+    "motion_limits",
+    "tool_identity",
+    "clearance",
+    "material_gouge",
+    "report_complete"
+  ],
+  "optionalChecks": [
+    "reference_motion"
+  ],
+  "evaluatedChecks": [
+    "syntax_state",
+    "motion_limits",
+    "tool_identity",
+    "clearance",
+    "material_gouge",
+    "report_complete"
+  ],
+  "unavailableChecks": [
+    "reference_motion"
+  ],
+  "missingLimits": [],
+  "resolutionMm": 0.5,
+  "method": "swept-cylinder-aabb-v1",
+  "assumptions": [
+    "3-axis cartesian kinematics only",
+    "tool and holder modeled as concentric vertical cylinders",
+    "part and fixtures modeled as axis-aligned bounding volumes"
+  ]
+}

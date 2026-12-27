@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify-reference.v1",
+  "units": "mm",
+  "toleranceMm": 0.1,
+  "boundsMinMm": [
+    10.0,
+    10.0,
+    -1.0
+  ],
+  "boundsMaxMm": [
+    90.0,
+    70.0,
+    25.0
+  ],
+  "toolsUsed": [
+    1
+  ],
+  "feedMoves": 5,
+  "rapidMoves": 3
+}

@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hiram verify.motion.v1 summary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "programSha256",
+    "contextSha256",
+    "pins",
+    "dialect",
+    "units",
+    "workOffset",
+    "totalLines",
+    "executedBlocks",
+    "rapidMoves",
+    "feedMoves",
+    "arcMoves",
+    "toolsUsed",
+    "boundsMinMm",
+    "boundsMaxMm",
+    "maxFeedMmMin",
+    "maxSpindleRpm",
+    "referenceComparison"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "kind": {
+      "const": "verify.motion.v1"
+    },
+    "programSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "contextSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "pins": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workerSha256",
+        "interpreterSha256",
+        "rulesSha256",
+        "simulatorSha256",
+        "machineSha256",
+        "toolLibrarySha256"
+      ],
+      "properties": {
+        "workerSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "interpreterSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "rulesSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "simulatorSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "machineSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "toolLibrarySha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "dialect": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+    },
+    "units": {
+      "enum": [
+        "mm",
+        "inch"
+      ]
+    },
+    "workOffset": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16
+    },
+    "totalLines": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "executedBlocks": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rapidMoves": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "feedMoves": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "arcMoves": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "toolsUsed": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "boundsMinMm": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "boundsMaxMm": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "maxFeedMmMin": {
+      "type": "number",
+      "minimum": 0
+    },
+    "maxSpindleRpm": {
+      "type": "number",
+      "minimum": 0
+    },
+    "referenceComparison": {
+      "enum": [
+        "matched",
+        "drifted",
+        "unavailable"
+      ]
+    }
+  }
+}

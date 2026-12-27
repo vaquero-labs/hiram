@@ -1,0 +1,453 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hiram verify-context.v1 setup snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "policyRevision",
+    "dialect",
+    "units",
+    "requiredChecks",
+    "optionalChecks",
+    "operation",
+    "part",
+    "stock",
+    "wcs",
+    "machine",
+    "fixtures",
+    "tools",
+    "clearances",
+    "steps"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "kind": {
+      "const": "verify-context.v1"
+    },
+    "policyRevision": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+    },
+    "dialect": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+    },
+    "units": {
+      "enum": [
+        "mm",
+        "inch"
+      ]
+    },
+    "requiredChecks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+      }
+    },
+    "optionalChecks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+      }
+    },
+    "operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobId",
+        "opNumber",
+        "processPath",
+        "setupRef",
+        "setupRevisionId"
+      ],
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+        },
+        "opNumber": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "processPath": {
+          "const": "mfg.cnc.mill.3axis"
+        },
+        "setupRef": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+        },
+        "setupRevisionId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+        }
+      }
+    },
+    "part": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stepSha256",
+        "stepBytes",
+        "units",
+        "boundsMm"
+      ],
+      "properties": {
+        "stepSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "stepBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 67108864
+        },
+        "units": {
+          "enum": [
+            "mm",
+            "inch"
+          ]
+        },
+        "boundsMm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min",
+            "max"
+          ],
+          "properties": {
+            "min": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "max": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        }
+      }
+    },
+    "stock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "material",
+        "boundsMm"
+      ],
+      "properties": {
+        "material": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "boundsMm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min",
+            "max"
+          ],
+          "properties": {
+            "min": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "max": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        }
+      }
+    },
+    "wcs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "originMm",
+        "modelToSetup",
+        "setupToMachine"
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "G54",
+            "G55",
+            "G56",
+            "G57",
+            "G58",
+            "G59"
+          ]
+        },
+        "originMm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "modelToSetup": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 16,
+          "maxItems": 16
+        },
+        "setupToMachine": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 16,
+          "maxItems": 16
+        }
+      }
+    },
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "processPath"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "processPath": {
+          "const": "mfg.cnc.mill.3axis"
+        },
+        "travelMinMm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "travelMaxMm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "maxFeedMmMin": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "maxSpindleRpm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "homePositionMm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      }
+    },
+    "fixtures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "boundsMm"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "boundsMm": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "min",
+              "max"
+            ],
+            "properties": {
+              "min": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "max": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "name",
+          "diameterMm",
+          "fluteLengthMm",
+          "stickoutMm",
+          "holderDiameterMm",
+          "holderLengthMm"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 999
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "diameterMm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "fluteLengthMm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "stickoutMm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "holderDiameterMm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "holderLengthMm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      }
+    },
+    "clearances": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "safeRetractZMm",
+        "minFixtureClearanceMm",
+        "maxGougeMm",
+        "rapidPlungeAllowed"
+      ],
+      "properties": {
+        "safeRetractZMm": {
+          "type": "number"
+        },
+        "minFixtureClearanceMm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "maxGougeMm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rapidPlungeAllowed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sequence",
+          "name",
+          "strategy",
+          "toolNumber"
+        ],
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "strategy": {
+            "enum": [
+              "face",
+              "drill",
+              "pocket",
+              "contour",
+              "chamfer",
+              "slot"
+            ]
+          },
+          "toolNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 999
+          }
+        }
+      }
+    }
+  }
+}

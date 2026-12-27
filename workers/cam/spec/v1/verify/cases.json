@@ -1,0 +1,338 @@
+[
+  {
+    "name": "verify exact aggregate input",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"bytes\": 256",
+    "new": "\"bytes\": 67105691",
+    "valid": true
+  },
+  {
+    "name": "verify input overflow",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"bytes\": 256",
+    "new": "\"bytes\": 67105692",
+    "valid": false
+  },
+  {
+    "name": "verify zero program bytes",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"bytes\": 256",
+    "new": "\"bytes\": 0",
+    "valid": false
+  },
+  {
+    "name": "verify with reference exact aggregate",
+    "path": "workers/cam/spec/v1/verify/manifest_with_reference.json",
+    "old": "\"bytes\": 256",
+    "new": "\"bytes\": 67105423",
+    "valid": true
+  },
+  {
+    "name": "verify with reference input overflow",
+    "path": "workers/cam/spec/v1/verify/manifest_with_reference.json",
+    "old": "\"bytes\": 256",
+    "new": "\"bytes\": 67105424",
+    "valid": false
+  },
+  {
+    "name": "verify null reference rejected",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"context\": {",
+    "new": "\"reference\": null, \"context\": {",
+    "valid": false
+  },
+  {
+    "name": "verify wrong kind",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"verify.v1\"",
+    "new": "\"analyze.v1\"",
+    "valid": false
+  },
+  {
+    "name": "verify extra manifest field",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"kind\":",
+    "new": "\"extra\": 1, \"kind\":",
+    "valid": false
+  },
+  {
+    "name": "verify duplicate manifest key",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"kind\": \"verify.v1\"",
+    "new": "\"kind\": \"verify.v1\", \"kind\": \"verify.v1\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing worker pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"workerSha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing interpreter pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"interpreterSha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing rules pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"rulesSha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing simulator pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"simulatorSha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing machine pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"machineSha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing tool library pin",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "\"toolLibrarySha256\"",
+    "new": "\"unknownPin\"",
+    "valid": false
+  },
+  {
+    "name": "verify uppercase pin digest",
+    "path": "workers/cam/spec/v1/verify/manifest.json",
+    "old": "1111111111111111111111111111111111111111111111111111111111111111",
+    "new": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "valid": false
+  },
+  {
+    "name": "verify submit invalid version",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "\"v\": 1",
+    "new": "\"v\": 2",
+    "valid": false
+  },
+  {
+    "name": "verify submit duplicate version key",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "\"v\": 1",
+    "new": "\"v\": 1, \"v\": 1",
+    "valid": false
+  },
+  {
+    "name": "verify submit authority mismatch",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "verify submit extra field",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "\"key\":",
+    "new": "\"extra\": 1, \"key\":",
+    "valid": false
+  },
+  {
+    "name": "verify submit path traversal key",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "demo-verify",
+    "new": "../escape",
+    "valid": false
+  },
+  {
+    "name": "verify submit duplicate tags",
+    "path": "workers/cam/spec/v1/verify/submit.json",
+    "old": "\"key\":",
+    "new": "\"tags\": [\"a\", \"a\"], \"key\":",
+    "valid": false
+  },
+  {
+    "name": "verify output exact limit",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"bytes\": 2511",
+    "new": "\"bytes\": 134214986",
+    "valid": true
+  },
+  {
+    "name": "verify output overflow",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"bytes\": 2511",
+    "new": "\"bytes\": 134214987",
+    "valid": false
+  },
+  {
+    "name": "verify zero artifact bytes",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"bytes\": 2511",
+    "new": "\"bytes\": 0",
+    "valid": false
+  },
+  {
+    "name": "verify duplicate findings role",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"coverage\"",
+    "new": "\"findings\"",
+    "valid": false
+  },
+  {
+    "name": "verify foreign role",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"motion\"",
+    "new": "\"program\"",
+    "valid": false
+  },
+  {
+    "name": "verify missing role",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": ",\n    {\n      \"role\": \"motion\",\n      \"sha256\": \"8f532fe41a1ac901f4e71ff85180ed857c21b96bcc4c4093822fb467969d1bfe\",\n      \"bytes\": 1191\n    }",
+    "new": "",
+    "valid": false
+  },
+  {
+    "name": "verify receipt bad artifact hash",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "f185ff40881ca16750a0650fc91516a1ddda54bc70ee66b7e9a950437ddbc487",
+    "new": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "valid": false
+  },
+  {
+    "name": "verify receipt pin drift",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "2222222222222222222222222222222222222222222222222222222222222222",
+    "new": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "valid": false
+  },
+  {
+    "name": "verify receipt authority mismatch",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "shop-01",
+    "new": "shop-02",
+    "valid": false
+  },
+  {
+    "name": "verify receipt job id mismatch",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "j-verify",
+    "new": "j-other",
+    "valid": false
+  },
+  {
+    "name": "verify receipt duplicate key",
+    "path": "workers/cam/spec/v1/verify/receipt.json",
+    "old": "\"code\": \"ok\"",
+    "new": "\"code\": \"ok\", \"code\": \"ok\"",
+    "valid": false
+  },
+  {
+    "name": "verify failed receipt cannot claim artifacts",
+    "path": "workers/cam/spec/v1/verify/failed_receipt.json",
+    "old": "\"artifacts\": []",
+    "new": "\"artifacts\": [{\"role\":\"findings\",\"sha256\":\"f185ff40881ca16750a0650fc91516a1ddda54bc70ee66b7e9a950437ddbc487\",\"bytes\":2511}]",
+    "valid": false
+  },
+  {
+    "name": "verify pre-admission cancel requires null pins",
+    "path": "workers/cam/spec/v1/verify/cancelled_pre_receipt.json",
+    "old": "\"pins\": null",
+    "new": "\"pins\": {\"workerSha256\": \"1111111111111111111111111111111111111111111111111111111111111111\", \"interpreterSha256\": \"2222222222222222222222222222222222222222222222222222222222222222\", \"rulesSha256\": \"3333333333333333333333333333333333333333333333333333333333333333\", \"simulatorSha256\": \"4444444444444444444444444444444444444444444444444444444444444444\", \"machineSha256\": \"5555555555555555555555555555555555555555555555555555555555555555\", \"toolLibrarySha256\": \"6666666666666666666666666666666666666666666666666666666666666666\"}",
+    "valid": false
+  },
+  {
+    "name": "verify findings pass valid",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "\"verdict\": \"pass\"",
+    "new": "\"verdict\": \"pass\" ",
+    "valid": true
+  },
+  {
+    "name": "verify findings fail valid",
+    "path": "workers/cam/spec/v1/verify/findings_fail.json",
+    "old": "\"verdict\": \"fail\"",
+    "new": "\"verdict\": \"fail\" ",
+    "valid": true
+  },
+  {
+    "name": "verify findings unknown valid",
+    "path": "workers/cam/spec/v1/verify/findings_unknown.json",
+    "old": "\"verdict\": \"unknown\"",
+    "new": "\"verdict\": \"unknown\" ",
+    "valid": true
+  },
+  {
+    "name": "verify findings substituted NC digest",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "475b80888837860d857bc919ef91c130e58dee85b1e7b82a94a5f80ceb98a955",
+    "new": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "valid": false
+  },
+  {
+    "name": "verify findings substituted context digest",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "b7614ac5181b578746ccdb11e755cefc046e0b586b28b3c3bc4ce0e3dbfcc8ae",
+    "new": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "valid": false
+  },
+  {
+    "name": "verify findings fail verdict disguised as pass",
+    "path": "workers/cam/spec/v1/verify/findings_fail.json",
+    "old": "\"verdict\": \"fail\"",
+    "new": "\"verdict\": \"pass\"",
+    "valid": false
+  },
+  {
+    "name": "verify findings unknown verdict disguised as pass",
+    "path": "workers/cam/spec/v1/verify/findings_unknown.json",
+    "old": "\"verdict\": \"unknown\"",
+    "new": "\"verdict\": \"pass\"",
+    "valid": false
+  },
+  {
+    "name": "verify findings invalid verdict value",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "\"verdict\": \"pass\"",
+    "new": "\"verdict\": \"warn\"",
+    "valid": false
+  },
+  {
+    "name": "verify findings duplicate check id",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "\"id\": \"motion_limits\"",
+    "new": "\"id\": \"syntax_state\"",
+    "valid": false
+  },
+  {
+    "name": "verify findings missing required check",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "\"id\": \"clearance\"",
+    "new": "\"id\": \"extra_nonreq\"",
+    "valid": false
+  },
+  {
+    "name": "verify findings duplicate json key",
+    "path": "workers/cam/spec/v1/verify/findings_pass.json",
+    "old": "\"verdict\": \"pass\"",
+    "new": "\"verdict\": \"fail\", \"verdict\": \"pass\"",
+    "valid": false
+  },
+  {
+    "name": "verify context path injection rejected",
+    "path": "workers/cam/spec/v1/verify/context.json",
+    "old": "\"setup_a\"",
+    "new": "\"../etc/passwd\"",
+    "valid": false
+  },
+  {
+    "name": "verify context mirrored transform rejected",
+    "path": "workers/cam/spec/v1/verify/context.json",
+    "old": "      1.0,\n      0.0,\n      0.0,\n      0.0,\n      0.0,\n      1.0,",
+    "new": "      -1.0,\n      0.0,\n      0.0,\n      0.0,\n      0.0,\n      1.0,",
+    "valid": false
+  }
+]

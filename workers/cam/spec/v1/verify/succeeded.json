@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "call-2",
+  "ok": true,
+  "body": {
+    "authority": "shop-01",
+    "key": "demo-verify",
+    "jobId": "j-verify",
+    "manifestSha256": "5614a839c17cae5a55b1f1272004b1ca5d8c884d7245716c2077b97228ca27b1",
+    "state": "succeeded",
+    "execution": 1,
+    "code": "ok",
+    "receiptSha256": "5a52cb431a47475a75888dc7ec9b897c8af5dae2c30da16cab715870e087ca54",
+    "revision": 3,
+    "availability": "retained"
+  }
+}

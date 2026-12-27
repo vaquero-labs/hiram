@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify.findings.v1",
+  "programSha256": "475b80888837860d857bc919ef91c130e58dee85b1e7b82a94a5f80ceb98a955",
+  "contextSha256": "b7614ac5181b578746ccdb11e755cefc046e0b586b28b3c3bc4ce0e3dbfcc8ae",
+  "policyRevision": "3axis-external-v1",
+  "pins": {
+    "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "interpreterSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "rulesSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "simulatorSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "machineSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "toolLibrarySha256": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "verdict": "unknown",
+  "checks": [
+    {
+      "id": "syntax_state",
+      "status": "pass",
+      "required": true,
+      "lineStart": 1,
+      "lineEnd": 17,
+      "reason": "all blocks parsed in linuxcnc-3axis-subset-v1 with explicit modal state"
+    },
+    {
+      "id": "motion_limits",
+      "status": "unknown",
+      "required": true,
+      "lineStart": 7,
+      "lineEnd": 14,
+      "reason": "machine travel limits missing from setup context"
+    },
+    {
+      "id": "tool_identity",
+      "status": "pass",
+      "required": true,
+      "lineStart": 5,
+      "lineEnd": 5,
+      "measured": 1.0,
+      "limit": 1.0,
+      "units": "tool",
+      "reason": "tool T1 matches setup tool library"
+    },
+    {
+      "id": "clearance",
+      "status": "pass",
+      "required": true,
+      "lineStart": 7,
+      "lineEnd": 14,
+      "measured": 10.0,
+      "limit": 2.0,
+      "units": "mm",
+      "reason": "tool and holder clear all fixtures and safe retract satisfied"
+    },
+    {
+      "id": "material_gouge",
+      "status": "pass",
+      "required": true,
+      "lineStart": 9,
+      "lineEnd": 13,
+      "measured": 0.0,
+      "limit": 0.05,
+      "units": "mm",
+      "reason": "no part gouge or unmodeled rapid plunge detected"
+    },
+    {
+      "id": "report_complete",
+      "status": "pass",
+      "required": true,
+      "reason": "all required checks evaluated against bound program and context"
+    },
+    {
+      "id": "reference_motion",
+      "status": "unknown",
+      "required": false,
+      "reason": "optional reference motion unavailable for external import"
+    }
+  ]
+}

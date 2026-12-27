@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify.motion.v1",
+  "programSha256": "475b80888837860d857bc919ef91c130e58dee85b1e7b82a94a5f80ceb98a955",
+  "contextSha256": "b7614ac5181b578746ccdb11e755cefc046e0b586b28b3c3bc4ce0e3dbfcc8ae",
+  "pins": {
+    "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "interpreterSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "rulesSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "simulatorSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "machineSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "toolLibrarySha256": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "dialect": "linuxcnc-3axis-subset-v1",
+  "units": "mm",
+  "workOffset": "G54",
+  "totalLines": 17,
+  "executedBlocks": 13,
+  "rapidMoves": 3,
+  "feedMoves": 5,
+  "arcMoves": 0,
+  "toolsUsed": [
+    1
+  ],
+  "boundsMinMm": [
+    10.0,
+    10.0,
+    -1.0
+  ],
+  "boundsMaxMm": [
+    90.0,
+    70.0,
+    25.0
+  ],
+  "maxFeedMmMin": 600.0,
+  "maxSpindleRpm": 6000.0,
+  "referenceComparison": "unavailable"
+}

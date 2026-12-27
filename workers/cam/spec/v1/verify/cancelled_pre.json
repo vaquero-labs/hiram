@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "call-4",
+  "ok": true,
+  "body": {
+    "authority": "shop-01",
+    "key": "demo-verify-cancel",
+    "jobId": "j-verify-cancel",
+    "manifestSha256": "5614a839c17cae5a55b1f1272004b1ca5d8c884d7245716c2077b97228ca27b1",
+    "state": "cancelled",
+    "execution": 0,
+    "code": "cancelled",
+    "receiptSha256": "4ea12c1df8c2a876573f16c5cfb1a54233ffef24b8f112e14fe886db8cf5027c",
+    "revision": 1,
+    "availability": "retained"
+  }
+}
