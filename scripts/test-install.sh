@@ -10,7 +10,7 @@ mkdir -p "$HOME/bin" "$HOME/.local/bin"
 export PATH="$HOME/bin:$PATH"
 
 pin=$(shasum -a 256 < scripts/install-beta.sh)
-for doc in README.md docs/releases/v0.0.1-beta.md; do
+for doc in README.md docs/releases/v0.0.2-beta.md; do
     grep -Fq "'${pin%% *}  install.sh' | shasum -a 256 -c - &&" "$doc" || {
         echo "Installer checksum missing or stale in $doc" >&2
         exit 1

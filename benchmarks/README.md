@@ -3,7 +3,7 @@
 ## Abstract
 
 How long does it take a local client to submit a manufacturing job and
-acknowledge verified results? With the [published beta](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta), we measured 48 FDM slices, 48 STEP analyses
+acknowledge verified results? With the [v0.0.1-beta release](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta), we measured 48 FDM slices, 48 STEP analyses
 and a concurrent batch of 24 of each. The FDM service ran OrcaSlicer 2.5.3.
 The CAM preview used Open CASCADE Technology (OCCT) 8.0.1 for solid
 measurements, face adjacency and a mapped 3D preview. Each service had one

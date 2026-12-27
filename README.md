@@ -10,7 +10,7 @@
 
 ## Quick start
 
-**Published beta · macOS on Apple silicon**. Paste this block to install and check the CLI. If you use OrcaWorker, [migrate the stopped worker](docs/migration.md) first.
+**v0.0.2-beta · macOS on Apple silicon**. Paste this block to install and check the CLI. If you use OrcaWorker, [migrate the stopped worker](docs/migration.md) first.
 
 ```sh
 setup=$(curl -qfsS https://hiram.sh/install.sh) &&
@@ -19,22 +19,24 @@ export PATH="$HOME/.local/bin:$PATH" &&
 hiram --version
 ```
 
-Expect `hiram 0.0.1-beta`. The [installer](https://hiram.sh/install.sh) verifies the 1.09 MiB download and 8.26 MiB executable. The export puts `~/.local/bin` on PATH for this shell. No startup files change.
+Expect `hiram 0.0.2-beta`. The [installer](https://hiram.sh/install.sh) verifies the 321.15 MiB download and 364.36 MiB executable. The export puts `~/.local/bin` on PATH for this shell. No startup files change.
 
-The published beta downloads each engine separately. [Build from source](#build-from-source) for the single executable with native STEP analysis and NC verification.
+One executable includes the STEP kernel, NC verifier and OrcaSlicer. No separate Python install is needed. The slicer bundles its own Python library.
+
+Already have Hiram? The installer leaves existing commands in place. [Install side by side](https://hiram.sh/docs#installer-options) to try this version without replacing your current CLI. Stop workers and drain queued jobs before changing the executable or its pins.
 
 <details>
-<summary>Verify the installer first or pin v0.0.1-beta</summary>
+<summary>Verify the installer first or pin v0.0.2-beta</summary>
 
-[Inspect the script](https://hiram.sh/0.0.1-beta/r2/install.sh). To check its SHA-256 before running it, use this instead in an empty directory with curl 7.83+.
+[Inspect the script](https://hiram.sh/0.0.2-beta/install.sh). To check its SHA-256 before running it, use this instead in an empty directory with curl 7.83+.
 
 ```sh
-curl -qfsSO --no-clobber https://hiram.sh/0.0.1-beta/r2/install.sh &&
-echo '0034496f62d5100020cdb61e45c0ae931dca3e962b96b38b9aad9379ec4cc0e8  install.sh' | shasum -a 256 -c - &&
+curl -qfsSO --no-clobber https://hiram.sh/0.0.2-beta/install.sh &&
+echo 'a6050218bdd541013bb6c8c32c7ec6f255572273c73076d7ba8f53692cbf5433  install.sh' | shasum -a 256 -c - &&
 sh ./install.sh
 ```
 
-[Download the binary and checksums directly](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.1-beta).
+[Download the binary and checksums directly](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.2-beta).
 
 </details>
 
@@ -42,25 +44,26 @@ For CI, set an absolute `HIRAM_INSTALL_DIR` and use `--quiet`. See [installer op
 
 The beta has an ad hoc signature and no Apple notarization. If macOS blocks it, keep security checks on and [build from source](#build-from-source).
 
-### Try a beta demo
-
-Choose one. Hiram checks each engine download and stores it in `~/.hiram`.
+### Try a local job
 
 ```sh
-# Slice a 3MF plate into result/
-hiram orca install --engine-only && hiram orca demo
+# Inspect the NIST FTC 09 plate. The preview and metrics go to cam-result/.
+hiram cam demo
 
-# Inspect a NIST plate and open cam-result/preview.glb in a 3D viewer
-hiram cam install && hiram cam demo
+# Check the NC verifier and print its machine, tool and interpreter pins.
+hiram cam verify doctor
+
+# Unpack the embedded slicer once, then slice a sample into result/.
+hiram orca install --engine-only && hiram orca demo
 ```
 
-Use `--out NEW_DIR` to repeat a demo.
+All three commands work offline after installation. Use `--out NEW_DIR` to repeat a demo. See the [release files and checks](https://github.com/vaquero-labs/hiram/releases/tag/v0.0.2-beta).
 
 ## Build from source
 
 Install [rustup](https://rustup.rs/), CMake, Ninja, Make, a C++17 compiler and the [native system libraries](workers/orca/README.md#get-started). The first build compiles the [vendored OCCT sources](workers/cam/native/README.md). Rust uses the locked local crate sources. Supply the pinned Orca image with `IMAGE=/absolute/path` for a fully offline build with the toolchain installed. Otherwise Make checks the local image cache and Downloads before fetching it.
 
-From a fresh directory, install the native CLI and analyze the NIST FTC 09 plate in one go. The installer leaves existing unrelated commands alone. If the beta already occupies `~/.local/bin/hiram`, use the standalone build below.
+From a fresh directory, install the native CLI and analyze the NIST FTC 09 plate in one go. The installer leaves existing unrelated commands alone. If a download already occupies `~/.local/bin/hiram`, use the standalone build below.
 
 ```sh
 git clone https://github.com/vaquero-labs/hiram.git &&
@@ -95,7 +98,7 @@ Each profile has its own process and journal. The OS schedules worker threads an
 
 [Full size, light](docs/stack.png) · [Full size, dark](docs/stack-dark.png) · [Offline diagram](docs/stack.html)
 
-## Published beta benchmarks
+## v0.0.1-beta benchmarks
 
 <!-- benchmark -->
 [![Jobs per minute — FDM slicing 45.14, CAM analysis 32.96, Mixed 50/50 41.61](benchmarks/performance.svg)](benchmarks/README.md)
