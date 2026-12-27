@@ -36,7 +36,7 @@ def verify(args, work):
         return subprocess.check_output([exe, *cmd], cwd=work, env=env, timeout=1000, text=True)
 
     version = call("--version").strip()
-    require(version == "hiram 0.0.1-beta", version)
+    require(version == "hiram 0.0.2-beta", version)
     for name in ("orca", "cam"):
         require(call(name, "--version").strip() == version.replace("hiram", "hiram-"+name), name)
     require("Mixed" in call("perf"), "benchmark missing")
