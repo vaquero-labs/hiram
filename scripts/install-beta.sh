@@ -1,13 +1,12 @@
 #!/bin/sh
 # Hiram v0.0.1-beta. Installs only the CLI. No sudo, profile edits or engine downloads.
-# A separate shell keeps options, traps, variables and failures out of the caller.
-if /bin/sh -eu -s -- <<'HIRAM_INSTALL'
-install_hiram() {
+(
+    set -eu
     umask 077
-    user_path=${PATH:-}
+    user_path=${PATH-}
     PATH=/usr/bin:/bin
     export PATH
-    [ "$(uname -sm)" = "Darwin arm64" ] || {
+    [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || {
         echo 'This beta requires macOS on Apple silicon. See https://hiram.sh/docs' >&2
         exit 1
     }
@@ -29,7 +28,7 @@ install_hiram() {
     else
         mkdir -p "$bin"
         stage=$(mktemp -d "$bin/.hiram.XXXXXXXX")
-        trap 'rm -rf "$stage"' EXIT
+        trap 'rm -rf "$stage"' 0
         trap 'exit 1' HUP INT TERM
         curl -q --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 20 --max-time 180 \
             -fsSL "$url" -o "$stage/cli.gz"
@@ -40,33 +39,14 @@ install_hiram() {
         codesign --verify --strict "$stage/cli"
         ln "$stage/cli" "$dest"
     fi
-    # For pipe installs, reuse an existing, user-owned personal bin on PATH.
+    "$dest" --version
+    printf 'Installed at %s\n' "$dest"
     case ":$user_path:" in
         *":$bin:"*) ;;
-        *":$HOME/bin:"*)
-            if [ -d "$HOME/bin" ] && [ -O "$HOME/bin" ] && [ -w "$HOME/bin" ] &&
-               [ ! -L "$HOME/bin" ] && [ ! -e "$HOME/bin/hiram" ] && [ ! -L "$HOME/bin/hiram" ]; then
-                ln -s "$dest" "$HOME/bin/hiram"
-            fi
-            ;;
-    esac
-    "$dest" --version
-    echo "Installed at $dest"
-    echo 'Next, choose an engine at https://hiram.sh/docs'
-}
-install_hiram
-HIRAM_INSTALL
-then
-    case ":${PATH:-}:" in
-        *":$HOME/.local/bin:"*) ;;
         *)
-            export PATH="$HOME/.local/bin${PATH:+:$PATH}"
-            if [ -z "${ZSH_EVAL_CONTEXT:-}" ] && [ -z "${BASH_SOURCE:-}" ] && [ ! -x "$HOME/bin/hiram" ]; then
-                echo 'In the parent shell, run ~/.local/bin/hiram or add ~/.local/bin to PATH.'
-            fi
+            echo 'Run "$HOME/.local/bin/hiram" directly or use this in your current shell:'
+            echo 'export PATH="$HOME/.local/bin:$PATH"'
             ;;
     esac
-else
-    # A failed install must not exit an interactive shell or change PATH.
-    false
-fi
+    echo 'Next, choose an engine at https://hiram.sh/docs'
+)

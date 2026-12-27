@@ -17,6 +17,7 @@ setup-cam: build-cam
 	HIRAM_CAM_PYTHON="$(CAM_ENV)" HIRAM_HOME="$(CURDIR)/.hiram" target/release/hiram-cam doctor
 
 check:
+	sh scripts/test-install.sh
 	cargo test --workspace --locked
 	go -C workers/orca/gateway test -count=1 ./...
 	python3 -B benchmarks/report.py --check

@@ -7,16 +7,20 @@ See the [v1 wire contract](spec/v1/README.md) and [migration guide](../../docs/m
 
 ## Get started
 
-In zsh, the [source installer](../../install.sh) builds Hiram Orca from source and sets up OrcaSlicer 2.5.3.
-You'll need [rustup](https://rustup.rs/) with the [pinned toolchain](../../rust-toolchain.toml), `curl` and `tar`.
+The [POSIX shell installer](../../install.sh) builds Hiram from your checkout and sets up OrcaSlicer 2.5.3.
+You'll need [rustup](https://rustup.rs/) with the [pinned toolchain](../../rust-toolchain.toml), Git and `curl`.
 
 - **macOS** — Install the Xcode Command Line Tools with `xcode-select --install`.
 - **Linux** — Install a C compiler, the SQLite 3.38+, libarchive and OpenSSL development packages, and the [slicer libraries](Dockerfile).
 
 ```sh
-source <(curl -fsSL https://raw.githubusercontent.com/vaquero-labs/hiram/main/install.sh)
-~/.local/bin/hiram-orca demo
+git clone https://github.com/vaquero-labs/hiram.git
+cd hiram
+sh ./install.sh
+"$HOME/.local/bin/hiram-orca" demo
 ```
+
+For a trusted source archive, use `sh ./install.sh --archive SOURCE.tar.gz`. Both paths create `hiram` and `hiram-orca` links in `~/.local/bin` and leave your shell configuration alone. See the [quick start](../../README.md#quick-start) for the optional `PATH` export.
 
 The demo slices a bundled part and writes `candidate.gcode.3mf`, `report.json` and `manifest.json` to `result/`.
 Run it again with `~/.local/bin/hiram-orca demo --out result-2` or start the [queue](#api-v1) with `~/.local/bin/hiram-orca serve`.
