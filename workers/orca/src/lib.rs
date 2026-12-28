@@ -3,8 +3,10 @@
 
 #[forbid(unsafe_code)]
 pub mod archive;
+pub mod bgcode;
 #[forbid(unsafe_code)]
 pub mod inspect;
+pub mod ornl;
 pub mod platform;
 #[forbid(unsafe_code)]
 pub mod profiles;
