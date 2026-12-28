@@ -48,9 +48,10 @@ fn write_output(role: &str, bytes: &[u8]) -> Result<()> {
 mod native;
 
 use native::{
-    AnalysisV2, BindingStatus, BoreClassification, BoreEndCondition, DensitySpec, EdgeSense,
-    MaterialSide, RejectedCylinderReason, analyze_v2_bytes, analyze_v2_file, bridge_compiler_flags,
-    compare_canonical_results, compute_mass_properties, separate_result_and_telemetry,
+    AnalysisV2, BindingStatus, BoreClassification, BoreEndCondition, CorrespondenceClass,
+    CorrespondencePolicy, DensitySpec, EdgeSense, MaterialSide, RejectedCylinderReason,
+    analyze_v2_bytes, analyze_v2_file, bridge_compiler_flags, compare_canonical_results,
+    compute_mass_properties, correspond_v1, separate_result_and_telemetry,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -576,4 +577,495 @@ fn invalid_and_corrupted_step_inputs_fail_closed() {
     );
     assert_ne!(valid_foot, box_src);
     assert_eq!(analyze_v2_bytes(valid_foot.as_bytes()).unwrap_err(), "analysis_failed");
+}
+
+#[test]
+fn labels_json_matches_all_six_frozen_step_fixtures_and_pmi_controls() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let labels_path = repo_root.join("docs/forward-deployed/labels.json");
+    let labels: Value = serde_json::from_slice(&std::fs::read(&labels_path).unwrap()).unwrap();
+    assert_eq!(labels["schemaVersion"], 1);
+    assert_eq!(labels["kind"], "geometry.labels.v1");
+    assert_eq!(labels["ap242Edition4Status"], "unpopulated_separate_corpus_required");
+
+    let fixtures = labels["fixtures"].as_array().unwrap();
+    assert_eq!(fixtures.len(), 6, "labels.json must freeze all 6 STEP fixtures");
+
+    for fx in fixtures {
+        let id = fx["id"].as_str().unwrap();
+        let rel = fx["path"].as_str().unwrap();
+        let full_path = repo_root.join(rel);
+        let raw_bytes = std::fs::read(&full_path).unwrap();
+        assert_eq!(raw_bytes.len() as u64, fx["bytes"].as_u64().unwrap(), "{id} byte length");
+        assert_eq!(sha256(&raw_bytes), fx["sha256"].as_str().unwrap(), "{id} sha256");
+
+        let v2 = analyze_v2_file(&full_path).unwrap();
+        assert_eq!(v2.step_sha256, fx["sha256"].as_str().unwrap(), "{id} analysis sha");
+        assert_eq!(v2.source_unit, fx["sourceUnit"].as_str().unwrap(), "{id} unit");
+
+        let m = &fx["metrics"];
+        assert!(
+            (v2.summary.volume_mm3 / m["volumeMm3"].as_f64().unwrap() - 1.0).abs() < 1e-8,
+            "{id} volume"
+        );
+        assert!(
+            (v2.summary.area_mm2 / m["areaMm2"].as_f64().unwrap() - 1.0).abs() < 1e-8,
+            "{id} area"
+        );
+        if let Some(c) = m["centroidMm"].as_array() {
+            for i in 0..3 {
+                approx(v2.summary.centroid_mm[i], c[i].as_f64().unwrap(), 1e-6, &format!("{id} centroid[{i}]"));
+            }
+        }
+        for i in 0..6 {
+            approx(
+                v2.summary.bounds_mm[i],
+                m["boundsMm"][i].as_f64().unwrap(),
+                1e-5,
+                &format!("{id} bounds[{i}]"),
+            );
+        }
+        assert_eq!(v2.summary.prototype_count as u64, m["prototypeCount"].as_u64().unwrap(), "{id} protos");
+        assert_eq!(v2.summary.occurrence_count as u64, m["occurrenceCount"].as_u64().unwrap(), "{id} occs");
+        assert_eq!(v2.summary.face_count as u64, m["faceCount"].as_u64().unwrap(), "{id} faces");
+        assert_eq!(v2.summary.edge_count as u64, m["edgeCount"].as_u64().unwrap(), "{id} edges");
+        assert_eq!(v2.summary.all_solids_valid, m["allSolidsValid"].as_bool().unwrap(), "{id} valid");
+        assert_eq!(v2.summary.open_shell_count as u64, m["openShellCount"].as_u64().unwrap(), "{id} open shells");
+        assert_eq!(
+            v2.summary.has_mirrored_occurrences,
+            m["hasMirroredOccurrences"].as_bool().unwrap(),
+            "{id} mirrored"
+        );
+        let seam_edges = v2.aag.edges.iter().filter(|e| e.sense == EdgeSense::Seam).count() as u64;
+        assert_eq!(seam_edges, m["seamEdges"].as_u64().unwrap(), "{id} seam edges");
+        let inner_faces = v2
+            .aag
+            .faces
+            .iter()
+            .filter(|f| f.loops.iter().any(|l| !l.is_outer))
+            .count() as u64;
+        assert_eq!(inner_faces, m["innerLoopFaces"].as_u64().unwrap(), "{id} inner loop faces");
+
+        // Verify frozen bore / boss / fillet / slot / split / symmetry-orbit feature labels.
+        let feat = &fx["features"];
+        let total_cyls = v2.aag.faces.iter().filter(|f| f.surface == "Cylinder").count() as u64;
+        assert_eq!(total_cyls, feat["totalCylinders"].as_u64().unwrap(), "{id} total cylinders");
+        assert_eq!(v2.bores.recognized.len() as u64, feat["recognizedBores"].as_u64().unwrap(), "{id} bores");
+        assert_eq!(
+            v2.bores.recognized.iter().filter(|b| b.classification == BoreClassification::FullBore).count() as u64,
+            feat["fullBores"].as_u64().unwrap(),
+            "{id} full bores"
+        );
+        assert_eq!(
+            v2.bores.recognized.iter().filter(|b| b.is_split).count() as u64,
+            feat["splitBores"].as_u64().unwrap(),
+            "{id} split bores"
+        );
+        assert_eq!(
+            v2.bores
+                .recognized
+                .iter()
+                .filter(|b| b.classification == BoreClassification::InterruptedBore)
+                .count() as u64,
+            feat["interruptedBores"].as_u64().unwrap(),
+            "{id} interrupted bores"
+        );
+        assert_eq!(
+            v2.bores.recognized.iter().filter(|b| b.end_condition == BoreEndCondition::Through).count() as u64,
+            feat["throughBores"].as_u64().unwrap(),
+            "{id} through bores"
+        );
+        assert_eq!(
+            v2.bores.recognized.iter().filter(|b| b.end_condition == BoreEndCondition::Blind).count() as u64,
+            feat["blindBores"].as_u64().unwrap(),
+            "{id} blind bores"
+        );
+        assert_eq!(
+            v2.bores.recognized.iter().filter(|b| b.end_condition == BoreEndCondition::Stepped).count() as u64,
+            feat["steppedBores"].as_u64().unwrap(),
+            "{id} stepped bores"
+        );
+        assert_eq!(
+            v2.bores.coaxial_groups.len() as u64,
+            feat["coaxialGroups"].as_u64().unwrap(),
+            "{id} coaxial groups"
+        );
+        let ext_f: u64 = v2
+            .bores
+            .rejected
+            .iter()
+            .filter(|r| r.reason == RejectedCylinderReason::ExternalBossOrRound)
+            .map(|r| r.face_ids.len() as u64)
+            .sum();
+        let fil_f: u64 = v2
+            .bores
+            .rejected
+            .iter()
+            .filter(|r| r.reason == RejectedCylinderReason::FilletOrBlend)
+            .map(|r| r.face_ids.len() as u64)
+            .sum();
+        let arc_f: u64 = v2
+            .bores
+            .rejected
+            .iter()
+            .filter(|r| r.reason == RejectedCylinderReason::OpenArcOrSlotEnd)
+            .map(|r| r.face_ids.len() as u64)
+            .sum();
+        assert_eq!(ext_f, feat["rejectedExternalBossFaces"].as_u64().unwrap(), "{id} ext bosses");
+        assert_eq!(fil_f, feat["rejectedFilletFaces"].as_u64().unwrap(), "{id} fillets");
+        assert_eq!(arc_f, feat["rejectedOpenArcFaces"].as_u64().unwrap(), "{id} open arcs");
+
+        // Cross-check self-correspondence orbit split against labels.json.
+        let self_corr = correspond_v1(&v2, &v2, &CorrespondencePolicy::default()).unwrap();
+        assert_eq!(
+            self_corr.bore_summary.exact_match as u64,
+            feat["uniqueOrbitBores"].as_u64().unwrap(),
+            "{id} unique-orbit bores"
+        );
+        assert_eq!(
+            self_corr.bore_summary.symmetry_ambiguous as u64,
+            feat["symmetricOrbitBores"].as_u64().unwrap(),
+            "{id} symmetric-orbit bores"
+        );
+
+        // Verify frozen PMI counts and CTC 03 datum relations + datum systems.
+        let pmi = &fx["pmi"];
+        assert_eq!(v2.pmi.counts.dimensions as u64, pmi["dimensions"].as_u64().unwrap(), "{id} dims");
+        assert_eq!(
+            v2.pmi.counts.geometric_tolerances as u64,
+            pmi["geometricTolerances"].as_u64().unwrap(),
+            "{id} tols"
+        );
+        assert_eq!(v2.pmi.counts.datum_labels as u64, pmi["datumLabels"].as_u64().unwrap(), "{id} datum labels");
+        assert_eq!(
+            v2.pmi.counts.datums_reached_from_tolerances as u64,
+            pmi["datumsReachedFromTolerances"].as_u64().unwrap(),
+            "{id} datums from tols"
+        );
+        assert_eq!(
+            v2.pmi.counts.datums_reached_from_shapes as u64,
+            pmi["datumsReachedFromShapes"].as_u64().unwrap(),
+            "{id} datums from shapes"
+        );
+        assert_eq!(
+            v2.pmi.counts.unique_step_datums as u64,
+            pmi["uniqueStepDatums"].as_u64().unwrap(),
+            "{id} unique step datums"
+        );
+        assert_eq!(v2.pmi.counts.datum_systems as u64, pmi["datumSystems"].as_u64().unwrap(), "{id} datum systems");
+
+        if let Some(exp_datums) = pmi["datums"].as_array() {
+            assert_eq!(v2.pmi.datum_definitions.len(), exp_datums.len());
+            for exp_d in exp_datums {
+                let letter = exp_d["identification"].as_str().unwrap();
+                let actual = v2
+                    .pmi
+                    .datum_definitions
+                    .iter()
+                    .find(|d| d.identification == letter)
+                    .unwrap();
+                assert_eq!(actual.step_entity_id as u64, exp_d["stepEntityId"].as_u64().unwrap(), "{letter} eid");
+                assert_eq!(actual.resolution_path, exp_d["resolutionPath"].as_str().unwrap(), "{letter} path");
+                assert_eq!(
+                    actual.resolved_face_ids.len() as u64,
+                    exp_d["resolvedFaceCount"].as_u64().unwrap(),
+                    "{letter} face count"
+                );
+                let exp_items: Vec<u32> = exp_d["itemEntityIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32)
+                    .collect();
+                assert_eq!(actual.item_entity_ids, exp_items, "{letter} item entities");
+                assert_eq!(actual.binding_status, BindingStatus::Semantic);
+            }
+        }
+        if let Some(exp_ds) = pmi["datumSystemsExpected"].as_array() {
+            assert_eq!(v2.pmi.datum_systems.len(), exp_ds.len());
+            for eds in exp_ds {
+                let sid = eds["stepEntityId"].as_u64().unwrap() as u32;
+                let actual = v2.pmi.datum_systems.iter().find(|s| s.step_entity_id == sid).unwrap();
+                let exp_comps = eds["compartments"].as_array().unwrap();
+                assert_eq!(actual.compartments.len(), exp_comps.len(), "ds #{sid} len");
+                for (ac, ec) in actual.compartments.iter().zip(exp_comps) {
+                    assert_eq!(ac.datum_id, ec["datumId"].as_str().unwrap(), "ds #{sid} datum");
+                    let emods: Vec<String> = ec["modifiers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.as_str().unwrap().to_owned())
+                        .collect();
+                    assert_eq!(ac.modifiers, emods, "ds #{sid} mods");
+                }
+            }
+        }
+    }
+}
+
+fn assert_fail_closed_invariants(c: &native::CorrespondenceV1) {
+    for f in &c.faces {
+        let should_auto = f.classification == CorrespondenceClass::ExactMatch
+            && f.cardinality_old == 1
+            && f.cardinality_new == 1
+            && f.automorphism_orbit_size == 1
+            && !f.mirror_flipped;
+        assert_eq!(f.auto_inherit_allowed, should_auto, "face auto_inherit invariant: {f:?}");
+        assert_eq!(f.requires_confirmation, !should_auto, "face confirm invariant: {f:?}");
+    }
+    for b in &c.bores {
+        let should_auto = b.classification == CorrespondenceClass::ExactMatch
+            && b.cardinality_old == 1
+            && b.cardinality_new == 1
+            && b.automorphism_orbit_size == 1
+            && !b.mirror_flipped;
+        assert_eq!(b.auto_inherit_allowed, should_auto, "bore auto_inherit invariant: {b:?}");
+        assert_eq!(b.requires_confirmation, !should_auto, "bore confirm invariant: {b:?}");
+    }
+}
+
+#[test]
+fn correspond_v1_covers_all_seven_classes_and_enforces_fail_closed_confirmation() {
+    let policy = CorrespondencePolicy::default();
+
+    // Invalid policy must fail closed.
+    let bad_policy = CorrespondencePolicy { pos_tol_mm: 0.0, ..policy.clone() };
+    let ftc09 = analyze_v2_file(&fixture_path("examples/fixtures/nist_ftc_09_asme1_rd.stp")).unwrap();
+    assert_eq!(correspond_v1(&ftc09, &ftc09, &bad_policy).unwrap_err(), "bad_request");
+
+    // 1. ExactMatch (orbit == 1) vs SymmetryAmbiguous (symmetric multi-bore pattern, orbit > 1) on FTC 09.
+    let self_ftc09 = correspond_v1(&ftc09, &ftc09, &policy).unwrap();
+    assert_eq!(self_ftc09.kind, "correspond.v1");
+    assert_fail_closed_invariants(&self_ftc09);
+    assert_eq!(self_ftc09.bore_summary.exact_match, 2, "keyed bore + unique R=9.525 bore are orbit=1 ExactMatch");
+    assert_eq!(self_ftc09.bore_summary.symmetry_ambiguous, 28, "28 patterned bores fail-closed SymmetryAmbiguous");
+    assert!(self_ftc09.requires_confirmation, "part with symmetric patterns must require confirmation");
+    assert!(self_ftc09.bores.iter().filter(|b| b.classification == CorrespondenceClass::ExactMatch).all(|b| b.auto_inherit_allowed && b.automorphism_orbit_size == 1));
+    assert!(self_ftc09.bores.iter().filter(|b| b.classification == CorrespondenceClass::SymmetryAmbiguous).all(|b| b.requires_confirmation && !b.auto_inherit_allowed && b.automorphism_orbit_size > 1));
+
+    // Full permutation invariance: reversing faces, bores, and occurrences in new_rev must yield
+    // identical face_summary, bore_summary, and sorted correspondence records.
+    let mut ftc09_perm = ftc09.clone();
+    ftc09_perm.aag.faces.reverse();
+    ftc09_perm.bores.recognized.reverse();
+    ftc09_perm.occurrences.reverse();
+    let perm_corr = correspond_v1(&ftc09, &ftc09_perm, &policy).unwrap();
+    assert_fail_closed_invariants(&perm_corr);
+    assert_eq!(perm_corr.face_summary, self_ftc09.face_summary);
+    assert_eq!(perm_corr.bore_summary, self_ftc09.bore_summary);
+    assert_eq!(perm_corr.faces, self_ftc09.faces);
+    assert_eq!(perm_corr.bores, self_ftc09.bores);
+
+    // Antiparallel axis canonicalization flip (negated axis_direction + inverted z_span_mm)
+    // must still match cleanly as ExactMatch for an orbit=1 bore.
+    let unique_bore_idx_flip = ftc09
+        .bores
+        .recognized
+        .iter()
+        .position(|b| (b.radius_mm - 9.525).abs() < 0.01)
+        .unwrap();
+    let mut ftc09_antiparallel = ftc09.clone();
+    {
+        let b = &mut ftc09_antiparallel.bores.recognized[unique_bore_idx_flip];
+        b.axis_direction = [-b.axis_direction[0], -b.axis_direction[1], -b.axis_direction[2]];
+        b.z_span_mm = [-b.z_span_mm[1], -b.z_span_mm[0]];
+    }
+    let anti_corr = correspond_v1(&ftc09, &ftc09_antiparallel, &policy).unwrap();
+    assert_fail_closed_invariants(&anti_corr);
+    assert_eq!(anti_corr.bore_summary, self_ftc09.bore_summary);
+
+    // N-to-1 exact collision (two old bores coincident with one new bore) must form ONE
+    // SymmetryAmbiguous component with cardinality=(2, 1), never leaving the second as Deleted.
+    let mut ftc09_dup_old = ftc09.clone();
+    let mut dup_bore = ftc09.bores.recognized[unique_bore_idx_flip].clone();
+    dup_bore.id = 9999;
+    ftc09_dup_old.bores.recognized.push(dup_bore);
+    let n_to_1_corr = correspond_v1(&ftc09_dup_old, &ftc09, &policy).unwrap();
+    assert_fail_closed_invariants(&n_to_1_corr);
+    assert_eq!(n_to_1_corr.bore_summary.deleted, 0);
+    let collision_rec = n_to_1_corr
+        .bores
+        .iter()
+        .find(|b| b.cardinality_old == 2 && b.cardinality_new == 1)
+        .expect("N-to-1 exact bore collision must form a single (2,1) SymmetryAmbiguous record");
+    assert_eq!(collision_rec.classification, CorrespondenceClass::SymmetryAmbiguous);
+    assert!(collision_rec.requires_confirmation && !collision_rec.auto_inherit_allowed);
+
+    // 2. Repeated occurrences (pair.step) and mirrored occurrence (det = -1) MUST block auto-inheritance.
+    let pair = analyze_v2_file(&fixture_path("tests/fixtures/pair.step")).unwrap();
+    let pair_self = correspond_v1(&pair, &pair, &policy).unwrap();
+    assert_fail_closed_invariants(&pair_self);
+    assert_eq!(pair_self.face_summary.exact_match, 0);
+    assert_eq!(pair_self.face_summary.symmetry_ambiguous, 12);
+    assert!(pair_self.requires_confirmation);
+
+    let pair_src = include_str!("fixtures/pair.step");
+    let mirrored_step = pair_src.replace(
+        "#380 = ITEM_DEFINED_TRANSFORMATION('','',#11,#19);",
+        "#380 = CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#14,#391,#20,-1.,#13);\n\
+         #391 = DIRECTION('',(0.,1.,0.));",
+    );
+    let pair_mirrored = analyze_v2_bytes(mirrored_step.as_bytes()).unwrap();
+    let pair_mirror_corr = correspond_v1(&pair, &pair_mirrored, &policy).unwrap();
+    assert_fail_closed_invariants(&pair_mirror_corr);
+    assert_eq!(pair_mirror_corr.face_summary.exact_match, 0);
+    assert!(pair_mirror_corr.requires_confirmation);
+    // Mirrored occurrence flip flag must block auto-inheritance even for an orbit=1 entity.
+    let mut ftc09_mirrored_flag = ftc09.clone();
+    ftc09_mirrored_flag.occurrences[0].is_mirrored = true;
+    let mirror_flip_corr = correspond_v1(&ftc09, &ftc09_mirrored_flag, &policy).unwrap();
+    assert_fail_closed_invariants(&mirror_flip_corr);
+    assert_eq!(mirror_flip_corr.bore_summary.exact_match, 0);
+    assert_eq!(mirror_flip_corr.bore_summary.symmetry_ambiguous, 30);
+    assert!(mirror_flip_corr.bores.iter().all(|b| b.mirror_flipped && b.requires_confirmation));
+
+    // 3. GeometricShift on a unique orbit=1 bore (R=9.525 mm bore shifted +2.5 mm along X and +0.25 mm radius).
+    let unique_bore_idx = ftc09
+        .bores
+        .recognized
+        .iter()
+        .position(|b| (b.radius_mm - 9.525).abs() < 0.01)
+        .expect("unique R=9.525 bore in FTC 09");
+    let unique_bore_id = ftc09.bores.recognized[unique_bore_idx].id;
+    let mut ftc09_shifted = ftc09.clone();
+    ftc09_shifted.bores.recognized[unique_bore_idx].axis_origin_mm[0] += 2.5;
+    ftc09_shifted.bores.recognized[unique_bore_idx].radius_mm += 0.25;
+    ftc09_shifted.bores.recognized[unique_bore_idx].diameter_mm += 0.50;
+    let shift_corr = correspond_v1(&ftc09, &ftc09_shifted, &policy).unwrap();
+    assert_fail_closed_invariants(&shift_corr);
+    let shifted_entry = shift_corr
+        .bores
+        .iter()
+        .find(|b| b.old_bore_ids == vec![unique_bore_id])
+        .unwrap();
+    assert_eq!(shifted_entry.classification, CorrespondenceClass::GeometricShift);
+    approx(shifted_entry.axis_displacement_mm, 2.5, 1e-6, "bore shift disp");
+    approx(shifted_entry.radius_delta_mm, 0.25, 1e-6, "bore radius delta");
+    assert!(shifted_entry.requires_confirmation && !shifted_entry.auto_inherit_allowed);
+
+    // Also verify face GeometricShift on a unique orbit=1 FTC 09 face shifted +1.5 mm along Z.
+    let unique_face_id = self_ftc09
+        .faces
+        .iter()
+        .find(|f| f.classification == CorrespondenceClass::ExactMatch && f.surface == "Plane")
+        .unwrap()
+        .old_face_ids[0];
+    let mut ftc09_face_shift = ftc09.clone();
+    {
+        let f = &mut ftc09_face_shift.aag.faces[unique_face_id as usize];
+        f.centroid_mm[2] += 1.5;
+        f.bounds_mm[2] += 1.5;
+        f.bounds_mm[5] += 1.5;
+        if let Some(p) = &mut f.plane {
+            p.origin_mm[2] += 1.5;
+        }
+    }
+    let fshift_corr = correspond_v1(&ftc09, &ftc09_face_shift, &policy).unwrap();
+    assert_fail_closed_invariants(&fshift_corr);
+    let fshift_entry = fshift_corr
+        .faces
+        .iter()
+        .find(|f| f.old_face_ids == vec![unique_face_id])
+        .unwrap();
+    assert_eq!(fshift_entry.classification, CorrespondenceClass::GeometricShift);
+    approx(fshift_entry.displacement_mm, 1.5, 1e-6, "face shift disp");
+    assert!(fshift_entry.requires_confirmation && !fshift_entry.auto_inherit_allowed);
+
+    // 4. Split1ToK (1 -> 2) and MergeKTo1 (2 -> 1) on BOTH a face AND a bore!
+    // 4a. Face Split 1->2 & Merge 2->1: split a unique planar face into two coplanar halves with exact area sum.
+    let mut ftc09_face_split = ftc09.clone();
+    let orig_face = ftc09.aag.faces[unique_face_id as usize].clone();
+    let mut half_a = orig_face.clone();
+    let mut half_b = orig_face.clone();
+    let mid_x = 0.5 * (orig_face.bounds_mm[0] + orig_face.bounds_mm[3]);
+    half_a.area_mm2 = orig_face.area_mm2 * 0.4;
+    half_a.bounds_mm[3] = mid_x;
+    half_a.centroid_mm[0] = 0.5 * (half_a.bounds_mm[0] + half_a.bounds_mm[3]);
+    half_b.id = ftc09_face_split.aag.faces.len() as u32;
+    half_b.area_mm2 = orig_face.area_mm2 * 0.6;
+    half_b.bounds_mm[0] = mid_x;
+    half_b.centroid_mm[0] = 0.5 * (half_b.bounds_mm[0] + half_b.bounds_mm[3]);
+    ftc09_face_split.aag.faces[unique_face_id as usize] = half_a;
+    ftc09_face_split.aag.faces.push(half_b.clone());
+
+    let fsplit_corr = correspond_v1(&ftc09, &ftc09_face_split, &policy).unwrap();
+    assert_fail_closed_invariants(&fsplit_corr);
+    let split_face_rec = fsplit_corr
+        .faces
+        .iter()
+        .find(|f| f.classification == CorrespondenceClass::Split1ToK)
+        .expect("face split 1->2 must be detected");
+    assert_eq!(split_face_rec.old_face_ids, vec![unique_face_id]);
+    assert_eq!(split_face_rec.new_face_ids, vec![unique_face_id, half_b.id]);
+    assert_eq!((split_face_rec.cardinality_old, split_face_rec.cardinality_new), (1, 2));
+    assert!(split_face_rec.requires_confirmation && !split_face_rec.auto_inherit_allowed);
+
+    let fmerge_corr = correspond_v1(&ftc09_face_split, &ftc09, &policy).unwrap();
+    assert_fail_closed_invariants(&fmerge_corr);
+    let merge_face_rec = fmerge_corr
+        .faces
+        .iter()
+        .find(|f| f.classification == CorrespondenceClass::MergeKTo1)
+        .expect("face merge 2->1 must be detected");
+    assert_eq!(merge_face_rec.old_face_ids, vec![unique_face_id, half_b.id]);
+    assert_eq!(merge_face_rec.new_face_ids, vec![unique_face_id]);
+    assert_eq!((merge_face_rec.cardinality_old, merge_face_rec.cardinality_new), (2, 1));
+    assert!(merge_face_rec.requires_confirmation && !merge_face_rec.auto_inherit_allowed);
+
+    // 4b. Bore Split 1->2 & Merge 2->1: split unique R=9.525 bore axially into two coaxial segments.
+    let mut ftc09_bore_split = ftc09.clone();
+    let orig_bore = ftc09.bores.recognized[unique_bore_idx].clone();
+    let z_mid = 0.5 * (orig_bore.z_span_mm[0] + orig_bore.z_span_mm[1]);
+    let mut seg_lo = orig_bore.clone();
+    seg_lo.z_span_mm[1] = z_mid - 0.1;
+    seg_lo.depth_mm = seg_lo.z_span_mm[1] - seg_lo.z_span_mm[0];
+    let mut seg_hi = orig_bore.clone();
+    seg_hi.id = ftc09_bore_split.bores.recognized.len() as u32;
+    seg_hi.z_span_mm[0] = z_mid + 0.1;
+    seg_hi.depth_mm = seg_hi.z_span_mm[1] - seg_hi.z_span_mm[0];
+    ftc09_bore_split.bores.recognized[unique_bore_idx] = seg_lo;
+    ftc09_bore_split.bores.recognized.push(seg_hi.clone());
+
+    let bsplit_corr = correspond_v1(&ftc09, &ftc09_bore_split, &policy).unwrap();
+    assert_fail_closed_invariants(&bsplit_corr);
+    let bsplit_rec = bsplit_corr
+        .bores
+        .iter()
+        .find(|b| b.classification == CorrespondenceClass::Split1ToK)
+        .expect("coaxial bore split 1->2 must be detected");
+    assert_eq!(bsplit_rec.old_bore_ids, vec![unique_bore_id]);
+    assert_eq!(bsplit_rec.new_bore_ids, vec![unique_bore_id, seg_hi.id]);
+    assert_eq!((bsplit_rec.cardinality_old, bsplit_rec.cardinality_new), (1, 2));
+    assert!(bsplit_rec.requires_confirmation && !bsplit_rec.auto_inherit_allowed);
+
+    let bmerge_corr = correspond_v1(&ftc09_bore_split, &ftc09, &policy).unwrap();
+    assert_fail_closed_invariants(&bmerge_corr);
+    let bmerge_rec = bmerge_corr
+        .bores
+        .iter()
+        .find(|b| b.classification == CorrespondenceClass::MergeKTo1)
+        .expect("coaxial bore merge 2->1 must be detected");
+    assert_eq!(bmerge_rec.old_bore_ids, vec![unique_bore_id, seg_hi.id]);
+    assert_eq!(bmerge_rec.new_bore_ids, vec![unique_bore_id]);
+    assert_eq!((bmerge_rec.cardinality_old, bmerge_rec.cardinality_new), (2, 1));
+    assert!(bmerge_rec.requires_confirmation && !bmerge_rec.auto_inherit_allowed);
+
+    // 5. Deleted and Added bores & faces.
+    let mut ftc09_del = ftc09.clone();
+    ftc09_del.bores.recognized.remove(unique_bore_idx);
+    let del_corr = correspond_v1(&ftc09, &ftc09_del, &policy).unwrap();
+    assert_fail_closed_invariants(&del_corr);
+    assert_eq!(del_corr.bore_summary.deleted, 1);
+    assert_eq!(del_corr.bore_summary.added, 0);
+    let del_rec = del_corr.bores.iter().find(|b| b.classification == CorrespondenceClass::Deleted).unwrap();
+    assert_eq!(del_rec.old_bore_ids, vec![unique_bore_id]);
+    assert!(del_rec.requires_confirmation && !del_rec.auto_inherit_allowed);
+
+    let add_corr = correspond_v1(&ftc09_del, &ftc09, &policy).unwrap();
+    assert_fail_closed_invariants(&add_corr);
+    assert_eq!(add_corr.bore_summary.added, 1);
+    assert_eq!(add_corr.bore_summary.deleted, 0);
+    let add_rec = add_corr.bores.iter().find(|b| b.classification == CorrespondenceClass::Added).unwrap();
+    assert_eq!(add_rec.new_bore_ids, vec![unique_bore_id]);
+    assert!(add_rec.requires_confirmation && !add_rec.auto_inherit_allowed);
 }

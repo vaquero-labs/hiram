@@ -1,0 +1,483 @@
+{
+  "schemaVersion": 1,
+  "kind": "geometry.labels.v1",
+  "baselineRevision": "a952c5a",
+  "ap242Edition4Status": "unpopulated_separate_corpus_required",
+  "policy": {
+    "graphicalPmiBinding": "forbidden_never_bind_to_brep",
+    "correspondenceAutoInheritRule": "exact_match_only_when_cardinality_1_and_automorphism_orbit_1_and_not_mirrored"
+  },
+  "fixtures": [
+    {
+      "id": "nist_ctc_02_asme1_rc",
+      "path": "workers/cam/examples/fixtures/nist_ctc_02_asme1_rc.stp",
+      "sha256": "e6df6d0ed68fd8a91bd3f8360c7047f2af3d61068b89050d84423fe8ddb93bcf",
+      "bytes": 1154600,
+      "stepEdition": "AP203e2",
+      "stepSchema": "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF",
+      "sourceUnit": "millimetre",
+      "metrics": {
+        "volumeMm3": 47100535.4928198,
+        "areaMm2": 2481842.142083016,
+        "boundsMm": [
+          -340.0000001,
+          -40.000000100000015,
+          -360.00000000000233,
+          340.0000001,
+          820.0000001,
+          40.00000010000219
+        ],
+        "prototypeCount": 3,
+        "occurrenceCount": 1,
+        "faceCount": 663,
+        "edgeCount": 1494,
+        "seamEdges": 0,
+        "innerLoopFaces": 39,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 318,
+        "recognizedBores": 101,
+        "fullBores": 94,
+        "splitBores": 95,
+        "interruptedBores": 7,
+        "throughBores": 1,
+        "blindBores": 74,
+        "steppedBores": 26,
+        "coaxialGroups": 18,
+        "rejectedExternalBossFaces": 59,
+        "rejectedFilletFaces": 63,
+        "rejectedOpenArcFaces": 0,
+        "uniqueOrbitBores": 13,
+        "symmetricOrbitBores": 88
+      },
+      "pmi": {
+        "dimensions": 0,
+        "geometricTolerances": 0,
+        "datumLabels": 0,
+        "datumsReachedFromTolerances": 0,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 0,
+        "datumSystems": 0
+      }
+    },
+    {
+      "id": "nist_ctc_03_asme1_ap242_e2",
+      "path": "workers/cam/examples/fixtures/nist_ctc_03_asme1_ap242-e2.stp",
+      "sha256": "196b665776e759282f80fc8fb27d7bceb995df77cf78b7ce48347535a4d6cb5f",
+      "bytes": 673846,
+      "stepEdition": "AP242e2",
+      "stepSchema": "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF",
+      "sourceUnit": "millimetre",
+      "metrics": {
+        "volumeMm3": 332122.9076266056,
+        "areaMm2": 354787.65017534414,
+        "boundsMm": [
+          -249.55754000099807,
+          0.0,
+          -7.105427357601e-15,
+          53.40224644323247,
+          485.444800001942,
+          162.6897370341233
+        ],
+        "prototypeCount": 2,
+        "occurrenceCount": 1,
+        "faceCount": 120,
+        "edgeCount": 354,
+        "seamEdges": 0,
+        "innerLoopFaces": 8,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 58,
+        "recognizedBores": 15,
+        "fullBores": 15,
+        "splitBores": 15,
+        "interruptedBores": 0,
+        "throughBores": 15,
+        "blindBores": 0,
+        "steppedBores": 0,
+        "coaxialGroups": 0,
+        "rejectedExternalBossFaces": 13,
+        "rejectedFilletFaces": 15,
+        "rejectedOpenArcFaces": 0,
+        "uniqueOrbitBores": 3,
+        "symmetricOrbitBores": 12,
+        "notes": "30 paired half-turn internal cylinders form 15 split full bores (3 unique radii + 12 patterned); 4 unpaired R=9.525 mm 180-deg ends of 2 obround slots + 11 bend fillets rejected; 13 external cylinders rejected."
+      },
+      "pmi": {
+        "dimensions": 18,
+        "geometricTolerances": 12,
+        "datumLabels": 26,
+        "datumsReachedFromTolerances": 26,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 6,
+        "datumSystems": 6,
+        "semanticallyResolvedDimensions": 18,
+        "semanticallyResolvedTolerances": 12,
+        "semanticallyResolvedDatums": 6,
+        "graphicalOnlyDatums": 0,
+        "unresolvedDatums": 0,
+        "semanticallyResolvedDatumLabels": 26,
+        "datums": [
+          {
+            "identification": "A",
+            "stepEntityId": 86,
+            "datumFeatureEntityIds": [94],
+            "usageEntityIds": [83],
+            "itemEntityIds": [1419, 1426],
+            "resolutionPath": "step_datum_feature_iiru",
+            "resolvedFaceCount": 2,
+            "bindingStatus": "semantic"
+          },
+          {
+            "identification": "B",
+            "stepEntityId": 85,
+            "datumFeatureEntityIds": [91],
+            "usageEntityIds": [81],
+            "itemEntityIds": [1342, 1343],
+            "resolutionPath": "step_datum_feature_iiru",
+            "resolvedFaceCount": 2,
+            "bindingStatus": "semantic"
+          },
+          {
+            "identification": "C",
+            "stepEntityId": 87,
+            "datumFeatureEntityIds": [92],
+            "usageEntityIds": [82],
+            "itemEntityIds": [1340, 1341],
+            "resolutionPath": "step_datum_feature_iiru",
+            "resolvedFaceCount": 2,
+            "bindingStatus": "semantic"
+          },
+          {
+            "identification": "D",
+            "stepEntityId": 88,
+            "datumFeatureEntityIds": [95],
+            "usageEntityIds": [490],
+            "itemEntityIds": [1399],
+            "resolutionPath": "step_datum_direct_iiru",
+            "resolvedFaceCount": 1,
+            "bindingStatus": "semantic"
+          },
+          {
+            "identification": "E",
+            "stepEntityId": 89,
+            "datumFeatureEntityIds": [93],
+            "usageEntityIds": [478],
+            "itemEntityIds": [1441],
+            "resolutionPath": "step_datum_direct_iiru",
+            "resolvedFaceCount": 1,
+            "bindingStatus": "semantic"
+          },
+          {
+            "identification": "F",
+            "stepEntityId": 90,
+            "datumFeatureEntityIds": [96],
+            "usageEntityIds": [84],
+            "itemEntityIds": [1378, 1379],
+            "resolutionPath": "step_datum_feature_iiru",
+            "resolvedFaceCount": 2,
+            "bindingStatus": "semantic"
+          }
+        ],
+        "datumSystemsExpected": [
+          {
+            "stepEntityId": 73,
+            "compartments": [{"datumId": "A", "modifiers": []}]
+          },
+          {
+            "stepEntityId": 74,
+            "compartments": [
+              {"datumId": "A", "modifiers": []},
+              {"datumId": "B", "modifiers": []}
+            ]
+          },
+          {
+            "stepEntityId": 75,
+            "compartments": [
+              {"datumId": "A", "modifiers": []},
+              {"datumId": "B", "modifiers": ["MaximumMaterialRequirement"]},
+              {"datumId": "C", "modifiers": ["MaximumMaterialRequirement"]}
+            ]
+          },
+          {
+            "stepEntityId": 76,
+            "compartments": [
+              {"datumId": "D", "modifiers": []},
+              {"datumId": "B", "modifiers": []},
+              {"datumId": "C", "modifiers": []}
+            ]
+          },
+          {
+            "stepEntityId": 77,
+            "compartments": [
+              {"datumId": "A", "modifiers": []},
+              {"datumId": "B", "modifiers": []},
+              {"datumId": "C", "modifiers": []}
+            ]
+          },
+          {
+            "stepEntityId": 78,
+            "compartments": [{"datumId": "E", "modifiers": []}]
+          }
+        ],
+        "graphicalExclusions": {
+          "draughtingAssociationEntitiesExcluded": [106, 108, 116, 120, 122, 126, 383, 387, 403, 411, 415, 423],
+          "rule": "StepAP242_DraughtingModelItemAssociation and XCAF GetPresentation() only set hasGraphicalPresentation=true and NEVER produce semantic face IDs."
+        }
+      }
+    },
+    {
+      "id": "nist_ftc_07_asme1_rd",
+      "path": "workers/cam/examples/fixtures/nist_ftc_07_asme1_rd.stp",
+      "sha256": "a0bc551656780b26d7a0ee1beedbc07d43f41efa092f74f3c2d8383417f04481",
+      "bytes": 402531,
+      "stepEdition": "AP203e1",
+      "stepSchema": "CONFIG_CONTROL_DESIGN",
+      "sourceUnit": "inch",
+      "metrics": {
+        "volumeMm3": 1726247.5791699165,
+        "areaMm2": 391371.34727834346,
+        "boundsMm": [
+          -155.80295474387526,
+          -123.19000010000005,
+          -111.35295474387527,
+          155.80295474387526,
+          12.7000001,
+          111.35295474387526
+        ],
+        "prototypeCount": 1,
+        "occurrenceCount": 1,
+        "faceCount": 269,
+        "edgeCount": 622,
+        "seamEdges": 35,
+        "innerLoopFaces": 22,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 106,
+        "recognizedBores": 27,
+        "fullBores": 27,
+        "splitBores": 0,
+        "interruptedBores": 0,
+        "throughBores": 11,
+        "blindBores": 8,
+        "steppedBores": 8,
+        "coaxialGroups": 4,
+        "rejectedExternalBossFaces": 20,
+        "rejectedFilletFaces": 59,
+        "rejectedOpenArcFaces": 0,
+        "uniqueOrbitBores": 8,
+        "symmetricOrbitBores": 19
+      },
+      "pmi": {
+        "dimensions": 0,
+        "geometricTolerances": 0,
+        "datumLabels": 0,
+        "datumsReachedFromTolerances": 0,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 0,
+        "datumSystems": 0
+      }
+    },
+    {
+      "id": "nist_ftc_09_asme1_rd",
+      "path": "workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp",
+      "sha256": "e29c09bd2d454601ff1a0d77c4c4ffaf2ed78eee71031ce49f7b7bb5a6d1d4e8",
+      "bytes": 263916,
+      "stepEdition": "AP203e2",
+      "stepSchema": "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF",
+      "sourceUnit": "inch",
+      "metrics": {
+        "volumeMm3": 136445.10482466174,
+        "areaMm2": 96614.23380062782,
+        "boundsMm": [
+          -95.25,
+          0.0,
+          -139.7,
+          95.25,
+          3.0378399999999997,
+          139.7
+        ],
+        "prototypeCount": 2,
+        "occurrenceCount": 1,
+        "faceCount": 158,
+        "edgeCount": 454,
+        "seamEdges": 0,
+        "innerLoopFaces": 2,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 88,
+        "recognizedBores": 30,
+        "fullBores": 29,
+        "splitBores": 29,
+        "interruptedBores": 1,
+        "throughBores": 30,
+        "blindBores": 0,
+        "steppedBores": 0,
+        "coaxialGroups": 0,
+        "rejectedExternalBossFaces": 5,
+        "rejectedFilletFaces": 20,
+        "rejectedOpenArcFaces": 4,
+        "uniqueOrbitBores": 2,
+        "symmetricOrbitBores": 28,
+        "notes": "58 paired half-turn internal cylinders form 29 split full bores + 1 keyed 316-deg interrupted bore (R=4.7625 mm) = 30 recognized bores; 11 unpaired 180-deg semicircular slot/keyway ends + 8 quarter-turn corner fillets + 5 logo pocket arcs + 5 external cylinders rejected (88/88 partitioned)."
+      },
+      "pmi": {
+        "dimensions": 0,
+        "geometricTolerances": 0,
+        "datumLabels": 0,
+        "datumsReachedFromTolerances": 0,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 0,
+        "datumSystems": 0
+      }
+    },
+    {
+      "id": "analytic_box",
+      "path": "workers/cam/tests/fixtures/box.step",
+      "sha256": "997910b7b2e358325602177ef20237d45f58a09041e007d532d256f23d58854d",
+      "bytes": 15463,
+      "stepEdition": "AP214",
+      "stepSchema": "AUTOMOTIVE_DESIGN",
+      "sourceUnit": "millimetre",
+      "metrics": {
+        "volumeMm3": 144000.0,
+        "areaMm2": 22480.0,
+        "centroidMm": [50.0, 40.0, -11.0],
+        "boundsMm": [0.0, 0.0, -20.0, 100.0, 80.0, -2.0],
+        "prototypeCount": 1,
+        "occurrenceCount": 1,
+        "faceCount": 6,
+        "edgeCount": 12,
+        "seamEdges": 0,
+        "innerLoopFaces": 0,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 0,
+        "recognizedBores": 0,
+        "fullBores": 0,
+        "splitBores": 0,
+        "interruptedBores": 0,
+        "throughBores": 0,
+        "blindBores": 0,
+        "steppedBores": 0,
+        "coaxialGroups": 0,
+        "rejectedExternalBossFaces": 0,
+        "rejectedFilletFaces": 0,
+        "rejectedOpenArcFaces": 0,
+        "uniqueOrbitBores": 0,
+        "symmetricOrbitBores": 0
+      },
+      "pmi": {
+        "dimensions": 0,
+        "geometricTolerances": 0,
+        "datumLabels": 0,
+        "datumsReachedFromTolerances": 0,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 0,
+        "datumSystems": 0
+      }
+    },
+    {
+      "id": "analytic_pair_assembly",
+      "path": "workers/cam/tests/fixtures/pair.step",
+      "sha256": "2216a1d909271b297f2125d4627a81491650ab77b093ec2b206ea8e1a03706b3",
+      "bytes": 17568,
+      "stepEdition": "AP214",
+      "stepSchema": "AUTOMOTIVE_DESIGN",
+      "sourceUnit": "millimetre",
+      "metrics": {
+        "volumeMm3": 12000.0,
+        "areaMm2": 4400.0,
+        "centroidMm": [25.0, 10.0, 15.0],
+        "boundsMm": [0.0, 0.0, 0.0, 50.0, 20.0, 30.0],
+        "prototypeCount": 1,
+        "occurrenceCount": 2,
+        "faceCount": 12,
+        "edgeCount": 24,
+        "seamEdges": 0,
+        "innerLoopFaces": 0,
+        "allSolidsValid": true,
+        "openShellCount": 0,
+        "hasMirroredOccurrences": false
+      },
+      "features": {
+        "totalCylinders": 0,
+        "recognizedBores": 0,
+        "fullBores": 0,
+        "splitBores": 0,
+        "interruptedBores": 0,
+        "throughBores": 0,
+        "blindBores": 0,
+        "steppedBores": 0,
+        "coaxialGroups": 0,
+        "rejectedExternalBossFaces": 0,
+        "rejectedFilletFaces": 0,
+        "rejectedOpenArcFaces": 0,
+        "uniqueOrbitBores": 0,
+        "symmetricOrbitBores": 0
+      },
+      "pmi": {
+        "dimensions": 0,
+        "geometricTolerances": 0,
+        "datumLabels": 0,
+        "datumsReachedFromTolerances": 0,
+        "datumsReachedFromShapes": 0,
+        "uniqueStepDatums": 0,
+        "datumSystems": 0
+      }
+    }
+  ],
+  "syntheticControls": {
+    "pairWeightedDensity": {
+      "densitiesGPerMm3": [0.001, 0.003],
+      "expectedMassG": 24.0,
+      "expectedCenterOfMassMm": [35.0, 10.0, 15.0],
+      "expectedGeometricCentroidMm": [25.0, 10.0, 15.0]
+    },
+    "pairMirroredOccurrence": {
+      "occurrenceCount": 2,
+      "prototypeCount": 1,
+      "mirroredOccurrences": 1,
+      "expectedDeterminant": -1.0,
+      "expectedSignedVolumeMm3": -6000.0,
+      "expectedPositiveVolumeMm3": 6000.0,
+      "expectedConvexEdges": 24,
+      "correspondenceRequiresConfirmation": true
+    },
+    "pmiNegativeControls": {
+      "removeDatumBSemanticUsage81": {
+        "expectedDatumBBindingStatus": "graphical_only",
+        "expectedDatumBResolvedFaces": 0
+      },
+      "removeDatumDSemanticUsage490": {
+        "expectedDatumDBindingStatus": "graphical_only",
+        "expectedDatumDResolvedFaces": 0
+      },
+      "removeDatumBSemanticAndGraphical": {
+        "expectedDatumBBindingStatus": "unresolved",
+        "expectedDatumBResolvedFaces": 0
+      }
+    }
+  },
+  "uncertaintyAndExclusions": [
+    "AP242 Edition 4 fixtures are not yet enrolled and must be labeled separately from AP242 Edition 2 (CTC 03).",
+    "Threads, tapped holes, surface roughness, and fit tolerances remain unknown unless explicit semantic PMI evidence is linked.",
+    "Display GLB meshes (0.08 mm deflection) are preview-only and never substitute for B-Rep surfaces or verification stock.",
+    "Symmetric multi-bore patterns and repeated/mirrored occurrences have automorphism orbit > 1 and must never auto-inherit CAM or PMI picks across revisions without explicit confirmation."
+  ]
+}

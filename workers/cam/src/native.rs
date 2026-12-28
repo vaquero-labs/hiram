@@ -2654,6 +2654,1266 @@ pub fn analyze_v2_bytes(step_bytes: &[u8]) -> Result<AnalysisV2> {
     decode_v2_stream(&out_path, hash)
 }
 
+// ===========================================================================
+// Revision Correspondence Solver (`correspond.v1`, FR-CAM-3, G10)
+// ===========================================================================
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrespondenceClass {
+    ExactMatch,
+    GeometricShift,
+    Split1ToK,
+    MergeKTo1,
+    SymmetryAmbiguous,
+    Deleted,
+    Added,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrespondencePolicy {
+    pub pos_tol_mm: f64,
+    pub area_rel_tol: f64,
+    pub radius_tol_mm: f64,
+    pub angle_tol_rad: f64,
+    pub shift_max_mm: f64,
+}
+
+impl Default for CorrespondencePolicy {
+    fn default() -> Self {
+        Self {
+            pos_tol_mm: 1e-3,
+            area_rel_tol: 1e-3,
+            radius_tol_mm: 1e-3,
+            angle_tol_rad: 1e-2,
+            shift_max_mm: 50.0,
+        }
+    }
+}
+
+impl CorrespondencePolicy {
+    #[allow(dead_code)]
+    fn validate(&self) -> Result<()> {
+        let vals = [
+            self.pos_tol_mm,
+            self.area_rel_tol,
+            self.radius_tol_mm,
+            self.angle_tol_rad,
+            self.shift_max_mm,
+        ];
+        if vals.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err("bad_request");
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceCorrespondence {
+    pub classification: CorrespondenceClass,
+    pub old_face_ids: Vec<u32>,
+    pub new_face_ids: Vec<u32>,
+    pub old_occurrence_ids: Vec<u32>,
+    pub new_occurrence_ids: Vec<u32>,
+    pub surface: String,
+    pub automorphism_orbit_size: usize,
+    pub cardinality_old: usize,
+    pub cardinality_new: usize,
+    pub requires_confirmation: bool,
+    pub auto_inherit_allowed: bool,
+    pub mirror_flipped: bool,
+    pub displacement_mm: f64,
+    pub area_delta_mm2: f64,
+    pub reason: String,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoreCorrespondence {
+    pub classification: CorrespondenceClass,
+    pub old_bore_ids: Vec<u32>,
+    pub new_bore_ids: Vec<u32>,
+    pub old_face_ids: Vec<u32>,
+    pub new_face_ids: Vec<u32>,
+    pub automorphism_orbit_size: usize,
+    pub cardinality_old: usize,
+    pub cardinality_new: usize,
+    pub requires_confirmation: bool,
+    pub auto_inherit_allowed: bool,
+    pub mirror_flipped: bool,
+    pub axis_displacement_mm: f64,
+    pub radius_delta_mm: f64,
+    pub depth_delta_mm: f64,
+    pub reason: String,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrespondenceSummary {
+    pub exact_match: usize,
+    pub geometric_shift: usize,
+    pub split_1_to_k: usize,
+    pub merge_k_to_1: usize,
+    pub symmetry_ambiguous: usize,
+    pub deleted: usize,
+    pub added: usize,
+    pub requires_confirmation_count: usize,
+    pub auto_inheritable_count: usize,
+    pub all_auto_inheritable: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrespondenceV1 {
+    pub schema_version: u32,
+    pub kind: String,
+    pub old_step_sha256: String,
+    pub new_step_sha256: String,
+    pub policy: CorrespondencePolicy,
+    pub face_summary: CorrespondenceSummary,
+    pub bore_summary: CorrespondenceSummary,
+    pub faces: Vec<FaceCorrespondence>,
+    pub bores: Vec<BoreCorrespondence>,
+    pub requires_confirmation: bool,
+}
+
+#[allow(dead_code)]
+fn q_bucket(val: f64, step: f64) -> i64 {
+    (val / step).round() as i64
+}
+
+#[allow(dead_code)]
+fn rel_diff(a: f64, b: f64) -> f64 {
+    let denom = a.abs().max(b.abs()).max(1e-12);
+    (a - b).abs() / denom
+}
+
+#[allow(dead_code)]
+fn bounds_contained(child: &[f64; 6], parent: &[f64; 6], tol: f64) -> bool {
+    (0..3).all(|i| child[i] >= parent[i] - tol && child[i + 3] <= parent[i + 3] + tol)
+}
+
+#[allow(dead_code)]
+fn max_bounds_delta(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (0..6).map(|i| (a[i] - b[i]).abs()).fold(0.0f64, f64::max)
+}
+
+/// Compute 2-hop Weisfeiler-Lehman (WL) rigid-motion-invariant AAG face colors and
+/// automorphism orbit multiplicities within a single revision.
+/// Indexes faces by `f.id` (not slice position) so output is invariant to face array permutation.
+#[allow(dead_code)]
+fn compute_face_wl_orbits(analysis: &AnalysisV2) -> (Vec<String>, Vec<usize>, BTreeMap<u32, usize>) {
+    let n = analysis.aag.faces.len();
+    let mut face_id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    for (idx, f) in analysis.aag.faces.iter().enumerate() {
+        face_id_to_idx.insert(f.id, idx);
+    }
+    let mut face_edge_profiles: Vec<Vec<(String, String, i64)>> = vec![Vec::new(); n];
+    let mut adj_edges: Vec<Vec<(usize, EdgeSense, i64)>> = vec![Vec::new(); n];
+
+    for e in &analysis.aag.edges {
+        let qlen = q_bucket(e.length_mm, 1e-2);
+        let sense_str = format!("{:?}", e.sense);
+        for &fid in &e.faces {
+            if let Some(&idx) = face_id_to_idx.get(&fid) {
+                face_edge_profiles[idx].push((e.curve.clone(), sense_str.clone(), qlen));
+            }
+        }
+        if e.faces.len() == 2 {
+            if let (Some(&ai), Some(&bi)) =
+                (face_id_to_idx.get(&e.faces[0]), face_id_to_idx.get(&e.faces[1]))
+            {
+                adj_edges[ai].push((bi, e.sense, qlen));
+                adj_edges[bi].push((ai, e.sense, qlen));
+            }
+        }
+    }
+
+    // Round 0: intrinsic face geometry + sorted edge-length/sense multiset (rigid-motion invariant).
+    let mut colors: Vec<String> = Vec::with_capacity(n);
+    for (idx, f) in analysis.aag.faces.iter().enumerate() {
+        face_edge_profiles[idx].sort();
+        let outer_loops = f.loops.iter().filter(|l| l.is_outer).count();
+        let inner_loops = f.loops.iter().filter(|l| !l.is_outer).count();
+        let geom_key = if let Some(cyl) = &f.cylinder {
+            format!(
+                "cyl:{}:{}:{}",
+                q_bucket(cyl.radius_mm, 1e-3),
+                q_bucket((f.u_span[1] - f.u_span[0]).abs(), 1e-2),
+                q_bucket((f.v_span[1] - f.v_span[0]).abs(), 1e-2),
+            )
+        } else if let Some(cone) = &f.cone {
+            format!("cone:{}:{}", q_bucket(cone.semi_angle_rad, 1e-3), q_bucket(cone.ref_radius_mm, 1e-3))
+        } else if let Some(sph) = &f.sphere {
+            format!("sph:{}", q_bucket(sph.radius_mm, 1e-3))
+        } else if let Some(tor) = &f.torus {
+            format!(
+                "tor:{}:{}",
+                q_bucket(tor.major_radius_mm, 1e-3),
+                q_bucket(tor.minor_radius_mm, 1e-3)
+            )
+        } else {
+            "gen".to_owned()
+        };
+        let mut raw = format!(
+            "{}|{:?}|{}|{}|{}|{}|",
+            f.surface,
+            f.material_side,
+            q_bucket(f.area_mm2, 1e-2),
+            outer_loops,
+            inner_loops,
+            geom_key
+        );
+        for (ck, sk, ql) in &face_edge_profiles[idx] {
+            raw.push_str(&format!("{ck}:{sk}:{ql};"));
+        }
+        colors.push(sha256(raw.as_bytes()));
+    }
+
+    // 2 rounds of WL neighborhood refinement over the AAG.
+    for _ in 0..2 {
+        let mut next = Vec::with_capacity(n);
+        for idx in 0..n {
+            let mut neigh: Vec<(String, i64, &str)> = adj_edges[idx]
+                .iter()
+                .map(|&(nb_idx, sense, qlen)| (format!("{sense:?}"), qlen, colors[nb_idx].as_str()))
+                .collect();
+            neigh.sort();
+            let mut raw = String::with_capacity(64 + neigh.len() * 80);
+            raw.push_str(&colors[idx]);
+            raw.push('|');
+            for (s, ql, nc) in neigh {
+                raw.push_str(&s);
+                raw.push(':');
+                raw.push_str(&ql.to_string());
+                raw.push(':');
+                raw.push_str(nc);
+                raw.push(';');
+            }
+            next.push(sha256(raw.as_bytes()));
+        }
+        colors = next;
+    }
+
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in &colors {
+        *counts.entry(c.as_str()).or_default() += 1;
+    }
+    let orbits = colors.iter().map(|c| counts[c.as_str()]).collect();
+    (colors, orbits, face_id_to_idx)
+}
+
+#[allow(dead_code)]
+fn compute_bore_wl_orbits(
+    analysis: &AnalysisV2,
+    face_colors: &[String],
+    face_id_to_idx: &BTreeMap<u32, usize>,
+) -> (Vec<String>, Vec<usize>) {
+    let color_of = |fid: u32| -> Option<&str> {
+        face_id_to_idx.get(&fid).and_then(|&idx| face_colors.get(idx)).map(String::as_str)
+    };
+    let mut sigs = Vec::with_capacity(analysis.bores.recognized.len());
+    for b in &analysis.bores.recognized {
+        let mut entry_c: Vec<&str> = b.entry_faces.iter().filter_map(|&fid| color_of(fid)).collect();
+        entry_c.sort_unstable();
+        let mut bottom_c: Vec<&str> = b.bottom_faces.iter().filter_map(|&fid| color_of(fid)).collect();
+        bottom_c.sort_unstable();
+        let mut member_c: Vec<&str> = b.face_ids.iter().filter_map(|&fid| color_of(fid)).collect();
+        member_c.sort_unstable();
+        let raw = format!(
+            "{:?}|{:?}|{}|{}|{}|{}|E:{}|B:{}|M:{}",
+            b.classification,
+            b.end_condition,
+            q_bucket(b.radius_mm, 1e-3),
+            q_bucket(b.depth_mm, 1e-2),
+            q_bucket(b.angular_coverage_rad, 1e-2),
+            b.face_ids.len(),
+            entry_c.join(","),
+            bottom_c.join(","),
+            member_c.join(","),
+        );
+        sigs.push(sha256(raw.as_bytes()));
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &sigs {
+        *counts.entry(s.as_str()).or_default() += 1;
+    }
+    let orbits = sigs.iter().map(|s| counts[s.as_str()]).collect();
+    (sigs, orbits)
+}
+
+#[allow(dead_code)]
+fn same_carrier_surface(a: &AagFace, b: &AagFace, policy: &CorrespondencePolicy) -> bool {
+    if a.surface != b.surface || a.material_side != b.material_side {
+        return false;
+    }
+    let cos_tol = policy.angle_tol_rad.cos();
+    match (&a.plane, &b.plane, &a.cylinder, &b.cylinder) {
+        (Some(pa), Some(pb), _, _) => {
+            if dot3(pa.normal, pb.normal) < cos_tol {
+                return false;
+            }
+            let offset = dot3(sub3(pb.origin_mm, pa.origin_mm), pa.normal).abs();
+            offset <= policy.pos_tol_mm
+        }
+        (_, _, Some(ca), Some(cb)) => {
+            let (oa, da) = canonical_axis(ca.axis_origin_mm, ca.axis_direction);
+            let (ob, db) = canonical_axis(cb.axis_origin_mm, cb.axis_direction);
+            dot3(da, db).abs() >= cos_tol
+                && norm3(sub3(oa, ob)) <= policy.pos_tol_mm
+                && (ca.radius_mm - cb.radius_mm).abs() <= policy.radius_tol_mm
+        }
+        _ => match (&a.cone, &b.cone, &a.sphere, &b.sphere, &a.torus, &b.torus) {
+            (Some(ca), Some(cb), _, _, _, _) => {
+                let (oa, da) = canonical_axis(ca.axis_origin_mm, ca.axis_direction);
+                let (ob, db) = canonical_axis(cb.axis_origin_mm, cb.axis_direction);
+                dot3(da, db).abs() >= cos_tol
+                    && norm3(sub3(oa, ob)) <= policy.pos_tol_mm
+                    && (ca.semi_angle_rad - cb.semi_angle_rad).abs() <= policy.angle_tol_rad
+                    && norm3(sub3(ca.apex_mm, cb.apex_mm)) <= policy.pos_tol_mm
+            }
+            (_, _, Some(sa), Some(sb), _, _) => {
+                norm3(sub3(sa.center_mm, sb.center_mm)) <= policy.pos_tol_mm
+                    && (sa.radius_mm - sb.radius_mm).abs() <= policy.radius_tol_mm
+            }
+            (_, _, _, _, Some(ta), Some(tb)) => {
+                let (oa, da) = canonical_axis(ta.axis_origin_mm, ta.axis_direction);
+                let (ob, db) = canonical_axis(tb.axis_origin_mm, tb.axis_direction);
+                dot3(da, db).abs() >= cos_tol
+                    && norm3(sub3(oa, ob)) <= policy.pos_tol_mm
+                    && (ta.major_radius_mm - tb.major_radius_mm).abs() <= policy.radius_tol_mm
+                    && (ta.minor_radius_mm - tb.minor_radius_mm).abs() <= policy.radius_tol_mm
+            }
+            _ => max_bounds_delta(&a.bounds_mm, &b.bounds_mm) <= policy.pos_tol_mm * 10.0,
+        },
+    }
+}
+
+#[allow(dead_code)]
+fn summarize_correspondence<T>(
+    items: &[T],
+    class_of: impl Fn(&T) -> CorrespondenceClass,
+    confirm_of: impl Fn(&T) -> bool,
+) -> CorrespondenceSummary {
+    let mut s = CorrespondenceSummary {
+        exact_match: 0,
+        geometric_shift: 0,
+        split_1_to_k: 0,
+        merge_k_to_1: 0,
+        symmetry_ambiguous: 0,
+        deleted: 0,
+        added: 0,
+        requires_confirmation_count: 0,
+        auto_inheritable_count: 0,
+        all_auto_inheritable: true,
+    };
+    for item in items {
+        match class_of(item) {
+            CorrespondenceClass::ExactMatch => s.exact_match += 1,
+            CorrespondenceClass::GeometricShift => s.geometric_shift += 1,
+            CorrespondenceClass::Split1ToK => s.split_1_to_k += 1,
+            CorrespondenceClass::MergeKTo1 => s.merge_k_to_1 += 1,
+            CorrespondenceClass::SymmetryAmbiguous => s.symmetry_ambiguous += 1,
+            CorrespondenceClass::Deleted => s.deleted += 1,
+            CorrespondenceClass::Added => s.added += 1,
+        }
+        if confirm_of(item) {
+            s.requires_confirmation_count += 1;
+            s.all_auto_inheritable = false;
+        } else {
+            s.auto_inheritable_count += 1;
+        }
+    }
+    s
+}
+
+/// Deterministic revision correspondence solver (`correspond.v1`) over faces and recognized bores.
+/// Enforces fail-closed confirmation whenever `cardinality != (1, 1)`, `automorphism_orbit_size > 1`,
+/// mirror handedness changes, or geometry shifts/splits/merges/deletes/adds.
+#[allow(dead_code)]
+pub fn correspond_v1(
+    old: &AnalysisV2,
+    new: &AnalysisV2,
+    policy: &CorrespondencePolicy,
+) -> Result<CorrespondenceV1> {
+    policy.validate()?;
+
+    let (old_f_colors, old_f_orbits, old_face_id_to_idx) = compute_face_wl_orbits(old);
+    let (new_f_colors, new_f_orbits, new_face_id_to_idx) = compute_face_wl_orbits(new);
+    let (old_b_sigs, old_b_orbits) = compute_bore_wl_orbits(old, &old_f_colors, &old_face_id_to_idx);
+    let (new_b_sigs, new_b_orbits) = compute_bore_wl_orbits(new, &new_f_colors, &new_face_id_to_idx);
+
+    let old_occ_mirrored_map: BTreeMap<u32, bool> =
+        old.occurrences.iter().map(|o| (o.occurrence_id, o.is_mirrored)).collect();
+    let new_occ_mirrored_map: BTreeMap<u32, bool> =
+        new.occurrences.iter().map(|o| (o.occurrence_id, o.is_mirrored)).collect();
+    let old_occ_mirrored = |occ_id: u32| -> bool { old_occ_mirrored_map.get(&occ_id).copied().unwrap_or(false) };
+    let new_occ_mirrored = |occ_id: u32| -> bool { new_occ_mirrored_map.get(&occ_id).copied().unwrap_or(false) };
+
+    // -----------------------------------------------------------------------
+    // 1. Face Correspondence
+    // -----------------------------------------------------------------------
+    let old_fn = old.aag.faces.len();
+    let new_fn = new.aag.faces.len();
+    let mut old_f_matched = vec![false; old_fn];
+    let mut new_f_matched = vec![false; new_fn];
+    let mut face_results: Vec<FaceCorrespondence> = Vec::new();
+
+    // Stage 1: Exact positional + carrier surface matches.
+    let mut exact_old_to_new: Vec<Vec<usize>> = vec![Vec::new(); old_fn];
+    let mut exact_new_to_old: Vec<Vec<usize>> = vec![Vec::new(); new_fn];
+    for (oi, of) in old.aag.faces.iter().enumerate() {
+        for (ni, nf) in new.aag.faces.iter().enumerate() {
+            if same_carrier_surface(of, nf, policy)
+                && norm3(sub3(of.centroid_mm, nf.centroid_mm)) <= policy.pos_tol_mm
+                && rel_diff(of.area_mm2, nf.area_mm2) <= policy.area_rel_tol
+                && max_bounds_delta(&of.bounds_mm, &nf.bounds_mm) <= policy.pos_tol_mm * 10.0
+            {
+                exact_old_to_new[oi].push(ni);
+                exact_new_to_old[ni].push(oi);
+            }
+        }
+    }
+
+    for oi in 0..old_fn {
+        if exact_old_to_new[oi].len() == 1 {
+            let ni = exact_old_to_new[oi][0];
+            if exact_new_to_old[ni].len() == 1 {
+                old_f_matched[oi] = true;
+                new_f_matched[ni] = true;
+                let of = &old.aag.faces[oi];
+                let nf = &new.aag.faces[ni];
+                let orbit = old_f_orbits[oi].max(new_f_orbits[ni]);
+                let mirror_flipped = old_occ_mirrored(of.occurrence_id) != new_occ_mirrored(nf.occurrence_id);
+                let (classification, auto_ok, reason) = if mirror_flipped {
+                    (CorrespondenceClass::SymmetryAmbiguous, false, "mirror_handedness_changed".to_owned())
+                } else if orbit > 1 {
+                    (
+                        CorrespondenceClass::SymmetryAmbiguous,
+                        false,
+                        format!("automorphism_orbit_gt_1(orbit={orbit})"),
+                    )
+                } else {
+                    (CorrespondenceClass::ExactMatch, true, "unique_exact_geometry_and_aag".to_owned())
+                };
+                face_results.push(FaceCorrespondence {
+                    classification,
+                    old_face_ids: vec![of.id],
+                    new_face_ids: vec![nf.id],
+                    old_occurrence_ids: vec![of.occurrence_id],
+                    new_occurrence_ids: vec![nf.occurrence_id],
+                    surface: of.surface.clone(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: 1,
+                    cardinality_new: 1,
+                    requires_confirmation: !auto_ok,
+                    auto_inherit_allowed: auto_ok,
+                    mirror_flipped,
+                    displacement_mm: canonical_f64(norm3(sub3(of.centroid_mm, nf.centroid_mm)))?,
+                    area_delta_mm2: canonical_f64(nf.area_mm2 - of.area_mm2)?,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // Any multi-candidate exact collisions (1-to-N, N-to-1, or N-to-M) are grouped into
+    // bipartite connected components and fail closed as SymmetryAmbiguous.
+    for start_oi in 0..old_fn {
+        if old_f_matched[start_oi] || exact_old_to_new[start_oi].is_empty() {
+            continue;
+        }
+        let mut old_comp: Vec<usize> = Vec::new();
+        let mut new_comp: Vec<usize> = Vec::new();
+        let mut q_old = vec![start_oi];
+        old_f_matched[start_oi] = true;
+        while let Some(oi) = q_old.pop() {
+            old_comp.push(oi);
+            for &ni in &exact_old_to_new[oi] {
+                if !new_f_matched[ni] {
+                    new_f_matched[ni] = true;
+                    new_comp.push(ni);
+                    for &oi2 in &exact_new_to_old[ni] {
+                        if !old_f_matched[oi2] {
+                            old_f_matched[oi2] = true;
+                            q_old.push(oi2);
+                        }
+                    }
+                }
+            }
+        }
+        if new_comp.is_empty() {
+            old_f_matched[start_oi] = false;
+            continue;
+        }
+        let mut old_ids: Vec<u32> = old_comp.iter().map(|&oi| old.aag.faces[oi].id).collect();
+        let mut new_ids: Vec<u32> = new_comp.iter().map(|&ni| new.aag.faces[ni].id).collect();
+        old_ids.sort_unstable();
+        new_ids.sort_unstable();
+        let old_occs: BTreeSet<u32> = old_comp.iter().map(|&oi| old.aag.faces[oi].occurrence_id).collect();
+        let new_occs: BTreeSet<u32> = new_comp.iter().map(|&ni| new.aag.faces[ni].occurrence_id).collect();
+        let mut orbit = old_comp.len().max(new_comp.len());
+        for &oi in &old_comp {
+            orbit = orbit.max(old_f_orbits[oi]);
+        }
+        for &ni in &new_comp {
+            orbit = orbit.max(new_f_orbits[ni]);
+        }
+        let mirror_flipped = old_comp.iter().any(|&oi| {
+            new_comp.iter().any(|&ni| {
+                old_occ_mirrored(old.aag.faces[oi].occurrence_id)
+                    != new_occ_mirrored(new.aag.faces[ni].occurrence_id)
+            })
+        });
+        let surface = old.aag.faces[old_comp[0]].surface.clone();
+        face_results.push(FaceCorrespondence {
+            classification: CorrespondenceClass::SymmetryAmbiguous,
+            old_face_ids: old_ids.clone(),
+            new_face_ids: new_ids.clone(),
+            old_occurrence_ids: old_occs.into_iter().collect(),
+            new_occurrence_ids: new_occs.into_iter().collect(),
+            surface,
+            automorphism_orbit_size: orbit,
+            cardinality_old: old_ids.len(),
+            cardinality_new: new_ids.len(),
+            requires_confirmation: true,
+            auto_inherit_allowed: false,
+            mirror_flipped,
+            displacement_mm: 0.0,
+            area_delta_mm2: 0.0,
+            reason: "multiple_exact_candidates".to_owned(),
+        });
+    }
+
+    // Stage 2a: Split 1 -> k (one unmatched old face covered by >=2 unmatched new faces on same carrier).
+    for oi in 0..old_fn {
+        if old_f_matched[oi] {
+            continue;
+        }
+        let of = &old.aag.faces[oi];
+        let mut pieces = Vec::new();
+        for ni in 0..new_fn {
+            if new_f_matched[ni] {
+                continue;
+            }
+            let nf = &new.aag.faces[ni];
+            if same_carrier_surface(of, nf, policy)
+                && bounds_contained(&nf.bounds_mm, &of.bounds_mm, policy.pos_tol_mm * 10.0)
+            {
+                pieces.push(ni);
+            }
+        }
+        if pieces.len() >= 2 {
+            let sum_area: f64 = pieces.iter().map(|&ni| new.aag.faces[ni].area_mm2).sum();
+            if rel_diff(sum_area, of.area_mm2) <= policy.area_rel_tol {
+                old_f_matched[oi] = true;
+                let mut new_ids = Vec::with_capacity(pieces.len());
+                let mut new_occs = BTreeSet::new();
+                let mut orbit = old_f_orbits[oi];
+                let mut mirror_flipped = false;
+                for ni in pieces {
+                    new_f_matched[ni] = true;
+                    new_ids.push(new.aag.faces[ni].id);
+                    new_occs.insert(new.aag.faces[ni].occurrence_id);
+                    orbit = orbit.max(new_f_orbits[ni]);
+                    if old_occ_mirrored(of.occurrence_id) != new_occ_mirrored(new.aag.faces[ni].occurrence_id) {
+                        mirror_flipped = true;
+                    }
+                }
+                new_ids.sort_unstable();
+                face_results.push(FaceCorrespondence {
+                    classification: CorrespondenceClass::Split1ToK,
+                    old_face_ids: vec![of.id],
+                    new_face_ids: new_ids.clone(),
+                    old_occurrence_ids: vec![of.occurrence_id],
+                    new_occurrence_ids: new_occs.into_iter().collect(),
+                    surface: of.surface.clone(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: 1,
+                    cardinality_new: new_ids.len(),
+                    requires_confirmation: true,
+                    auto_inherit_allowed: false,
+                    mirror_flipped,
+                    displacement_mm: 0.0,
+                    area_delta_mm2: canonical_f64(sum_area - of.area_mm2)?,
+                    reason: format!("carrier_surface_split_1_to_{}", new_ids.len()),
+                });
+            }
+        }
+    }
+
+    // Stage 2b: Merge k -> 1 (>=2 unmatched old faces merged into one unmatched new face on same carrier).
+    for ni in 0..new_fn {
+        if new_f_matched[ni] {
+            continue;
+        }
+        let nf = &new.aag.faces[ni];
+        let mut pieces = Vec::new();
+        for oi in 0..old_fn {
+            if old_f_matched[oi] {
+                continue;
+            }
+            let of = &old.aag.faces[oi];
+            if same_carrier_surface(of, nf, policy)
+                && bounds_contained(&of.bounds_mm, &nf.bounds_mm, policy.pos_tol_mm * 10.0)
+            {
+                pieces.push(oi);
+            }
+        }
+        if pieces.len() >= 2 {
+            let sum_area: f64 = pieces.iter().map(|&oi| old.aag.faces[oi].area_mm2).sum();
+            if rel_diff(sum_area, nf.area_mm2) <= policy.area_rel_tol {
+                new_f_matched[ni] = true;
+                let mut old_ids = Vec::with_capacity(pieces.len());
+                let mut old_occs = BTreeSet::new();
+                let mut orbit = new_f_orbits[ni];
+                let mut mirror_flipped = false;
+                for oi in pieces {
+                    old_f_matched[oi] = true;
+                    old_ids.push(old.aag.faces[oi].id);
+                    old_occs.insert(old.aag.faces[oi].occurrence_id);
+                    orbit = orbit.max(old_f_orbits[oi]);
+                    if old_occ_mirrored(old.aag.faces[oi].occurrence_id) != new_occ_mirrored(nf.occurrence_id) {
+                        mirror_flipped = true;
+                    }
+                }
+                old_ids.sort_unstable();
+                face_results.push(FaceCorrespondence {
+                    classification: CorrespondenceClass::MergeKTo1,
+                    old_face_ids: old_ids.clone(),
+                    new_face_ids: vec![nf.id],
+                    old_occurrence_ids: old_occs.into_iter().collect(),
+                    new_occurrence_ids: vec![nf.occurrence_id],
+                    surface: nf.surface.clone(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: old_ids.len(),
+                    cardinality_new: 1,
+                    requires_confirmation: true,
+                    auto_inherit_allowed: false,
+                    mirror_flipped,
+                    displacement_mm: 0.0,
+                    area_delta_mm2: canonical_f64(nf.area_mm2 - sum_area)?,
+                    reason: format!("carrier_surface_merge_{}_to_1", old_ids.len()),
+                });
+            }
+        }
+    }
+
+    // Stage 3: GeometricShift vs SymmetryAmbiguous for remaining unmatched faces.
+    let mut shift_candidates: Vec<(f64, usize, usize, bool)> = Vec::new(); // (score, oi, ni, tied)
+    let mut best_for_old: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
+    let cos_tol = policy.angle_tol_rad.cos();
+    for oi in 0..old_fn {
+        if old_f_matched[oi] {
+            continue;
+        }
+        let of = &old.aag.faces[oi];
+        let mut cands = Vec::new();
+        for ni in 0..new_fn {
+            if new_f_matched[ni] {
+                continue;
+            }
+            let nf = &new.aag.faces[ni];
+            if of.surface != nf.surface || of.material_side != nf.material_side {
+                continue;
+            }
+            let dist = norm3(sub3(of.centroid_mm, nf.centroid_mm));
+            if dist > policy.shift_max_mm {
+                continue;
+            }
+            let oriented_ok = match (&of.plane, &nf.plane, &of.cylinder, &nf.cylinder) {
+                (Some(pa), Some(pb), _, _) => dot3(pa.normal, pb.normal) >= cos_tol,
+                (_, _, Some(ca), Some(cb)) => {
+                    dot3(ca.axis_direction, cb.axis_direction).abs() >= cos_tol
+                }
+                _ => true,
+            };
+            let wl_exact = old_f_colors[oi] == new_f_colors[ni];
+            let area_rd = rel_diff(of.area_mm2, nf.area_mm2);
+            if !wl_exact && (!oriented_ok || area_rd > 0.35) {
+                continue;
+            }
+            let score = (if wl_exact { 0.0 } else { 10.0 }) + area_rd * 5.0 + dist / policy.shift_max_mm;
+            cands.push((score, ni));
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if !cands.is_empty() {
+            best_for_old.insert(oi, cands);
+        }
+    }
+    for (oi, cands) in &best_for_old {
+        let best_score = cands[0].0;
+        let tied = cands.len() >= 2 && (cands[1].0 - best_score).abs() <= 1e-4;
+        shift_candidates.push((best_score, *oi, cands[0].1, tied));
+    }
+    shift_candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    // Detect contention when multiple old faces prefer the same new face at equal score.
+    let mut new_claims: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
+    for &(score, oi, ni, _) in &shift_candidates {
+        new_claims.entry(ni).or_default().push((score, oi));
+    }
+
+    for (score, oi, ni, tied_old) in shift_candidates {
+        if old_f_matched[oi] || new_f_matched[ni] {
+            continue;
+        }
+        let tied_new = new_claims
+            .get(&ni)
+            .is_some_and(|v| v.len() >= 2 && (v[1].0 - score).abs() <= 1e-4);
+        old_f_matched[oi] = true;
+        new_f_matched[ni] = true;
+        let of = &old.aag.faces[oi];
+        let nf = &new.aag.faces[ni];
+        let orbit = old_f_orbits[oi].max(new_f_orbits[ni]);
+        let mirror_flipped = old_occ_mirrored(of.occurrence_id) != new_occ_mirrored(nf.occurrence_id);
+        let (classification, reason) = if tied_old || tied_new {
+            (CorrespondenceClass::SymmetryAmbiguous, "ambiguous_shift_tie".to_owned())
+        } else if mirror_flipped {
+            (CorrespondenceClass::SymmetryAmbiguous, "mirror_handedness_changed".to_owned())
+        } else if orbit > 1 {
+            (
+                CorrespondenceClass::SymmetryAmbiguous,
+                format!("shifted_with_automorphism_orbit_gt_1(orbit={orbit})"),
+            )
+        } else {
+            (CorrespondenceClass::GeometricShift, "unique_geometric_shift".to_owned())
+        };
+        face_results.push(FaceCorrespondence {
+            classification,
+            old_face_ids: vec![of.id],
+            new_face_ids: vec![nf.id],
+            old_occurrence_ids: vec![of.occurrence_id],
+            new_occurrence_ids: vec![nf.occurrence_id],
+            surface: of.surface.clone(),
+            automorphism_orbit_size: orbit,
+            cardinality_old: 1,
+            cardinality_new: 1,
+            requires_confirmation: true,
+            auto_inherit_allowed: false,
+            mirror_flipped,
+            displacement_mm: canonical_f64(norm3(sub3(of.centroid_mm, nf.centroid_mm)))?,
+            area_delta_mm2: canonical_f64(nf.area_mm2 - of.area_mm2)?,
+            reason,
+        });
+    }
+
+    // Stage 4: Remaining unmatched faces -> Deleted / Added.
+    for oi in 0..old_fn {
+        if !old_f_matched[oi] {
+            let of = &old.aag.faces[oi];
+            face_results.push(FaceCorrespondence {
+                classification: CorrespondenceClass::Deleted,
+                old_face_ids: vec![of.id],
+                new_face_ids: Vec::new(),
+                old_occurrence_ids: vec![of.occurrence_id],
+                new_occurrence_ids: Vec::new(),
+                surface: of.surface.clone(),
+                automorphism_orbit_size: old_f_orbits[oi],
+                cardinality_old: 1,
+                cardinality_new: 0,
+                requires_confirmation: true,
+                auto_inherit_allowed: false,
+                mirror_flipped: false,
+                displacement_mm: 0.0,
+                area_delta_mm2: canonical_f64(-of.area_mm2)?,
+                reason: "face_deleted_in_new_revision".to_owned(),
+            });
+        }
+    }
+    for ni in 0..new_fn {
+        if !new_f_matched[ni] {
+            let nf = &new.aag.faces[ni];
+            face_results.push(FaceCorrespondence {
+                classification: CorrespondenceClass::Added,
+                old_face_ids: Vec::new(),
+                new_face_ids: vec![nf.id],
+                old_occurrence_ids: Vec::new(),
+                new_occurrence_ids: vec![nf.occurrence_id],
+                surface: nf.surface.clone(),
+                automorphism_orbit_size: new_f_orbits[ni],
+                cardinality_old: 0,
+                cardinality_new: 1,
+                requires_confirmation: true,
+                auto_inherit_allowed: false,
+                mirror_flipped: false,
+                displacement_mm: 0.0,
+                area_delta_mm2: canonical_f64(nf.area_mm2)?,
+                reason: "face_added_in_new_revision".to_owned(),
+            });
+        }
+    }
+
+    face_results.sort_by(|a, b| {
+        (a.classification, &a.old_face_ids, &a.new_face_ids).cmp(&(
+            b.classification,
+            &b.old_face_ids,
+            &b.new_face_ids,
+        ))
+    });
+
+    // -----------------------------------------------------------------------
+    // 2. Bore Feature Correspondence
+    // -----------------------------------------------------------------------
+    let old_bn = old.bores.recognized.len();
+    let new_bn = new.bores.recognized.len();
+    let mut old_b_matched = vec![false; old_bn];
+    let mut new_b_matched = vec![false; new_bn];
+    let mut bore_results: Vec<BoreCorrespondence> = Vec::new();
+
+    let bore_coaxial = |a: &BoreFeature, b: &BoreFeature| -> bool {
+        dot3(a.axis_direction, b.axis_direction).abs() >= cos_tol
+            && norm3(sub3(a.axis_origin_mm, b.axis_origin_mm)) <= policy.pos_tol_mm
+    };
+    let aligned_z_span = |ref_bore: &BoreFeature, other: &BoreFeature| -> [f64; 2] {
+        if dot3(ref_bore.axis_direction, other.axis_direction) < 0.0 {
+            [-other.z_span_mm[1], -other.z_span_mm[0]]
+        } else {
+            other.z_span_mm
+        }
+    };
+
+    // Stage 1: Exact coaxial + radius + axial-span bore matches.
+    let mut b_exact_o2n: Vec<Vec<usize>> = vec![Vec::new(); old_bn];
+    let mut b_exact_n2o: Vec<Vec<usize>> = vec![Vec::new(); new_bn];
+    for (oi, ob) in old.bores.recognized.iter().enumerate() {
+        for (ni, nb) in new.bores.recognized.iter().enumerate() {
+            let nb_z = aligned_z_span(ob, nb);
+            if ob.classification == nb.classification
+                && bore_coaxial(ob, nb)
+                && (ob.radius_mm - nb.radius_mm).abs() <= policy.radius_tol_mm
+                && (ob.z_span_mm[0] - nb_z[0]).abs() <= policy.pos_tol_mm * 10.0
+                && (ob.z_span_mm[1] - nb_z[1]).abs() <= policy.pos_tol_mm * 10.0
+            {
+                b_exact_o2n[oi].push(ni);
+                b_exact_n2o[ni].push(oi);
+            }
+        }
+    }
+
+    for oi in 0..old_bn {
+        if b_exact_o2n[oi].len() == 1 {
+            let ni = b_exact_o2n[oi][0];
+            if b_exact_n2o[ni].len() == 1 {
+                old_b_matched[oi] = true;
+                new_b_matched[ni] = true;
+                let ob = &old.bores.recognized[oi];
+                let nb = &new.bores.recognized[ni];
+                let orbit = old_b_orbits[oi].max(new_b_orbits[ni]);
+                let mirror_flipped = old_occ_mirrored(ob.occurrence_id) != new_occ_mirrored(nb.occurrence_id);
+                let (classification, auto_ok, reason) = if mirror_flipped {
+                    (CorrespondenceClass::SymmetryAmbiguous, false, "mirror_handedness_changed".to_owned())
+                } else if orbit > 1 {
+                    (
+                        CorrespondenceClass::SymmetryAmbiguous,
+                        false,
+                        format!("symmetric_bore_pattern(orbit={orbit})"),
+                    )
+                } else {
+                    (CorrespondenceClass::ExactMatch, true, "unique_exact_bore_match".to_owned())
+                };
+                bore_results.push(BoreCorrespondence {
+                    classification,
+                    old_bore_ids: vec![ob.id],
+                    new_bore_ids: vec![nb.id],
+                    old_face_ids: ob.face_ids.clone(),
+                    new_face_ids: nb.face_ids.clone(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: 1,
+                    cardinality_new: 1,
+                    requires_confirmation: !auto_ok,
+                    auto_inherit_allowed: auto_ok,
+                    mirror_flipped,
+                    axis_displacement_mm: canonical_f64(norm3(sub3(ob.axis_origin_mm, nb.axis_origin_mm)))?,
+                    radius_delta_mm: canonical_f64(nb.radius_mm - ob.radius_mm)?,
+                    depth_delta_mm: canonical_f64(nb.depth_mm - ob.depth_mm)?,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // Multi-candidate exact bore collisions (1-to-N, N-to-1, or N-to-M) grouped via
+    // bipartite connected components fail closed as SymmetryAmbiguous.
+    for start_oi in 0..old_bn {
+        if old_b_matched[start_oi] || b_exact_o2n[start_oi].is_empty() {
+            continue;
+        }
+        let mut old_comp: Vec<usize> = Vec::new();
+        let mut new_comp: Vec<usize> = Vec::new();
+        let mut q_old = vec![start_oi];
+        old_b_matched[start_oi] = true;
+        while let Some(oi) = q_old.pop() {
+            old_comp.push(oi);
+            for &ni in &b_exact_o2n[oi] {
+                if !new_b_matched[ni] {
+                    new_b_matched[ni] = true;
+                    new_comp.push(ni);
+                    for &oi2 in &b_exact_n2o[ni] {
+                        if !old_b_matched[oi2] {
+                            old_b_matched[oi2] = true;
+                            q_old.push(oi2);
+                        }
+                    }
+                }
+            }
+        }
+        if new_comp.is_empty() {
+            old_b_matched[start_oi] = false;
+            continue;
+        }
+        let mut old_bids: Vec<u32> = old_comp.iter().map(|&oi| old.bores.recognized[oi].id).collect();
+        let mut new_bids: Vec<u32> = new_comp.iter().map(|&ni| new.bores.recognized[ni].id).collect();
+        old_bids.sort_unstable();
+        new_bids.sort_unstable();
+        let mut old_fids = BTreeSet::new();
+        let mut new_fids = BTreeSet::new();
+        let mut orbit = old_comp.len().max(new_comp.len());
+        for &oi in &old_comp {
+            old_fids.extend(old.bores.recognized[oi].face_ids.iter().copied());
+            orbit = orbit.max(old_b_orbits[oi]);
+        }
+        for &ni in &new_comp {
+            new_fids.extend(new.bores.recognized[ni].face_ids.iter().copied());
+            orbit = orbit.max(new_b_orbits[ni]);
+        }
+        let mirror_flipped = old_comp.iter().any(|&oi| {
+            new_comp.iter().any(|&ni| {
+                old_occ_mirrored(old.bores.recognized[oi].occurrence_id)
+                    != new_occ_mirrored(new.bores.recognized[ni].occurrence_id)
+            })
+        });
+        bore_results.push(BoreCorrespondence {
+            classification: CorrespondenceClass::SymmetryAmbiguous,
+            old_bore_ids: old_bids.clone(),
+            new_bore_ids: new_bids.clone(),
+            old_face_ids: old_fids.into_iter().collect(),
+            new_face_ids: new_fids.into_iter().collect(),
+            automorphism_orbit_size: orbit,
+            cardinality_old: old_bids.len(),
+            cardinality_new: new_bids.len(),
+            requires_confirmation: true,
+            auto_inherit_allowed: false,
+            mirror_flipped,
+            axis_displacement_mm: 0.0,
+            radius_delta_mm: 0.0,
+            depth_delta_mm: 0.0,
+            reason: "multiple_exact_bore_candidates".to_owned(),
+        });
+    }
+
+    // Stage 2a: Bore Split 1 -> k (coaxial equal-radius segments partitioning old bore's z-span).
+    for oi in 0..old_bn {
+        if old_b_matched[oi] {
+            continue;
+        }
+        let ob = &old.bores.recognized[oi];
+        let mut segs = Vec::new();
+        for ni in 0..new_bn {
+            if new_b_matched[ni] {
+                continue;
+            }
+            let nb = &new.bores.recognized[ni];
+            let nb_z = aligned_z_span(ob, nb);
+            if bore_coaxial(ob, nb)
+                && (ob.radius_mm - nb.radius_mm).abs() <= policy.radius_tol_mm
+                && nb_z[0] >= ob.z_span_mm[0] - policy.pos_tol_mm * 10.0
+                && nb_z[1] <= ob.z_span_mm[1] + policy.pos_tol_mm * 10.0
+            {
+                segs.push(ni);
+            }
+        }
+        if segs.len() >= 2 {
+            let sum_depth: f64 = segs.iter().map(|&ni| new.bores.recognized[ni].depth_mm).sum();
+            let depth_tol = policy.pos_tol_mm * 10.0 * (segs.len() as f64);
+            if sum_depth > 0.0 && sum_depth <= ob.depth_mm + depth_tol {
+                old_b_matched[oi] = true;
+                let mut new_bids = Vec::new();
+                let mut new_fids = BTreeSet::new();
+                let mut orbit = old_b_orbits[oi];
+                let mut mirror_flipped = false;
+                for ni in segs {
+                    new_b_matched[ni] = true;
+                    let nb = &new.bores.recognized[ni];
+                    new_bids.push(nb.id);
+                    new_fids.extend(nb.face_ids.iter().copied());
+                    orbit = orbit.max(new_b_orbits[ni]);
+                    if old_occ_mirrored(ob.occurrence_id) != new_occ_mirrored(nb.occurrence_id) {
+                        mirror_flipped = true;
+                    }
+                }
+                new_bids.sort_unstable();
+                bore_results.push(BoreCorrespondence {
+                    classification: CorrespondenceClass::Split1ToK,
+                    old_bore_ids: vec![ob.id],
+                    new_bore_ids: new_bids.clone(),
+                    old_face_ids: ob.face_ids.clone(),
+                    new_face_ids: new_fids.into_iter().collect(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: 1,
+                    cardinality_new: new_bids.len(),
+                    requires_confirmation: true,
+                    auto_inherit_allowed: false,
+                    mirror_flipped,
+                    axis_displacement_mm: 0.0,
+                    radius_delta_mm: 0.0,
+                    depth_delta_mm: canonical_f64(sum_depth - ob.depth_mm)?,
+                    reason: format!("coaxial_bore_split_1_to_{}", new_bids.len()),
+                });
+            }
+        }
+    }
+
+    // Stage 2b: Bore Merge k -> 1.
+    for ni in 0..new_bn {
+        if new_b_matched[ni] {
+            continue;
+        }
+        let nb = &new.bores.recognized[ni];
+        let mut segs = Vec::new();
+        for oi in 0..old_bn {
+            if old_b_matched[oi] {
+                continue;
+            }
+            let ob = &old.bores.recognized[oi];
+            let ob_z = aligned_z_span(nb, ob);
+            if bore_coaxial(ob, nb)
+                && (ob.radius_mm - nb.radius_mm).abs() <= policy.radius_tol_mm
+                && ob_z[0] >= nb.z_span_mm[0] - policy.pos_tol_mm * 10.0
+                && ob_z[1] <= nb.z_span_mm[1] + policy.pos_tol_mm * 10.0
+            {
+                segs.push(oi);
+            }
+        }
+        if segs.len() >= 2 {
+            let sum_depth: f64 = segs.iter().map(|&oi| old.bores.recognized[oi].depth_mm).sum();
+            let depth_tol = policy.pos_tol_mm * 10.0 * (segs.len() as f64);
+            if sum_depth > 0.0 && sum_depth <= nb.depth_mm + depth_tol {
+                new_b_matched[ni] = true;
+                let mut old_bids = Vec::new();
+                let mut old_fids = BTreeSet::new();
+                let mut orbit = new_b_orbits[ni];
+                let mut mirror_flipped = false;
+                for oi in segs {
+                    old_b_matched[oi] = true;
+                    let ob = &old.bores.recognized[oi];
+                    old_bids.push(ob.id);
+                    old_fids.extend(ob.face_ids.iter().copied());
+                    orbit = orbit.max(old_b_orbits[oi]);
+                    if old_occ_mirrored(ob.occurrence_id) != new_occ_mirrored(nb.occurrence_id) {
+                        mirror_flipped = true;
+                    }
+                }
+                old_bids.sort_unstable();
+                bore_results.push(BoreCorrespondence {
+                    classification: CorrespondenceClass::MergeKTo1,
+                    old_bore_ids: old_bids.clone(),
+                    new_bore_ids: vec![nb.id],
+                    old_face_ids: old_fids.into_iter().collect(),
+                    new_face_ids: nb.face_ids.clone(),
+                    automorphism_orbit_size: orbit,
+                    cardinality_old: old_bids.len(),
+                    cardinality_new: 1,
+                    requires_confirmation: true,
+                    auto_inherit_allowed: false,
+                    mirror_flipped,
+                    axis_displacement_mm: 0.0,
+                    radius_delta_mm: 0.0,
+                    depth_delta_mm: canonical_f64(nb.depth_mm - sum_depth)?,
+                    reason: format!("coaxial_bore_merge_{}_to_1", old_bids.len()),
+                });
+            }
+        }
+    }
+
+    // Stage 3: Bore GeometricShift vs SymmetryAmbiguous.
+    let mut b_shifts: Vec<(f64, usize, usize, bool)> = Vec::new();
+    for oi in 0..old_bn {
+        if old_b_matched[oi] {
+            continue;
+        }
+        let ob = &old.bores.recognized[oi];
+        let mut cands = Vec::new();
+        for ni in 0..new_bn {
+            if new_b_matched[ni] {
+                continue;
+            }
+            let nb = &new.bores.recognized[ni];
+            if ob.classification != nb.classification
+                || dot3(ob.axis_direction, nb.axis_direction).abs() < cos_tol
+            {
+                continue;
+            }
+            let axis_disp = norm3(sub3(ob.axis_origin_mm, nb.axis_origin_mm));
+            let r_delta = (nb.radius_mm - ob.radius_mm).abs();
+            let d_delta = (nb.depth_mm - ob.depth_mm).abs();
+            if axis_disp > policy.shift_max_mm || r_delta > ob.radius_mm * 0.5 + 1.0 {
+                continue;
+            }
+            let sig_same = old_b_sigs[oi] == new_b_sigs[ni];
+            let score = (if sig_same { 0.0 } else { 5.0 })
+                + (r_delta / ob.radius_mm.max(1.0)) * 4.0
+                + (d_delta / ob.depth_mm.max(1.0)) * 2.0
+                + axis_disp / policy.shift_max_mm;
+            cands.push((score, ni));
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if !cands.is_empty() {
+            let tied = cands.len() >= 2 && (cands[1].0 - cands[0].0).abs() <= 1e-4;
+            b_shifts.push((cands[0].0, oi, cands[0].1, tied));
+        }
+    }
+    b_shifts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut b_claims: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
+    for &(score, oi, ni, _) in &b_shifts {
+        b_claims.entry(ni).or_default().push((score, oi));
+    }
+    for (score, oi, ni, tied_old) in b_shifts {
+        if old_b_matched[oi] || new_b_matched[ni] {
+            continue;
+        }
+        let tied_new = b_claims
+            .get(&ni)
+            .is_some_and(|v| v.len() >= 2 && (v[1].0 - score).abs() <= 1e-4);
+        old_b_matched[oi] = true;
+        new_b_matched[ni] = true;
+        let ob = &old.bores.recognized[oi];
+        let nb = &new.bores.recognized[ni];
+        let orbit = old_b_orbits[oi].max(new_b_orbits[ni]);
+        let mirror_flipped = old_occ_mirrored(ob.occurrence_id) != new_occ_mirrored(nb.occurrence_id);
+        let (classification, reason) = if tied_old || tied_new {
+            (CorrespondenceClass::SymmetryAmbiguous, "ambiguous_bore_shift_tie".to_owned())
+        } else if mirror_flipped {
+            (CorrespondenceClass::SymmetryAmbiguous, "mirror_handedness_changed".to_owned())
+        } else if orbit > 1 {
+            (
+                CorrespondenceClass::SymmetryAmbiguous,
+                format!("shifted_symmetric_bore_pattern(orbit={orbit})"),
+            )
+        } else {
+            (CorrespondenceClass::GeometricShift, "unique_bore_geometric_shift".to_owned())
+        };
+        bore_results.push(BoreCorrespondence {
+            classification,
+            old_bore_ids: vec![ob.id],
+            new_bore_ids: vec![nb.id],
+            old_face_ids: ob.face_ids.clone(),
+            new_face_ids: nb.face_ids.clone(),
+            automorphism_orbit_size: orbit,
+            cardinality_old: 1,
+            cardinality_new: 1,
+            requires_confirmation: true,
+            auto_inherit_allowed: false,
+            mirror_flipped,
+            axis_displacement_mm: canonical_f64(norm3(sub3(ob.axis_origin_mm, nb.axis_origin_mm)))?,
+            radius_delta_mm: canonical_f64(nb.radius_mm - ob.radius_mm)?,
+            depth_delta_mm: canonical_f64(nb.depth_mm - ob.depth_mm)?,
+            reason,
+        });
+    }
+
+    // Stage 4: Deleted / Added bores.
+    for oi in 0..old_bn {
+        if !old_b_matched[oi] {
+            let ob = &old.bores.recognized[oi];
+            bore_results.push(BoreCorrespondence {
+                classification: CorrespondenceClass::Deleted,
+                old_bore_ids: vec![ob.id],
+                new_bore_ids: Vec::new(),
+                old_face_ids: ob.face_ids.clone(),
+                new_face_ids: Vec::new(),
+                automorphism_orbit_size: old_b_orbits[oi],
+                cardinality_old: 1,
+                cardinality_new: 0,
+                requires_confirmation: true,
+                auto_inherit_allowed: false,
+                mirror_flipped: false,
+                axis_displacement_mm: 0.0,
+                radius_delta_mm: 0.0,
+                depth_delta_mm: canonical_f64(-ob.depth_mm)?,
+                reason: "bore_deleted_in_new_revision".to_owned(),
+            });
+        }
+    }
+    for ni in 0..new_bn {
+        if !new_b_matched[ni] {
+            let nb = &new.bores.recognized[ni];
+            bore_results.push(BoreCorrespondence {
+                classification: CorrespondenceClass::Added,
+                old_bore_ids: Vec::new(),
+                new_bore_ids: vec![nb.id],
+                old_face_ids: Vec::new(),
+                new_face_ids: nb.face_ids.clone(),
+                automorphism_orbit_size: new_b_orbits[ni],
+                cardinality_old: 0,
+                cardinality_new: 1,
+                requires_confirmation: true,
+                auto_inherit_allowed: false,
+                mirror_flipped: false,
+                axis_displacement_mm: 0.0,
+                radius_delta_mm: 0.0,
+                depth_delta_mm: canonical_f64(nb.depth_mm)?,
+                reason: "bore_added_in_new_revision".to_owned(),
+            });
+        }
+    }
+
+    bore_results.sort_by(|a, b| {
+        (a.classification, &a.old_bore_ids, &a.new_bore_ids).cmp(&(
+            b.classification,
+            &b.old_bore_ids,
+            &b.new_bore_ids,
+        ))
+    });
+
+    // Enforce global fail-closed invariants on every emitted correspondence record.
+    for f in &face_results {
+        let should_auto = f.classification == CorrespondenceClass::ExactMatch
+            && f.cardinality_old == 1
+            && f.cardinality_new == 1
+            && f.automorphism_orbit_size == 1
+            && !f.mirror_flipped;
+        if f.auto_inherit_allowed != should_auto || f.requires_confirmation == should_auto {
+            return Err("invalid_output");
+        }
+    }
+    for b in &bore_results {
+        let should_auto = b.classification == CorrespondenceClass::ExactMatch
+            && b.cardinality_old == 1
+            && b.cardinality_new == 1
+            && b.automorphism_orbit_size == 1
+            && !b.mirror_flipped;
+        if b.auto_inherit_allowed != should_auto || b.requires_confirmation == should_auto {
+            return Err("invalid_output");
+        }
+    }
+
+    let face_summary = summarize_correspondence(&face_results, |f| f.classification, |f| f.requires_confirmation);
+    let bore_summary = summarize_correspondence(&bore_results, |b| b.classification, |b| b.requires_confirmation);
+    let requires_confirmation = !face_summary.all_auto_inheritable || !bore_summary.all_auto_inheritable;
+
+    Ok(CorrespondenceV1 {
+        schema_version: 1,
+        kind: "correspond.v1".to_owned(),
+        old_step_sha256: old.step_sha256.clone(),
+        new_step_sha256: new.step_sha256.clone(),
+        policy: policy.clone(),
+        face_summary,
+        bore_summary,
+        faces: face_results,
+        bores: bore_results,
+        requires_confirmation,
+    })
+}
+
 #[cfg(test)]
 mod v2_unit_tests {
     use super::*;
