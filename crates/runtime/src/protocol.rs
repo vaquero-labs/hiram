@@ -87,7 +87,7 @@ impl MemoryBudget {
 }
 
 pub const MAX_HEADER: usize = 65536;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Wire {
     pub uploads: &'static [(&'static str, usize)],
     pub roles: &'static [&'static str],
@@ -156,7 +156,7 @@ fn metadata<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Metad
     d.deserialize_map(Fields)
 }
 
-#[derive(Default, Clone, Deserialize, Serialize)]
+#[derive(Default, Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Labels {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,7 +215,7 @@ struct Get {
     role: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Put {
     pub kind: String,

@@ -1,11 +1,13 @@
-//! Zero-dependency authenticated HTTP/1.1 loopback server (`SERVE`, `HTTP`, `SSE`).
+//! Zero-dependency authenticated HTTP/1.1 loopback server (`SERVE`, `HTTP`, `SSE`, `WATCH`, `FLIGHT`).
+use crate::flight::FlightService;
 use crate::schema::{OpenApiDialect, emit_openapi_json};
-use crate::service::{GatewayService, PrincipalPolicy, ServiceError};
+use crate::service::{GatewayService, ServiceError};
+use crate::v2_routes::{V2Runtime, handle_v2_route};
+use crate::ws::WsReactorConfig;
 use hiram_wire::{
-    AckOperationRequest, CAM_MAX_INPUT, CamVerifyRequest, CamVerifyV2Request, FdmSliceRequest,
-    FdmVerifyRequest, FileAnalyzeRequest, FileCenterOfMassRequest, FileConvertRequest,
-    FileMassRequest, FileMeasureRequest, Labels, SLICE_MAX_INPUT, VERIFY_FDM_MAX_INPUT,
-    base64_decode, object,
+    AckOperationRequest, CAM_MAX_INPUT, CamVerifyRequest, FdmSliceRequest, FdmVerifyRequest,
+    FileAnalyzeRequest, FileCenterOfMassRequest, FileConvertRequest, FileMassRequest,
+    FileMeasureRequest, Labels, SLICE_MAX_INPUT, VERIFY_FDM_MAX_INPUT, base64_decode, object,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -25,6 +27,8 @@ pub struct HttpServerOptions {
     pub allow_non_loopback: bool,
     pub sse_poll_interval: Duration,
     pub sse_max_duration: Duration,
+    pub ws_config: WsReactorConfig,
+    pub flight_service: Option<Arc<FlightService>>,
 }
 
 impl Default for HttpServerOptions {
@@ -34,6 +38,8 @@ impl Default for HttpServerOptions {
             allow_non_loopback: false,
             sse_poll_interval: Duration::from_millis(50),
             sse_max_duration: Duration::from_secs(30),
+            ws_config: WsReactorConfig::default(),
+            flight_service: None,
         }
     }
 }
@@ -42,6 +48,7 @@ pub struct ServerHandle {
     addr: SocketAddr,
     stop: UnixStream,
     accept_thread: Option<JoinHandle<()>>,
+    v2: Arc<V2Runtime>,
 }
 
 impl ServerHandle {
@@ -53,7 +60,12 @@ impl ServerHandle {
         format!("http://{}", self.addr)
     }
 
+    pub fn v2(&self) -> &Arc<V2Runtime> {
+        &self.v2
+    }
+
     pub fn shutdown(&mut self) {
+        self.v2.shutdown();
         if let Some(h) = self.accept_thread.take() {
             let _ = self.stop.shutdown(std::net::Shutdown::Write);
             let _ = h.join();
@@ -85,6 +97,10 @@ pub fn start_server(
 
     let openapi_31: Arc<Vec<u8>> = Arc::new(emit_openapi_json(OpenApiDialect::V31).into_bytes());
     let openapi_32: Arc<Vec<u8>> = Arc::new(emit_openapi_json(OpenApiDialect::V32).into_bytes());
+    let flight = opts
+        .flight_service
+        .unwrap_or_else(|| Arc::new(FlightService::new_random()));
+    let v2 = V2Runtime::start(service.clone(), opts.ws_config, flight)?;
 
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(128);
     let rx = Arc::new(Mutex::new(rx));
@@ -94,6 +110,7 @@ pub fn start_server(
         let svc = service.clone();
         let o31 = openapi_31.clone();
         let o32 = openapi_32.clone();
+        let v2_rt = v2.clone();
         let sse_poll = opts.sse_poll_interval;
         let sse_max = opts.sse_max_duration;
         thread::spawn(move || {
@@ -101,7 +118,7 @@ pub fn start_server(
                 let stream = rx.lock().unwrap().recv();
                 let Ok(stream) = stream else { break };
                 let _ = stream.set_nonblocking(false);
-                handle_connection(stream, &svc, &o31, &o32, sse_poll, sse_max);
+                handle_connection(stream, &svc, &o31, &o32, &v2_rt, sse_poll, sse_max);
             }
         });
     }
@@ -142,7 +159,7 @@ pub fn start_server(
         }
     });
 
-    Ok(ServerHandle { addr, stop, accept_thread: Some(accept_thread) })
+    Ok(ServerHandle { addr, stop, accept_thread: Some(accept_thread), v2 })
 }
 
 pub struct HttpRequest {
@@ -405,7 +422,7 @@ fn write_response(
     let _ = stream.flush();
 }
 
-fn write_json(
+pub(crate) fn write_json(
     stream: &mut TcpStream,
     status: u16,
     extra_headers: &[(&str, &str)],
@@ -415,7 +432,7 @@ fn write_json(
     write_response(stream, status, "application/json", extra_headers, &body);
 }
 
-fn write_error(stream: &mut TcpStream, err: &ServiceError) {
+pub(crate) fn write_error(stream: &mut TcpStream, err: &ServiceError) {
     let body = serde_json::to_vec(&err.to_response()).unwrap_or_else(|_| b"{}".to_vec());
     write_response(stream, err.status, "application/json", &[], &body);
 }
@@ -438,6 +455,7 @@ fn handle_connection(
     service: &GatewayService,
     openapi_31: &[u8],
     openapi_32: &[u8],
+    v2: &V2Runtime,
     sse_poll: Duration,
     sse_max: Duration,
 ) {
@@ -461,7 +479,7 @@ fn handle_connection(
 
     // Wave 2B `/v2/` dispatch seam (WebSocket `/v2/ws/session`, Flight, and `/v2/cam/verify`).
     if req.path.starts_with("/v2/") {
-        handle_v2_route(&mut stream, req, service);
+        handle_v2_route(stream, req, service, v2);
         return;
     }
 
@@ -912,82 +930,6 @@ fn handle_connection(
                 );
                 write_error(&mut stream, &err);
             }
-        }
-    }
-}
-
-/// Reserved `/v2/` HTTP dispatch seam for Wave 2A (`POST /v2/cam/verify`)
-/// and Wave 2B (`ws.rs` `/v2/ws/session`, `flight.rs`, `v2_routes.rs`).
-fn handle_v2_route(stream: &mut TcpStream, req: HttpRequest, service: &GatewayService) {
-    let principal: PrincipalPolicy = match service.authenticate(req.header("authorization")) {
-        Ok(p) => p,
-        Err(e) => {
-            write_error(stream, &e);
-            return;
-        }
-    };
-    match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v2/cam/verify") => {
-            let key = req.header("idempotency-key");
-            let res = parse_strict_json::<CamVerifyV2Request>(&req.body).and_then(|r| {
-                let prog = base64_decode(&r.program_base64, CAM_MAX_INPUT)
-                    .map_err(|e| ServiceError::new(400, e, "invalid programBase64", false))?;
-                let ctx = base64_decode(&r.context_base64, CAM_MAX_INPUT)
-                    .map_err(|e| ServiceError::new(400, e, "invalid contextBase64", false))?;
-                let mesh = match r.mesh_base64 {
-                    Some(ref b64) => Some(
-                        base64_decode(b64, CAM_MAX_INPUT)
-                            .map_err(|e| ServiceError::new(400, e, "invalid meshBase64", false))?,
-                    ),
-                    None => None,
-                };
-                let face_map = match r.face_map_base64 {
-                    Some(ref b64) => Some(
-                        base64_decode(b64, 16 << 20)
-                            .map_err(|e| ServiceError::new(400, e, "invalid faceMapBase64", false))?,
-                    ),
-                    None => None,
-                };
-                let reference = match r.reference_base64 {
-                    Some(ref b64) => Some(
-                        base64_decode(b64, CAM_MAX_INPUT)
-                            .map_err(|e| ServiceError::new(400, e, "invalid referenceBase64", false))?,
-                    ),
-                    None => None,
-                };
-                let labels = Labels { tags: r.tags, metadata: r.metadata };
-                service.submit_cam_verify_v2(
-                    &principal,
-                    key,
-                    prog,
-                    ctx,
-                    r.controller_dialect.as_deref(),
-                    r.controller_policy,
-                    mesh,
-                    face_map,
-                    r.model_reference,
-                    r.dexel_pitch_mm,
-                    reference,
-                    r.pins,
-                    labels,
-                )
-            });
-            match res {
-                Ok(out) => {
-                    let loc = out.operation.links.self_href.clone();
-                    write_json(stream, out.http_status, &[("Location", &loc)], &out.operation);
-                }
-                Err(e) => write_error(stream, &e),
-            }
-        }
-        _ => {
-            let err = ServiceError::new(
-                404,
-                "not_found",
-                format!("no route for {} {}", req.method, req.path),
-                false,
-            );
-            write_error(stream, &err);
         }
     }
 }

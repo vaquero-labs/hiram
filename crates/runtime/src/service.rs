@@ -5,8 +5,13 @@ use crate::platform::{
     same_user, shutdown_fd, shutdown_requested, with_fork_lock,
 };
 use crate::protocol::*;
+use crate::v2_protocol::{GetFdTarget, V2_MAX_WATCH_CREDITS, V2Op};
+use crate::v2_reactor::{
+    PutStreamManager, PutStreamStep, V2Bridge, V2InboundRequest, V2ReactorHandle,
+    format_watch_event, listen_v2,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -162,10 +167,214 @@ struct CallRequest {
 
 enum Event<O> {
     Call(CallRequest),
+    V2Call(V2InboundRequest),
+    V2Disconnected { conn_id: u64 },
     Finished { token: String, output: Result<O> },
     MemoryFreed,
     TransportClosed,
     Shutdown,
+}
+
+const MAX_WATCH_QUEUE: usize = 64;
+
+struct WatchSubscriber {
+    conn_id: u64,
+    stream_id: u32,
+    cursor: u64,
+    head: u64,
+    credits: u32,
+    gap: bool,
+    pending: VecDeque<(u64, Value)>,
+}
+
+/// Race-free watch registry owned strictly by the single-threaded `supervise()` loop.
+///
+/// Subscribers are inserted into `by_key` BEFORE reading head revision `H` from SQLite,
+/// guaranteeing zero missed transitions between subscription and initial snapshot.
+#[derive(Default)]
+struct WatchRegistry {
+    by_key: BTreeMap<String, Vec<WatchSubscriber>>,
+}
+
+impl WatchRegistry {
+    fn total_subscribers(&self) -> usize {
+        self.by_key.values().map(Vec::len).sum()
+    }
+
+    fn watched_keys(&self) -> Vec<String> {
+        self.by_key.keys().cloned().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subscribe<A: Adapter>(
+        &mut self,
+        conn_id: u64,
+        stream_id: u32,
+        req_id: Option<&str>,
+        key: String,
+        after_revision: u64,
+        credits: u32,
+        db: &Journal<A>,
+        v2: &V2ReactorHandle,
+    ) -> Result<()> {
+        let granted = credits.clamp(1, V2_MAX_WATCH_CREDITS);
+        // Step 1: Register subscriber BEFORE reading authoritative head H (race-free!).
+        let list = self.by_key.entry(key.clone()).or_default();
+        list.retain(|s| !(s.conn_id == conn_id && s.stream_id == stream_id));
+        list.push(WatchSubscriber {
+            conn_id,
+            stream_id,
+            cursor: after_revision,
+            head: after_revision,
+            credits: granted,
+            gap: false,
+            pending: VecDeque::new(),
+        });
+
+        // Step 2: Read authoritative head H AFTER registration.
+        let initial = db.lookup_job_snapshot(&key)?;
+        let head_rev = initial.as_ref().map(|(r, _)| *r).unwrap_or(0);
+
+        // Send initial subscription confirmation on the stream.
+        v2.send_ok(
+            conn_id,
+            stream_id,
+            req_id,
+            json!({
+                "subscribed": true,
+                "key": key,
+                "afterRevision": after_revision,
+                "headRevision": head_rev,
+                "credits": granted,
+                "activeWatchers": self.total_subscribers(),
+            }),
+            Vec::new(),
+            None,
+            None,
+        );
+
+        // Step 3: If head > after_revision, immediately emit/queue initial catch-up snapshot.
+        if let Some((rev, snap)) = initial
+            && rev > after_revision
+            && let Some(sub) = self
+                .by_key
+                .get_mut(&key)
+                .and_then(|l| l.iter_mut().find(|s| s.conn_id == conn_id && s.stream_id == stream_id))
+        {
+            sub.head = sub.head.max(rev);
+            let is_resync = rev > after_revision.saturating_add(1);
+            if sub.credits > 0 {
+                sub.credits -= 1;
+                sub.cursor = sub.cursor.max(rev).min(sub.head);
+                debug_assert!(sub.cursor <= sub.head);
+                let ev = format_watch_event(&key, sub.cursor, sub.head, is_resync, &snap);
+                v2.send_event(conn_id, stream_id, "watch_update", ev);
+            } else {
+                sub.pending.push_back((rev, snap));
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_key(&mut self, key: &str, revision: u64, snapshot: &Value, v2: &V2ReactorHandle) {
+        let Some(list) = self.by_key.get_mut(key) else {
+            return;
+        };
+        for sub in list.iter_mut() {
+            if revision <= sub.cursor {
+                continue;
+            }
+            let old_cursor = sub.cursor;
+            if revision > sub.head {
+                sub.head = revision;
+            }
+            if sub.credits > 0 && sub.pending.is_empty() && !sub.gap {
+                sub.credits -= 1;
+                let resync = revision > sub.cursor.saturating_add(1);
+                sub.cursor = revision.min(sub.head);
+                debug_assert!(old_cursor <= sub.cursor && sub.cursor <= sub.head);
+                let ev = format_watch_event(key, sub.cursor, sub.head, resync, snapshot);
+                v2.send_event(sub.conn_id, sub.stream_id, "watch_update", ev);
+            } else if sub.pending.len() < MAX_WATCH_QUEUE && !sub.gap {
+                sub.pending.push_back((revision, snapshot.clone()));
+            } else {
+                // Bounded credit queue saturated: coalesce to authoritative resync.
+                sub.pending.clear();
+                sub.gap = true;
+                sub.pending.push_back((revision, snapshot.clone()));
+            }
+        }
+    }
+
+    fn add_credits<A: Adapter>(
+        &mut self,
+        conn_id: u64,
+        stream_id: u32,
+        add: u32,
+        db: &Journal<A>,
+        v2: &V2ReactorHandle,
+    ) -> Result<u32> {
+        for (key, list) in self.by_key.iter_mut() {
+            if let Some(sub) =
+                list.iter_mut().find(|s| s.conn_id == conn_id && s.stream_id == stream_id)
+            {
+                sub.credits = sub.credits.saturating_add(add).min(V2_MAX_WATCH_CREDITS);
+                if sub.gap && sub.credits > 0 {
+                    // Authoritative lookup resync preserving old.cursor <= new.cursor == new.head.
+                    sub.pending.clear();
+                    sub.gap = false;
+                    if let Some((head_rev, snap)) = db.lookup_job_snapshot(key)? {
+                        sub.head = sub.head.max(head_rev);
+                        if sub.head > sub.cursor {
+                            let old_cursor = sub.cursor;
+                            sub.credits -= 1;
+                            sub.cursor = sub.head;
+                            debug_assert!(old_cursor <= sub.cursor && sub.cursor == sub.head);
+                            let ev = format_watch_event(key, sub.cursor, sub.head, true, &snap);
+                            v2.send_event(conn_id, stream_id, "watch_update", ev);
+                        }
+                    }
+                }
+                while sub.credits > 0 {
+                    let Some((rev, snap)) = sub.pending.pop_front() else {
+                        break;
+                    };
+                    if rev <= sub.cursor {
+                        continue;
+                    }
+                    let old_cursor = sub.cursor;
+                    let resync = rev > sub.cursor.saturating_add(1);
+                    sub.credits -= 1;
+                    sub.cursor = rev.min(sub.head);
+                    debug_assert!(old_cursor <= sub.cursor && sub.cursor <= sub.head);
+                    let ev = format_watch_event(key, sub.cursor, sub.head, resync, &snap);
+                    v2.send_event(conn_id, stream_id, "watch_update", ev);
+                }
+                return Ok(sub.credits);
+            }
+        }
+        Err("unknown_key")
+    }
+
+    fn cancel(&mut self, conn_id: u64, stream_id: u32) -> bool {
+        let mut removed = false;
+        self.by_key.retain(|_, list| {
+            let before = list.len();
+            list.retain(|s| !(s.conn_id == conn_id && s.stream_id == stream_id));
+            if list.len() != before {
+                removed = true;
+            }
+            !list.is_empty()
+        });
+        removed
+    }
+
+    fn remove_conn(&mut self, conn_id: u64) {
+        self.by_key.retain(|_, list| {
+            list.retain(|s| s.conn_id != conn_id);
+            !list.is_empty()
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -538,6 +747,7 @@ fn transition_error(conn: &mut Conn, id: &str, code: &'static str, bridge: &Clie
     step_write(conn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_read(
     conn_id: u64,
     conn: &mut Conn,
@@ -1065,16 +1275,33 @@ pub fn serve<A: Adapter, E: Executor<A>>(
     socket: Option<PathBuf>,
 ) -> Result<()> {
     let mem = Arc::new(MemoryBudget::new(A::IN_FLIGHT_MEMORY.max(A::WIRE.output).max(MAX_HEADER)));
-    serve_with_budget(db, engine, capabilities, workers, timeout, socket, mem)
+    serve_with_budget_and_v2(db, engine, capabilities, workers, timeout, socket, None, mem)
 }
 
-fn serve_with_budget<A: Adapter, E: Executor<A>>(
+/// Serve both the frozen v1 socket (`run/worker.sock`, optional) and the multiplexed
+/// UDS v2 socket (`run/worker-v2.sock`, optional) against the same single-writer `Journal`.
+pub fn serve_v2<A: Adapter, E: Executor<A>>(
+    db: &Journal<A>,
+    engine: Option<E>,
+    capabilities: Value,
+    workers: usize,
+    timeout: u64,
+    v1_socket: Option<PathBuf>,
+    v2_socket: Option<PathBuf>,
+) -> Result<()> {
+    let mem = Arc::new(MemoryBudget::new(A::IN_FLIGHT_MEMORY.max(A::WIRE.output).max(MAX_HEADER)));
+    serve_with_budget_and_v2(db, engine, capabilities, workers, timeout, v1_socket, v2_socket, mem)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_with_budget_and_v2<A: Adapter, E: Executor<A>>(
     db: &Journal<A>,
     engine: Option<E>,
     capabilities: Value,
     workers: usize,
     timeout: u64,
     socket: Option<PathBuf>,
+    v2_socket: Option<PathBuf>,
     mem: Arc<MemoryBudget>,
 ) -> Result<()> {
     let wire = A::WIRE;
@@ -1084,10 +1311,32 @@ fn serve_with_budget<A: Adapter, E: Executor<A>>(
     let bridge = ClientBridge::new(event_tx.clone(), gate, mem_notify_pending.clone());
 
     let mut reactor_state: Option<(Arc<ReactorControl>, thread::JoinHandle<()>, PathBuf)> = None;
+    let mut v2_state: Option<(V2ReactorHandle, thread::JoinHandle<()>, PathBuf)> = None;
+
+    if let Some(path) = v2_socket {
+        let req_tx = event_tx.clone();
+        let disc_tx = event_tx.clone();
+        let mem_tx = event_tx.clone();
+        let mem_flag = mem_notify_pending.clone();
+        let v2_bridge = V2Bridge::new(
+            move |req| req_tx.send(Event::V2Call(req)).map_err(|_| "unavailable"),
+            move |conn_id| {
+                let _ = disc_tx.send(Event::V2Disconnected { conn_id });
+            },
+            move || {
+                if !mem_flag.swap(true, Ordering::AcqRel) {
+                    let _ = mem_tx.send(Event::MemoryFreed);
+                }
+            },
+        );
+        let (handle, join) = listen_v2(wire, &path, db.authority.clone(), v2_bridge, mem.clone())?;
+        v2_state = Some((handle, join, path));
+    }
+
     if let Some(path) = socket {
         let (ctrl, handle) = listen(wire, &path, db.authority.clone(), bridge.clone(), mem.clone())?;
         reactor_state = Some((ctrl, handle, path));
-    } else {
+    } else if v2_state.is_none() {
         let authority = db.authority.clone();
         let stdio_bridge = bridge.clone();
         let stdio_mem = mem.clone();
@@ -1105,6 +1354,7 @@ fn serve_with_budget<A: Adapter, E: Executor<A>>(
     }
 
     let reactor_ctrl = reactor_state.as_ref().map(|(c, _, _)| c.clone());
+    let v2_handle = v2_state.as_ref().map(|(h, _, _)| h.clone());
     let watcher = ShutdownWatcher::spawn(event_tx.clone(), reactor_ctrl.clone())?;
     eprintln!("{capabilities}");
 
@@ -1120,6 +1370,7 @@ fn serve_with_budget<A: Adapter, E: Executor<A>>(
         mem_notify_pending,
         bridge,
         reactor_ctrl,
+        v2_handle,
     );
 
     db.checkpoint_truncate();
@@ -1128,10 +1379,16 @@ fn serve_with_budget<A: Adapter, E: Executor<A>>(
         let _ = handle.join();
         let _ = fs::remove_file(path);
     }
+    if let Some((handle, join, path)) = v2_state {
+        handle.force_close();
+        let _ = join.join();
+        let _ = fs::remove_file(path);
+    }
     drop(watcher);
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise<A: Adapter, E: Executor<A>>(
     db: &Journal<A>,
     mut engine: Option<&E>,
@@ -1144,6 +1401,7 @@ fn supervise<A: Adapter, E: Executor<A>>(
     mem_notify_pending: Arc<AtomicBool>,
     bridge: ClientBridge,
     reactor_ctrl: Option<Arc<ReactorControl>>,
+    v2_handle: Option<V2ReactorHandle>,
 ) -> Result<()> {
     let mut active: Vec<(String, String, Arc<AtomicBool>)> = Vec::new();
     let mut collected = Instant::now();
@@ -1151,12 +1409,23 @@ fn supervise<A: Adapter, E: Executor<A>>(
     let mut schedule = true;
     let mut deferred_for_memory = false;
     let mut draining = false;
+    let mut watchers = WatchRegistry::default();
+    let mut put_streams: Option<PutStreamManager> = None;
 
     loop {
         if gc_backlog || collected.elapsed() >= GC_INTERVAL {
             let drained = db.collect_batch(64)?;
             gc_backlog = drained >= 64;
             collected = Instant::now();
+            if drained > 0
+                && let Some(ref v2) = v2_handle
+            {
+                for key in watchers.watched_keys() {
+                    if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&key) {
+                        watchers.notify_key(&key, rev, &snap, v2);
+                    }
+                }
+            }
         }
 
         if !draining
@@ -1170,6 +1439,11 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         deferred_for_memory = false;
                         caps["ready"] = json!(true);
                         caps["blocked"] = Value::Null;
+                        if let Some(ref v2) = v2_handle
+                            && let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&claim.key)
+                        {
+                            watchers.notify_key(&claim.key, rev, &snap, v2);
+                        }
                         let lock = db.active_lock()?;
                         let cancel = Arc::new(AtomicBool::new(false));
                         active.push((claim.key.clone(), claim.token.clone(), cancel.clone()));
@@ -1256,6 +1530,8 @@ fn supervise<A: Adapter, E: Executor<A>>(
         // Drain any additional ready events and process completions + shutdown BEFORE client calls.
         let mut finished: Vec<(String, Result<A::Outputs>)> = Vec::new();
         let mut calls: Vec<CallRequest> = Vec::new();
+        let mut v2_calls: Vec<V2InboundRequest> = Vec::new();
+        let mut v2_disconnected: Vec<u64> = Vec::new();
         let mut mem_freed = false;
         let mut shutdown_now = false;
         let mut transport_closed = false;
@@ -1263,6 +1539,8 @@ fn supervise<A: Adapter, E: Executor<A>>(
         let mut push_ev = |ev: Event<A::Outputs>| match ev {
             Event::Finished { token, output } => finished.push((token, output)),
             Event::Call(req) => calls.push(req),
+            Event::V2Call(req) => v2_calls.push(req),
+            Event::V2Disconnected { conn_id } => v2_disconnected.push(conn_id),
             Event::MemoryFreed => mem_freed = true,
             Event::Shutdown => shutdown_now = true,
             Event::TransportClosed => transport_closed = true,
@@ -1277,6 +1555,11 @@ fn supervise<A: Adapter, E: Executor<A>>(
                     break;
                 }
             }
+        }
+
+        // 0. Clean up watch subscriptions for disconnected v2 peers immediately.
+        for conn_id in v2_disconnected {
+            watchers.remove_conn(conn_id);
         }
 
         // 1. Reserved completion path: persist terminal receipts first so active slots reopen immediately.
@@ -1294,6 +1577,11 @@ fn supervise<A: Adapter, E: Executor<A>>(
                 eprintln!("dispatch stopped ({code}), check the engine and restart the worker");
             }
             db.finish(&key, &token, output)?;
+            if let Some(ref v2) = v2_handle
+                && let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&key)
+            {
+                watchers.notify_key(&key, rev, &snap, v2);
+            }
             schedule = true;
         }
 
@@ -1306,36 +1594,383 @@ fn supervise<A: Adapter, E: Executor<A>>(
                 if let Some(ctrl) = &reactor_ctrl {
                     ctrl.stop_accepting();
                 }
+                if let Some(v2) = &v2_handle {
+                    v2.stop_accepting();
+                }
             }
         }
 
-        // 3. Client requests (bounded by CallGate; Put memory guard dropped immediately after SQLite commit).
-        for req in calls {
-            let cancel = matches!(req.op, Op::Cancel(..));
-            let is_submit = matches!(req.op, Op::Submit(..));
-            schedule |= cancel || is_submit;
+        // 3. v1 Client requests coalesced via Group Commit (`B <= 64`, `SAVEPOINT op_i`),
+        //    emitting replies strictly AFTER `COMMIT` succeeds.
+        if !calls.is_empty() {
             let admission = if draining {
                 None
             } else {
                 engine.filter(|_| caps["ready"] == true).map(|e| e.pins())
             };
-            let outcome = db.handle_bounded(req.op, admission, &caps, Some(&mem));
-            let released_put = req.put_guard.is_some();
-            drop(req.put_guard);
-            if released_put && deferred_for_memory {
-                schedule = true;
+            struct CallMeta {
+                is_cancel: bool,
+                watch_key: Option<String>,
+                put_guard: Option<OwnedMemoryGuard>,
+                reply: ReplySink,
+                _ticket: Option<CallTicket>,
             }
-            if cancel && outcome.is_ok() {
+            let mut ops = Vec::with_capacity(calls.len());
+            let mut meta: Vec<CallMeta> = Vec::with_capacity(calls.len());
+            for req in calls {
+                let is_cancel = matches!(req.op, Op::Cancel(..));
+                let is_submit = matches!(req.op, Op::Submit(..));
+                schedule |= is_cancel || is_submit;
+                let watch_key = match &req.op {
+                    Op::Submit(k, _, _) | Op::Cancel(k, _) | Op::Ack(k, _) => Some(k.clone()),
+                    _ => None,
+                };
+                ops.push(req.op);
+                meta.push(CallMeta {
+                    is_cancel,
+                    watch_key,
+                    put_guard: req.put_guard,
+                    reply: req.reply,
+                    _ticket: req._ticket,
+                });
+            }
+            let outcomes = db.handle_batch(ops, admission, &caps, Some(&mem));
+            let mut any_cancel_ok = false;
+            for (outcome, m) in outcomes.into_iter().zip(meta) {
+                let CallMeta { is_cancel, watch_key, put_guard, reply, _ticket } = m;
+                let released_put = put_guard.is_some();
+                drop(put_guard);
+                if released_put && deferred_for_memory {
+                    schedule = true;
+                }
+                if outcome.is_ok() {
+                    if is_cancel {
+                        any_cancel_ok = true;
+                    }
+                    if let (Some(key), Some(v2)) = (watch_key.as_deref(), v2_handle.as_ref())
+                        && let Ok(Some((rev, snap))) = db.lookup_job_snapshot(key)
+                    {
+                        watchers.notify_key(key, rev, &snap, v2);
+                    }
+                }
+                reply.send(outcome);
+            }
+            if any_cancel_ok {
                 for (key, _, flag) in &active {
                     if db.cancelling(key)? {
                         flag.store(true, Ordering::Release);
                     }
                 }
             }
-            req.reply.send(outcome);
         }
 
-        // 4. Memory pressure release notification.
+        // 4. Multiplexed UDS v2 client requests.
+        if !v2_calls.is_empty()
+            && let Some(ref v2) = v2_handle
+        {
+            let admission = if draining {
+                None
+            } else {
+                engine.filter(|_| caps["ready"] == true).map(|e| e.pins())
+            };
+            for req in v2_calls {
+                let V2InboundRequest { conn_id, stream_id, req_id, op, guard } = req;
+                let req_id_ref = req_id.as_deref();
+                match op {
+                    V2Op::Capabilities => {
+                        let mut v2_caps = caps.clone();
+                        v2_caps["protocol"] = json!(2);
+                        v2_caps["activeWatchers"] = json!(watchers.total_subscribers());
+                        v2.send_ok(conn_id, stream_id, req_id_ref, v2_caps, Vec::new(), None, None);
+                    }
+                    V2Op::Lookup(k) => match db.handle_bounded(Op::Lookup(k), admission, &caps, Some(&mem)) {
+                        Ok((reply, rg)) => v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg),
+                        Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                    },
+                    V2Op::Get(k, h, r) => match db.handle_bounded(Op::Get(k, h, r), admission, &caps, Some(&mem)) {
+                        Ok((reply, rg)) => v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg),
+                        Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                    },
+                    V2Op::Put(p, data) => {
+                        let res = db.handle_bounded(Op::Put(p, data), admission, &caps, Some(&mem));
+                        let released = guard.is_some();
+                        drop(guard);
+                        if released && deferred_for_memory {
+                            schedule = true;
+                        }
+                        match res {
+                            Ok((reply, rg)) => v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg),
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::Submit(k, h, labels) => {
+                        schedule = true;
+                        match db.handle_bounded(Op::Submit(k.clone(), h, labels), admission, &caps, Some(&mem)) {
+                            Ok((reply, rg)) => {
+                                if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
+                                    watchers.notify_key(&k, rev, &snap, v2);
+                                }
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
+                            }
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::Cancel(k, h) => {
+                        schedule = true;
+                        match db.handle_bounded(Op::Cancel(k.clone(), h), admission, &caps, Some(&mem)) {
+                            Ok((reply, rg)) => {
+                                for (ak, _, flag) in &active {
+                                    if db.cancelling(ak)? {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                }
+                                if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
+                                    watchers.notify_key(&k, rev, &snap, v2);
+                                }
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
+                            }
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::Ack(k, h) => {
+                        match db.handle_bounded(Op::Ack(k.clone(), h), admission, &caps, Some(&mem)) {
+                            Ok((reply, rg)) => {
+                                if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
+                                    watchers.notify_key(&k, rev, &snap, v2);
+                                }
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
+                            }
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::HasBlobs(blobs) => {
+                        let mut present = Vec::new();
+                        let mut missing = Vec::new();
+                        let mut failed = None;
+                        for b in blobs {
+                            match db.has_upload(&b.kind, &b.sha256, b.bytes) {
+                                Ok(true) => present.push(b),
+                                Ok(false) => missing.push(b),
+                                Err(code) => {
+                                    failed = Some(code);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(code) = failed {
+                            v2.send_err(conn_id, stream_id, req_id_ref, code);
+                        } else {
+                            v2.send_ok(
+                                conn_id,
+                                stream_id,
+                                req_id_ref,
+                                json!({"present": present, "missing": missing}),
+                                Vec::new(),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    V2Op::PutStream(ps_req, payload) => {
+                        let already = db.has_upload(&ps_req.kind, &ps_req.sha256, Some(ps_req.bytes));
+                        if matches!(already, Ok(true)) {
+                            drop(guard);
+                            v2.send_ok(
+                                conn_id,
+                                stream_id,
+                                req_id_ref,
+                                json!({
+                                    "complete": true,
+                                    "offset": ps_req.bytes,
+                                    "creditBytes": 0,
+                                    "put": {
+                                        "kind": ps_req.kind,
+                                        "sha256": ps_req.sha256,
+                                        "bytes": ps_req.bytes
+                                    }
+                                }),
+                                Vec::new(),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        let mgr = match put_streams.as_mut() {
+                            Some(m) => m,
+                            None => match PutStreamManager::new(db.data_dir()) {
+                                Ok(m) => put_streams.insert(m),
+                                Err(code) => {
+                                    drop(guard);
+                                    v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                    continue;
+                                }
+                            },
+                        };
+                        let step = mgr.apply(&ps_req, &payload);
+                        let released = guard.is_some();
+                        drop(guard);
+                        if released && deferred_for_memory {
+                            schedule = true;
+                        }
+                        match step {
+                            Ok(PutStreamStep::Progress { offset, credit_bytes }) => {
+                                v2.send_ok(
+                                    conn_id,
+                                    stream_id,
+                                    req_id_ref,
+                                    json!({
+                                        "complete": false,
+                                        "offset": offset,
+                                        "creditBytes": credit_bytes
+                                    }),
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                );
+                            }
+                            Ok(PutStreamStep::Complete { path }) => {
+                                let put = Put {
+                                    kind: ps_req.kind.clone(),
+                                    sha256: ps_req.sha256.clone(),
+                                    bytes: ps_req.bytes,
+                                };
+                                match db.put_from_staged_file(put, &path) {
+                                    Ok(reply) => {
+                                        v2.send_ok(
+                                            conn_id,
+                                            stream_id,
+                                            req_id_ref,
+                                            json!({
+                                                "complete": true,
+                                                "offset": ps_req.bytes,
+                                                "creditBytes": 0,
+                                                "put": reply.0
+                                            }),
+                                            Vec::new(),
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                    Err(code) => {
+                                        v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                    }
+                                }
+                            }
+                            Err(code) => {
+                                v2.send_err(conn_id, stream_id, req_id_ref, code);
+                            }
+                        }
+                    }
+                    V2Op::PutFd(put, fd) => {
+                        match db.put_from_fd(put, fd) {
+                            Ok(reply) => {
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, Vec::new(), None, None);
+                            }
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::GetFd(target) => match target {
+                        GetFdTarget::Artifact { key, receipt_sha256, role, lease_ttl_secs } => {
+                            match db.open_cas_artifact_fd_with_meta(&key, &receipt_sha256, &role, lease_ttl_secs) {
+                                Ok((file, lease_id, sha, bytes)) => {
+                                    v2.send_ok(
+                                        conn_id,
+                                        stream_id,
+                                        req_id_ref,
+                                        json!({
+                                            "role": role,
+                                            "sha256": sha,
+                                            "bytes": bytes,
+                                            "leaseId": lease_id,
+                                        }),
+                                        Vec::new(),
+                                        Some(file),
+                                        None,
+                                    );
+                                }
+                                Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                            }
+                        }
+                        GetFdTarget::Upload { kind, sha256: sha, lease_ttl_secs } => {
+                            match db.open_cas_upload_fd(&kind, &sha, lease_ttl_secs) {
+                                Ok((file, lease_id)) => {
+                                    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+                                    v2.send_ok(
+                                        conn_id,
+                                        stream_id,
+                                        req_id_ref,
+                                        json!({
+                                            "kind": kind,
+                                            "sha256": sha,
+                                            "bytes": bytes,
+                                            "leaseId": lease_id,
+                                        }),
+                                        Vec::new(),
+                                        Some(file),
+                                        None,
+                                    );
+                                }
+                                Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                            }
+                        }
+                    },
+                    V2Op::ReleaseLease(lease_id) => match db.release_cas_lease(&lease_id) {
+                        Ok(()) => v2.send_ok(
+                            conn_id,
+                            stream_id,
+                            req_id_ref,
+                            json!({"released": true}),
+                            Vec::new(),
+                            None,
+                            None,
+                        ),
+                        Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                    },
+                    V2Op::Watch { key, after_revision, credits } => {
+                        if let Err(code) = watchers.subscribe(
+                            conn_id,
+                            stream_id,
+                            req_id_ref,
+                            key,
+                            after_revision,
+                            credits,
+                            db,
+                            v2,
+                        ) {
+                            v2.send_err(conn_id, stream_id, req_id_ref, code);
+                        }
+                    }
+                    V2Op::WatchCredit { stream_id: target_sid, credits } => {
+                        match watchers.add_credits(conn_id, target_sid, credits, db, v2) {
+                            Ok(rem) => v2.send_ok(
+                                conn_id,
+                                stream_id,
+                                req_id_ref,
+                                json!({"streamId": target_sid, "credits": rem}),
+                                Vec::new(),
+                                None,
+                                None,
+                            ),
+                            Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                        }
+                    }
+                    V2Op::WatchCancel { stream_id: target_sid } => {
+                        let cancelled = watchers.cancel(conn_id, target_sid);
+                        v2.send_ok(
+                            conn_id,
+                            stream_id,
+                            req_id_ref,
+                            json!({"streamId": target_sid, "cancelled": cancelled, "activeWatchers": watchers.total_subscribers()}),
+                            Vec::new(),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Memory pressure release notification.
         if mem_freed {
             mem_notify_pending.store(false, Ordering::Release);
             if deferred_for_memory {
@@ -1729,6 +2364,7 @@ mod tests {
                     mem_pending,
                     s_bridge,
                     Some(s_ctrl),
+                    None,
                 );
                 db.checkpoint_truncate();
                 res
