@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 package hiram
 
@@ -69,12 +70,34 @@ func (c *Client) FileSurfaceArea(key string, step []byte) (*AsyncOperationRespon
 	})
 }
 
+func (c *Client) FileMass(key string, step []byte, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/mass", key, map[string]any{
+		"stepBase64":       base64.StdEncoding.EncodeToString(step),
+		"sourceFormat":     "step",
+		"densitySpec":      densitySpec,
+		"coincidentPolicy": "occurrence_sum",
+	})
+}
+
+func (c *Client) FileCenterOfMass(key string, step []byte, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/center-of-mass", key, map[string]any{
+		"stepBase64":       base64.StdEncoding.EncodeToString(step),
+		"sourceFormat":     "step",
+		"densitySpec":      densitySpec,
+		"coincidentPolicy": "occurrence_sum",
+	})
+}
+
 func (c *Client) FileConvert(key, targetFormat string, step []byte) (*AsyncOperationResponse, error) {
+	policy := "preview-v1"
+	if targetFormat == "stl" {
+		policy = "certified-mesh-v1"
+	}
 	return c.postOp("/v1/file/convert", key, map[string]any{
 		"sourceFormat": "step",
 		"targetFormat": targetFormat,
 		"stepBase64":   base64.StdEncoding.EncodeToString(step),
-		"policy":       "preview-v1",
+		"policy":       policy,
 	})
 }
 
@@ -98,12 +121,36 @@ func (c *Client) CamVerify(key string, program, context, reference []byte) (*Asy
 	return c.postOp("/v1/cam/verify", key, payload)
 }
 
+func (c *Client) CamVerifyV2(key string, program, context []byte, options map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	for k, v := range options {
+		payload[k] = v
+	}
+	payload["programBase64"] = base64.StdEncoding.EncodeToString(program)
+	payload["contextBase64"] = base64.StdEncoding.EncodeToString(context)
+	return c.postOp("/v2/cam/verify", key, payload)
+}
+
 func (c *Client) FdmSlice(key string, project []byte, plate int, planSHA256 string) (*AsyncOperationResponse, error) {
 	return c.postOp("/v1/fdm/slice", key, map[string]any{
 		"projectBase64": base64.StdEncoding.EncodeToString(project),
 		"plate":         plate,
 		"planSha256":    planSHA256,
 	})
+}
+
+func (c *Client) FdmVerify(key string, gcode, pkg []byte, policy map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	if len(gcode) > 0 {
+		payload["gcodeBase64"] = base64.StdEncoding.EncodeToString(gcode)
+	}
+	if len(pkg) > 0 {
+		payload["packageBase64"] = base64.StdEncoding.EncodeToString(pkg)
+	}
+	if policy != nil {
+		payload["policy"] = policy
+	}
+	return c.postOp("/v1/fdm/verify", key, payload)
 }
 
 func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {

@@ -5,7 +5,7 @@ use crate::codegen;
 use crate::http::{HttpServerOptions, start_server};
 use crate::mcp::McpServer;
 use crate::router::RouteStore;
-use crate::service::{GatewayConfig, GatewayService, PrincipalPolicy};
+use crate::service::{ALL_PROFILES, GatewayConfig, GatewayService, PrincipalPolicy};
 use crate::worker::UnixWorkerTransport;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,7 @@ fn parse_principal_spec(spec: &str) -> Result<PrincipalPolicy, String> {
             .filter(|s| !s.is_empty())
             .collect()
     } else {
-        ["cam", "cam-verify", "orca"].into_iter().map(String::from).collect()
+        ALL_PROFILES.iter().map(|s| (*s).to_string()).collect()
     };
     Ok(PrincipalPolicy {
         name: name.to_string(),
@@ -68,8 +68,11 @@ pub fn serve_entry(args: &[String]) -> ExitCode {
                --token TOKEN              Single default principal Bearer token (or HIRAM_API_TOKEN)\n\
                --principal NAME:TOK[:P]   Add principal with optional comma-separated profile scopes\n\
                --cam-socket PATH          CAM analyze.v1 Unix socket path\n\
+               --cam-v2-socket PATH       CAM analyze.v2 Unix socket path\n\
                --cam-verify-socket PATH   CAM verify.v1 Unix socket path\n\
+               --cam-verify-v2-socket P   CAM verify.v2 Unix socket path\n\
                --orca-socket PATH         Orca slice.v1 Unix socket path\n\
+               --orca-verify-socket PATH  Orca verify-fdm.v1 Unix socket path\n\
                --recovery-socket AUTH=P   Explicit recovery-only worker socket for a retired authority\n\
                --allow-non-loopback       Permit binding a non-loopback address"
         );
@@ -121,11 +124,26 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--cam-socket" => {
                 profile_endpoints.insert("cam".into(), next(&mut i, "--cam-socket")?);
             }
+            "--cam-v2-socket" => {
+                profile_endpoints.insert("cam-v2".into(), next(&mut i, "--cam-v2-socket")?);
+            }
             "--cam-verify-socket" => {
                 profile_endpoints.insert("cam-verify".into(), next(&mut i, "--cam-verify-socket")?);
             }
+            "--cam-verify-v2-socket" => {
+                profile_endpoints.insert(
+                    "cam-verify-v2".into(),
+                    next(&mut i, "--cam-verify-v2-socket")?,
+                );
+            }
             "--orca-socket" => {
                 profile_endpoints.insert("orca".into(), next(&mut i, "--orca-socket")?);
+            }
+            "--orca-verify-socket" => {
+                profile_endpoints.insert(
+                    "orca-verify".into(),
+                    next(&mut i, "--orca-verify-socket")?,
+                );
             }
             "--recovery-socket" => {
                 let spec = next(&mut i, "--recovery-socket")?;
@@ -156,8 +174,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     // Default worker socket discovery when not explicitly overridden.
     for (profile, rel) in [
         ("cam", "cam/run/worker.sock"),
+        ("cam-v2", "cam-v2/run/worker.sock"),
         ("cam-verify", "cam-verify/run/worker.sock"),
+        ("cam-verify-v2", "cam-verify-v2/run/worker.sock"),
         ("orca", "orca/run/worker.sock"),
+        ("orca-verify", "orca-verify/run/worker.sock"),
     ] {
         profile_endpoints
             .entry(profile.to_string())
@@ -326,7 +347,9 @@ pub fn file_entry(args: &[String]) -> ExitCode {
                hiram file analyze <STEP> --key <KEY> [--wait]\n\
                hiram file volume <STEP> --key <KEY> [--wait]\n\
                hiram file surface-area <STEP> --key <KEY> [--wait]\n\
-               hiram file convert [<STEP>] --to glb --out <LOCAL_FILE> --key <KEY> [--from-analysis <ANALYSIS_KEY>]\n\
+               hiram file mass <STEP> --key <KEY> (--density <G_MM3> --density-source <SRC> | --density-json <FILE>) [--wait]\n\
+               hiram file center-of-mass <STEP> --key <KEY> (--density <G_MM3> --density-source <SRC> | --density-json <FILE>) [--wait]\n\
+               hiram file convert [<STEP>] --to glb|stl [--policy <POLICY>] --out <LOCAL_FILE> --key <KEY> [--from-analysis <ANALYSIS_KEY>]\n\
                hiram file lookup --key <KEY>\n\
                hiram file receipt --key <KEY> [--out <LOCAL_FILE>]\n\
                hiram file artifact --key <KEY> --role <ROLE> --out <LOCAL_FILE>\n\
@@ -382,18 +405,57 @@ fn run_file(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&op).unwrap());
             Ok(())
         }
+        "mass" | "center-of-mass" => {
+            let file = positional().ok_or("missing STEP input file path")?;
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let density_spec: serde_json::Value = if let Some(json_path) = get_flag("--density-json")
+            {
+                let raw = fs::read_to_string(&json_path)
+                    .map_err(|e| format!("read {json_path}: {e}"))?;
+                serde_json::from_str(&raw).map_err(|e| format!("parse density JSON: {e}"))?
+            } else {
+                let raw_rho = get_flag("--density")
+                    .ok_or("missing --density <G_PER_MM3> (or --density-json <FILE>)")?;
+                let rho: f64 = raw_rho
+                    .parse()
+                    .map_err(|_| format!("invalid --density `{raw_rho}`"))?;
+                let source = get_flag("--density-source")
+                    .ok_or("missing --density-source <LABEL>")?;
+                json!({
+                    "mode": "uniform",
+                    "densityGPerMm3": rho,
+                    "source": source
+                })
+            };
+            let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
+            let mut op = if sub == "mass" {
+                client.file_mass(&key, &bytes, &density_spec)?
+            } else {
+                client.file_center_of_mass(&key, &bytes, &density_spec)?
+            };
+            if has_flag("--wait")
+                && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+            {
+                op = client.wait_terminal(&key, Duration::from_secs(60))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
         "convert" => {
             let key = get_flag("--key").ok_or("missing --key")?;
             let to = get_flag("--to").unwrap_or_else(|| "glb".into());
+            let default_policy = if to == "stl" { "certified-mesh-v1" } else { "preview-v1" };
+            let policy = get_flag("--policy").unwrap_or_else(|| default_policy.to_string());
             let out_path = get_flag("--out").map(PathBuf::from);
             let from_analysis = get_flag("--from-analysis");
             let step_bytes = match positional() {
                 Some(p) => Some(fs::read(p).map_err(|e| format!("read {p}: {e}"))?),
                 None => None,
             };
-            let mut op = client.file_convert(
+            let mut op = client.file_convert_with_policy(
                 &key,
                 &to,
+                &policy,
                 step_bytes.as_deref(),
                 from_analysis.as_deref(),
             )?;
@@ -404,16 +466,18 @@ fn run_file(args: &[String]) -> Result<(), String> {
                 if op.status != "succeeded" {
                     return Err(format!("convert operation `{key}` ended in state `{}`", op.status));
                 }
+                let role = if to == "stl" { "stl" } else { "glb" };
                 // `--out` is resolved strictly on the client after receipt + SHA-256 verification.
-                let (glb_bytes, glb_sha) = client.get_artifact(&key, "glb")?;
-                GatewayClient::write_verified_output(&out, &glb_bytes)?;
+                let (out_bytes, out_sha) = client.get_artifact(&key, role)?;
+                GatewayClient::write_verified_output(&out, &out_bytes)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "operation": op,
                         "writtenOut": out.to_string_lossy(),
-                        "glbBytes": glb_bytes.len(),
-                        "glbSha256": glb_sha
+                        "role": role,
+                        "bytes": out_bytes.len(),
+                        "sha256": out_sha
                     }))
                     .unwrap()
                 );
@@ -468,7 +532,9 @@ pub fn fdm_entry(args: &[String]) -> ExitCode {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "Hiram FDM API client\n\n\
-             Usage: hiram fdm slice <PROJECT.3mf> --key <KEY> --plan-sha256 <HASH> [--plate 1] [--wait]"
+             Usage:\n\
+               hiram fdm slice <PROJECT.3mf> --key <KEY> --plan-sha256 <HASH> [--plate 1] [--wait]\n\
+               hiram fdm verify (<GCODE> | --package <FILE.gcode.3mf>) --key <KEY> [--policy <JSON>] [--dialect marlin|klipper] [--reference <GCODE>] [--slice-receipt <SHA256>] [--expected-gcode-sha256 <SHA256>] [--expected-settings-sha256 <SHA256>] [--wait]"
         );
         return ExitCode::SUCCESS;
     }
@@ -483,9 +549,9 @@ pub fn fdm_entry(args: &[String]) -> ExitCode {
 
 fn run_fdm(args: &[String]) -> Result<(), String> {
     let (client, rest) = default_client_from_args(args)?;
-    if rest.first().map(String::as_str) != Some("slice") {
-        return Err("expected `hiram fdm slice ...`".into());
-    }
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return Err("expected `hiram fdm slice ...` or `hiram fdm verify ...`".into());
+    };
     let tail = &rest[1..];
     let get_flag = |flag: &str| -> Option<String> {
         tail.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -501,16 +567,139 @@ fn run_fdm(args: &[String]) -> Result<(), String> {
         }
         None
     };
-    let file = positional().ok_or("missing 3MF project file path")?;
+    match sub {
+        "slice" => {
+            let file = positional().ok_or("missing 3MF project file path")?;
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let plan = get_flag("--plan-sha256").ok_or("missing --plan-sha256")?;
+            let plate: u8 = get_flag("--plate").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
+            let mut op = client.fdm_slice(&key, &bytes, plate, &plan)?;
+            if tail.iter().any(|a| a == "--wait")
+                && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+            {
+                op = client.wait_terminal(&key, Duration::from_secs(120))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        "verify" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let pkg_path = get_flag("--package");
+            let gcode_path = positional().map(ToOwned::to_owned);
+            let gcode_bytes = match gcode_path {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let pkg_bytes = match pkg_path {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let ref_bytes = match get_flag("--reference") {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let policy: Option<serde_json::Value> = match get_flag("--policy") {
+                Some(p) => {
+                    let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+                    Some(serde_json::from_str(&raw).map_err(|e| format!("parse policy: {e}"))?)
+                }
+                None => None,
+            };
+            let dialect = get_flag("--dialect");
+            let slice_rcpt = get_flag("--slice-receipt");
+            let exp_gcode = get_flag("--expected-gcode-sha256");
+            let exp_settings = get_flag("--expected-settings-sha256");
+            let mut op = client.fdm_verify(
+                &key,
+                gcode_bytes.as_deref(),
+                pkg_bytes.as_deref(),
+                ref_bytes.as_deref(),
+                policy.as_ref(),
+                dialect.as_deref(),
+                slice_rcpt.as_deref(),
+                exp_gcode.as_deref(),
+                exp_settings.as_deref(),
+            )?;
+            if tail.iter().any(|a| a == "--wait")
+                && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+            {
+                op = client.wait_terminal(&key, Duration::from_secs(60))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        other => Err(format!("unknown `hiram fdm` subcommand `{other}` (expected `slice` or `verify`)")),
+    }
+}
+
+pub fn cam_verify_v2_api_entry(args: &[String]) -> ExitCode {
+    match run_cam_verify_v2_api(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram cam verify-v2: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_cam_verify_v2_api(args: &[String]) -> Result<(), String> {
+    let (client, rest) = default_client_from_args(args)?;
+    let get_flag = |flag: &str| -> Option<String> {
+        rest.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let prog_path = get_flag("--program").ok_or("missing --program")?;
+    let ctx_path = get_flag("--context").ok_or("missing --context")?;
     let key = get_flag("--key").ok_or("missing --key")?;
-    let plan = get_flag("--plan-sha256").ok_or("missing --plan-sha256")?;
-    let plate: u8 = get_flag("--plate").and_then(|v| v.parse().ok()).unwrap_or(1);
-    let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
-    let mut op = client.fdm_slice(&key, &bytes, plate, &plan)?;
-    if tail.iter().any(|a| a == "--wait")
+    let prog = fs::read(&prog_path).map_err(|e| format!("read {prog_path}: {e}"))?;
+    let ctx = fs::read(&ctx_path).map_err(|e| format!("read {ctx_path}: {e}"))?;
+    let mesh = match get_flag("--mesh") {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+        None => None,
+    };
+    let face_map = match get_flag("--face-map") {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+        None => None,
+    };
+    let ref_b = match get_flag("--reference") {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+        None => None,
+    };
+    let dialect = get_flag("--dialect");
+    let controller_policy: Option<serde_json::Value> = match get_flag("--controller-policy") {
+        Some(p) => {
+            let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+            Some(serde_json::from_str(&raw).map_err(|e| format!("parse controller policy: {e}"))?)
+        }
+        None => None,
+    };
+    let model_reference: Option<serde_json::Value> = match get_flag("--model-reference") {
+        Some(p) => {
+            let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+            Some(serde_json::from_str(&raw).map_err(|e| format!("parse model reference: {e}"))?)
+        }
+        None => None,
+    };
+    let dexel_pitch_mm = match get_flag("--dexel-pitch-mm") {
+        Some(v) => Some(v.parse::<f64>().map_err(|_| format!("invalid --dexel-pitch-mm `{v}`"))?),
+        None => None,
+    };
+    let mut op = client.cam_verify_v2(
+        &key,
+        &prog,
+        &ctx,
+        dialect.as_deref(),
+        controller_policy.as_ref(),
+        mesh.as_deref(),
+        face_map.as_deref(),
+        model_reference.as_ref(),
+        dexel_pitch_mm,
+        ref_b.as_deref(),
+    )?;
+    if rest.iter().any(|a| a == "--wait")
         && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
     {
-        op = client.wait_terminal(&key, Duration::from_secs(120))?;
+        op = client.wait_terminal(&key, Duration::from_secs(60))?;
     }
     println!("{}", serde_json::to_string_pretty(&op).unwrap());
     Ok(())

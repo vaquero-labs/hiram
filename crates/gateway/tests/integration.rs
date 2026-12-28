@@ -710,19 +710,24 @@ fn http_dropped_reply_restart_recovery_cross_principal_denial_convert_reuse_and_
     assert!(alice_caps.profiles["cam"].ready);
     assert!(alice_caps.profiles["cam-verify"].ready);
     assert!(!alice_caps.profiles["orca"].ready);
-    assert!(alice_caps.unavailable_operations.iter().any(|u| u.id == "file.mass" && !u.available));
+    assert!(alice_caps.unavailable_operations.is_empty());
 
     let bob_caps = bob.capabilities().unwrap();
     assert!(bob_caps.profiles.contains_key("cam"));
     assert!(!bob_caps.profiles.contains_key("cam-verify"));
     assert!(!bob_caps.profiles.contains_key("orca"));
-    // Unavailable endpoint returns 501.
+    // Unscoped principal requesting file.mass (requires cam-v2) returns 403 Forbidden.
     assert_eq!(
-        alice
-            .request("POST", "/v1/file/mass", &[("Idempotency-Key", "m1")], Some("application/json"), b"{}")
-            .unwrap()
-            .status,
-        501
+        bob.request(
+            "POST",
+            "/v1/file/mass",
+            &[("Idempotency-Key", "m1")],
+            Some("application/json"),
+            br#"{"stepBase64":"U1RFUA==","densitySpec":{"mode":"uniform","densityGPerMm3":0.0027,"source":"al"}}"#
+        )
+        .unwrap()
+        .status,
+        403
     );
 
     // PRD Exit Test: Submit FTC 09 volume with a DROPPED submit reply!
@@ -809,8 +814,8 @@ fn http_dropped_reply_restart_recovery_cross_principal_denial_convert_reuse_and_
     assert_eq!(reused_glb, glb_bytes);
     assert_eq!(reused_sha, glb_sha);
 
-    // CONVERT rejects unsupported format pairs (step -> stl -> 422) and rejects unknown `out` field (400).
-    let bad_pair = alice2.file_convert("bad-pair-01", "stl", Some(&step), None).unwrap_err();
+    // CONVERT rejects unsupported format pairs (step -> iges -> 422) and rejects unknown `out` field (400).
+    let bad_pair = alice2.file_convert("bad-pair-01", "iges", Some(&step), None).unwrap_err();
     assert!(bad_pair.contains("HTTP 422") && bad_pair.contains("unsupported_format_pair"));
     let server_out_resp = alice2
         .request(
@@ -1475,6 +1480,606 @@ fn mcp_allow_root_blocks_symlinks_and_allows_double_dot_filenames() {
             "expected 200/202 for valid chunked request, got: {resp2}"
         );
     }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wave 2A: Router schema lock (application_id/user_version RO pre-check),
+//    FILES (mass, center-of-mass, step->stl), PLATEAPI (fdm.verify independent
+//    of fdm.slice), cam.verify.v2 (/v2/ seam), and MCP Wave 2A tools
+// ---------------------------------------------------------------------------
+
+#[test]
+fn router_schema_lock_sets_application_id_and_rejects_future_version_readonly() {
+    use hiram_gateway::db::Db;
+    use hiram_gateway::router::{ROUTER_APPLICATION_ID, ROUTER_USER_VERSION};
+
+    let dir = temp_dir("router-schema-lock");
+    let db_path = dir.join("router.db");
+
+    // 1. Fresh open writes application_id = 0x48524D47 (HRMG), user_version = 1, and router_meta.
+    {
+        let store = RouteStore::open(&db_path).unwrap();
+        drop(store);
+    }
+    {
+        let ro = Db::open_readonly(&db_path).unwrap();
+        assert_eq!(ro.one("PRAGMA application_id", &[]).unwrap().int(0).unwrap(), ROUTER_APPLICATION_ID);
+        assert_eq!(ro.one("PRAGMA user_version", &[]).unwrap().int(0).unwrap(), ROUTER_USER_VERSION);
+        assert_eq!(
+            ro.one("SELECT value FROM router_meta WHERE key='application_id'", &[]).unwrap().text(0).unwrap(),
+            "HRMG"
+        );
+        assert_eq!(
+            ro.one("SELECT value FROM router_meta WHERE key='schema_version'", &[]).unwrap().text(0).unwrap(),
+            "1"
+        );
+    }
+
+    // 2. Bump a WAL-mode DB to a future schema version (99), checkpoint cleanly, and remove
+    //    any sidecars left by platform libsqlite3 so the pre-check inspects a cleanly closed
+    //    WAL-mode future DB without mutating a single byte or creating -wal/-shm.
+    let future_path = dir.join("future.db");
+    {
+        let db = Db::open(&future_path).unwrap();
+        db.run("CREATE TABLE t (x INTEGER)", &[]).unwrap();
+        db.run(&format!("PRAGMA application_id = {ROUTER_APPLICATION_ID}"), &[]).unwrap();
+        db.run("PRAGMA user_version = 99", &[]).unwrap();
+        db.run("PRAGMA wal_checkpoint(TRUNCATE)", &[]).unwrap();
+    }
+    let wal_path = dir.join("future.db-wal");
+    let shm_path = dir.join("future.db-shm");
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    assert!(!wal_path.exists() && !shm_path.exists());
+    let before_bytes = fs::read(&future_path).unwrap();
+    let before_sha = sha256_hex(&before_bytes);
+
+    let err = RouteStore::open(&future_path).err().expect("future user_version must fail");
+    assert!(matches!(err, RouteError::UnsupportedRouter(_)), "got {err:?}");
+    assert!(!wal_path.exists(), "RO pre-check must not create -wal");
+    assert!(!shm_path.exists(), "RO pre-check must not create -shm");
+    assert_eq!(sha256_hex(&fs::read(&future_path).unwrap()), before_sha, "future DB must not be mutated");
+
+    // 3. Foreign application_id is also rejected read-only without mutation or WAL/SHM creation.
+    let foreign_path = dir.join("foreign.db");
+    {
+        let db = Db::open(&foreign_path).unwrap();
+        db.run("CREATE TABLE t (x INTEGER)", &[]).unwrap();
+        db.run("PRAGMA application_id = 305419896", &[]).unwrap();
+        db.run("PRAGMA wal_checkpoint(TRUNCATE)", &[]).unwrap();
+    }
+    let f_wal = dir.join("foreign.db-wal");
+    let f_shm = dir.join("foreign.db-shm");
+    let _ = fs::remove_file(&f_wal);
+    let _ = fs::remove_file(&f_shm);
+    let f_before = sha256_hex(&fs::read(&foreign_path).unwrap());
+    let ferr = RouteStore::open(&foreign_path).err().expect("foreign application_id must fail");
+    assert!(matches!(ferr, RouteError::UnsupportedRouter(_)), "got {ferr:?}");
+    assert!(!f_wal.exists() && !f_shm.exists(), "RO pre-check must not create -wal/-shm");
+    assert_eq!(sha256_hex(&fs::read(&foreign_path).unwrap()), f_before);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn make_cam_v2_mock(authority: &str, open_shell: bool) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "brepPackSha256": "2".repeat(64),
+        "occtFpSha256": "3".repeat(64)
+    });
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "analyze.v2",
+        pins,
+        move |_key, manifest_bytes, uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let step_sha = m["step"]["sha256"].as_str().unwrap();
+            let pol_sha = m["policy"]["sha256"].as_str().unwrap();
+            let pol: Value = serde_json::from_slice(
+                uploads.get(&("policy".into(), pol_sha.into())).unwrap(),
+            )
+            .unwrap();
+            let chord = pol["stlChordMm"].as_f64().unwrap_or(0.005);
+            let density = pol.get("density").filter(|v| !v.is_null());
+            let (mass_g, com, d_src, w_mode, occs) = if let Some(d) = density {
+                let src = d["source"].as_str().unwrap_or("unknown").to_string();
+                if d["mode"] == "uniform" {
+                    let rho = d["densityGPerMm3"].as_f64().unwrap();
+                    let m_g = 10000.0 * rho;
+                    (
+                        json!(m_g),
+                        json!([5.0, 5.0, 5.0]),
+                        json!(src),
+                        json!("uniform"),
+                        json!([{
+                            "occurrenceId": 0,
+                            "volumeMm3": 10000.0,
+                            "densityGPerMm3": rho,
+                            "massG": m_g,
+                            "centerOfMassMm": [5.0, 5.0, 5.0]
+                        }]),
+                    )
+                } else {
+                    let arr = d["occurrences"].as_array().unwrap();
+                    let rho0 = arr[0]["densityGPerMm3"].as_f64().unwrap();
+                    let rho1 = arr[1]["densityGPerMm3"].as_f64().unwrap();
+                    let m0 = 5000.0 * rho0;
+                    let m1 = 5000.0 * rho1;
+                    let cx = (m0 * 2.0 + m1 * 8.0) / (m0 + m1);
+                    (
+                        json!(m0 + m1),
+                        json!([cx, 5.0, 5.0]),
+                        json!(src),
+                        json!("per_occurrence"),
+                        json!([
+                            {"occurrenceId": 0, "volumeMm3": 5000.0, "densityGPerMm3": rho0, "massG": m0, "centerOfMassMm": [2.0, 5.0, 5.0]},
+                            {"occurrenceId": 1, "volumeMm3": 5000.0, "densityGPerMm3": rho1, "massG": m1, "centerOfMassMm": [8.0, 5.0, 5.0]}
+                        ]),
+                    )
+                }
+            } else {
+                (Value::Null, Value::Null, Value::Null, Value::Null, Value::Null)
+            };
+
+            let glb = make_minimal_glb();
+            let glb_sha = sha256_hex(&glb);
+            let mut stl = vec![0u8; 84 + 50];
+            stl[..18].copy_from_slice(b"Hiram certifiedSTL");
+            stl[80..84].copy_from_slice(&1u32.to_le_bytes());
+            let stl_sha = sha256_hex(&stl);
+            let face_map = serde_json::to_vec(&json!({
+                "stepSha256": step_sha,
+                "glbSha256": glb_sha,
+                "stlSha256": stl_sha,
+                "epsChordMm": chord,
+                "faces": [{"id": 0, "solid": 0, "firstTriangle": 0, "triangles": 1}]
+            }))
+            .unwrap();
+            let report = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "analyze.v2",
+                "stepSha256": step_sha,
+                "sourceUnit": "millimetre",
+                "units": "mm",
+                "summary": {
+                    "volumeMm3": 10000.0,
+                    "areaMm2": 3000.0,
+                    "centroidMm": [5.0, 5.0, 5.0],
+                    "boundsMm": [0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+                    "prototypeCount": 1,
+                    "occurrenceCount": 1,
+                    "faceCount": 6,
+                    "edgeCount": 12,
+                    "allSolidsValid": !open_shell,
+                    "openShellCount": if open_shell { 1 } else { 0 },
+                    "standaloneOpenShells": 0,
+                    "hasMirroredOccurrences": false
+                },
+                "occurrences": [],
+                "massProperties": {
+                    "schemaVersion": 1,
+                    "kind": "mass-properties.v1",
+                    "unitsMass": "g",
+                    "unitsLength": "mm",
+                    "volumeMm3": 10000.0,
+                    "surfaceAreaMm2": 3000.0,
+                    "geometricCentroidMm": [5.0, 5.0, 5.0],
+                    "massGrams": mass_g,
+                    "centerOfMassMm": com,
+                    "densitySource": d_src,
+                    "weightingMode": w_mode,
+                    "coincidentPolicy": "occurrence_sum",
+                    "solidClosed": !open_shell,
+                    "openShellCount": if open_shell { 1 } else { 0 },
+                    "occurrences": occs
+                },
+                "features": {"aag": {}, "bores": {}},
+                "pmi": {},
+                "glbSha256": glb_sha,
+                "faceMapSha256": sha256_hex(&face_map),
+                "stlSha256": stl_sha,
+                "stlChordMm": chord,
+                "requiresReview": true
+            }))
+            .unwrap();
+            BTreeMap::from([
+                ("report".into(), report),
+                ("glb".into(), glb),
+                ("face_map".into(), face_map),
+                ("stl".into(), stl),
+            ])
+        },
+    )))
+}
+
+fn make_fdm_verify_mock(authority: &str, verdict: &'static str) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "interpreterSha256": "2".repeat(64),
+        "rulesSha256": "3".repeat(64)
+    });
+    let pins_clone = pins.clone();
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "verify-fdm.v1",
+        pins,
+        move |_key, manifest_bytes, _uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let pol_sha = m["policy"]["sha256"].as_str().unwrap();
+            let (input_kind, input_sha) = if !m["gcode"].is_null() {
+                ("gcode", m["gcode"]["sha256"].as_str().unwrap())
+            } else {
+                ("package", m["package"]["sha256"].as_str().unwrap())
+            };
+            let findings = serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "kind": "verify-fdm.findings.v1",
+                "dialect": "marlin",
+                "inputKind": input_kind,
+                "inputSha256": input_sha,
+                "gcodeSha256": input_sha,
+                "policySha256": pol_sha,
+                "pins": pins_clone,
+                "verdict": verdict,
+                "authorizesProduction": false,
+                "checks": {"modal_coverage": verdict, "volumetric_flow": "pass"},
+                "findings": []
+            }))
+            .unwrap();
+            let report = serde_json::to_vec(&json!({
+                "v": 1,
+                "schemaVersion": 1,
+                "kind": "verify-fdm.v1",
+                "dialect": "marlin",
+                "inputKind": input_kind,
+                "inputSha256": input_sha,
+                "gcodeSha256": input_sha,
+                "policySha256": pol_sha,
+                "pins": pins_clone,
+                "verdict": verdict,
+                "authorizesProduction": false,
+                "checks": {"modal_coverage": verdict, "volumetric_flow": "pass"},
+                "findings": [],
+                "commentZDisagreements": [],
+                "summary": {
+                    "linesParsed": 120,
+                    "depositingSegments": 40,
+                    "arcSegments": 0,
+                    "layerCount": 4,
+                    "layerHeightsMm": [0.2, 0.4, 0.6, 0.8],
+                    "totalDepositedFilamentMm": 10.0,
+                    "totalCommandedVolumeMm3": 24.0,
+                    "peakVolumetricFlowMm3S": 9.5,
+                    "modeledFeedTimeSeconds": 15.0,
+                    "finalRetractionDebtMm": 0.0,
+                    "cellPitchMm": 0.1,
+                    "activeCells": 200,
+                    "positiveExcessMm3": 0.0,
+                    "negativeDeficitMm3": 0.0,
+                    "referenceVolumeMm3": null,
+                    "measuredTemperatureKnown": false,
+                    "physicalDepositionKnown": false
+                }
+            }))
+            .unwrap();
+            BTreeMap::from([("findings".into(), findings), ("report".into(), report)])
+        },
+    )))
+}
+
+fn make_verify_v2_mock(authority: &str, verdict: &'static str) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "interpreterSha256": "2".repeat(64),
+        "cvmIrSha256": "3".repeat(64),
+        "rulesSha256": "4".repeat(64),
+        "simulatorSha256": "5".repeat(64),
+        "machineSha256": "6".repeat(64),
+        "toolLibrarySha256": "7".repeat(64)
+    });
+    let pins_clone = pins.clone();
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "verify.v2",
+        pins,
+        move |_key, manifest_bytes, _uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let prog_sha = m["program"]["sha256"].as_str().unwrap();
+            let ctx_sha = m["context"]["sha256"].as_str().unwrap();
+            let findings = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify.findings.v2",
+                "programSha256": prog_sha,
+                "contextSha256": ctx_sha,
+                "pins": pins_clone,
+                "dialect": "fanuc-0i-31i-v1",
+                "verdict": verdict,
+                "authorizesProduction": false,
+                "checks": [
+                    {"id": "syntax_state", "status": "pass", "required": true, "reason": "ok"},
+                    {"id": "material_gouge", "status": verdict, "required": true, "reason": "checked"}
+                ]
+            }))
+            .unwrap();
+            let coverage = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify.coverage.v2",
+                "programSha256": prog_sha,
+                "contextSha256": ctx_sha,
+                "pins": pins_clone,
+                "dialect": "fanuc-0i-31i-v1",
+                "requiredChecks": ["syntax_state", "material_gouge"],
+                "evaluatedChecks": ["syntax_state", "material_gouge"],
+                "unavailableChecks": [],
+                "dexelChecked": true,
+                "modelChecked": true,
+                "epsChordMm": 0.005
+            }))
+            .unwrap();
+            let motion = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify.motion.v2",
+                "programSha256": prog_sha,
+                "contextSha256": ctx_sha,
+                "pins": pins_clone,
+                "irVersion": 1,
+                "dialect": "fanuc-0i-31i-v1",
+                "cvm": {"irVersion": 1, "totalLines": 10, "executedBlocks": 8, "opCount": 6, "dogLegRapids": 1, "cycleOps": 0, "toolsUsed": [1], "workOffsetsUsed": ["G54"], "toolLengthRegistersUsed": [1], "diagnostics": []}
+            }))
+            .unwrap();
+            let report = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify.report.v2",
+                "programSha256": prog_sha,
+                "contextSha256": ctx_sha,
+                "pins": pins_clone,
+                "irVersion": 1,
+                "dialect": "fanuc-0i-31i-v1",
+                "policyVersion": 1,
+                "verdict": verdict,
+                "authorizesProduction": false,
+                "modelChecked": true,
+                "dexelChecked": true,
+                "epsChordMm": 0.005,
+                "checks": [],
+                "cvm": {}
+            }))
+            .unwrap();
+            BTreeMap::from([
+                ("findings".into(), findings),
+                ("coverage".into(), coverage),
+                ("motion".into(), motion),
+                ("report".into(), report),
+            ])
+        },
+    )))
+}
+
+#[test]
+fn wave2a_files_plateapi_independence_verify_v2_and_mcp_end_to_end() {
+    let dir = temp_dir("wave2a-e2e");
+    let mock = Arc::new(MockTransport::default());
+    let cam = make_cam_mock("cam-v1-auth");
+    let cam_v2 = make_cam_v2_mock("cam-v2-auth", false);
+    let cam_v2_open = make_cam_v2_mock("cam-v2-open-auth", true);
+    let verify_v2 = make_verify_v2_mock("verify-v2-auth", "pass");
+    let orca = make_orca_mock("orca-auth");
+    let orca_verify = make_fdm_verify_mock("orca-verify-auth", "pass");
+
+    mock.register("mock://cam", cam);
+    mock.register("mock://cam-v2", cam_v2.clone());
+    mock.register("mock://cam-v2-open", cam_v2_open);
+    mock.register("mock://cam-verify-v2", verify_v2);
+    mock.register("mock://orca", orca);
+    // Deliberately leave `mock://orca-verify` offline first to verify fdm.slice independence!
+
+    let alice_all = PrincipalPolicy {
+        name: "alice".into(),
+        token: "alice-wave2a-token-1234567890".into(),
+        allowed_profiles: ["cam", "cam-v2", "cam-verify", "cam-verify-v2", "orca", "orca-verify"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    };
+    let svc = Arc::new(GatewayService::new(
+        RouteStore::open(&dir.join("router.db")).unwrap(),
+        mock.clone(),
+        GatewayConfig {
+            principals: vec![alice_all.clone()],
+            profile_endpoints: BTreeMap::from([
+                ("cam".into(), "mock://cam".into()),
+                ("cam-v2".into(), "mock://cam-v2".into()),
+                ("cam-verify-v2".into(), "mock://cam-verify-v2".into()),
+                ("orca".into(), "mock://orca".into()),
+                ("orca-verify".into(), "mock://orca-verify".into()),
+            ]),
+            recovery_endpoints: BTreeMap::new(),
+        },
+    ));
+    let mut server = start_server(
+        svc.clone(),
+        HttpServerOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let client = GatewayClient::new(server.base_url(), &alice_all.token).unwrap();
+    let step = ftc09_step_bytes();
+
+    // 1. Strict independence: orca-verify offline -> fdm.slice STILL healthy while fdm.verify fails 503!
+    let caps1 = client.capabilities().unwrap();
+    assert!(caps1.profiles["orca"].ready);
+    assert!(!caps1.profiles["orca-verify"].ready);
+    assert!(caps1.unavailable_operations.is_empty());
+    let conv_op = caps1.operations.iter().find(|o| o.id == "file.convert").unwrap();
+    assert_eq!(conv_op.format_pairs.len(), 2, "must advertise step->glb and step->stl");
+    assert!(conv_op.format_pairs.iter().any(|p| p.target == "stl" && p.fidelity_class == "certified_mesh"));
+
+    let slice_ok = client.fdm_slice("indep-slice-1", b"PK\x03\x043mf", 1, &"a".repeat(64)).unwrap();
+    assert_eq!(slice_ok.status, "succeeded");
+    let fdm_offline = client
+        .fdm_verify("indep-verify-1", Some(b"G21\nG90\n"), None, None, None, None, None, None, None)
+        .unwrap_err();
+    assert!(fdm_offline.contains("HTTP 503"), "expected 503 when orca-verify offline, got: {fdm_offline}");
+
+    // 2. FILES: file.mass & file.center_of_mass (uniform + per-occurrence + 400 bad_density + 409 conflict)
+    let bad_rho_err = client
+        .file_mass("mass-bad-1", &step, &json!({"mode": "uniform", "densityGPerMm3": 0.0, "source": "al"}))
+        .unwrap_err();
+    assert!(bad_rho_err.contains("HTTP 400") && bad_rho_err.contains("bad_density"));
+
+    let good_rho = json!({"mode": "uniform", "densityGPerMm3": 0.0027, "source": "al6061-t6"});
+    let mass_op = client.file_mass("mass-ok-1", &step, &good_rho).unwrap();
+    assert_eq!(mass_op.status, "succeeded");
+    assert!((mass_op.projection.as_ref().unwrap()["totalMassG"].as_f64().unwrap() - 27.0).abs() < 1e-6);
+
+    // Distinct operation conflict: center_of_mass on same key -> 409 key_conflict
+    let conflict = client.file_center_of_mass("mass-ok-1", &step, &good_rho).unwrap_err();
+    assert!(conflict.contains("HTTP 409") && conflict.contains("key_conflict"));
+
+    let per_occ = json!({
+        "mode": "per_occurrence",
+        "occurrences": [
+            {"occurrenceId": 0, "densityGPerMm3": 0.0027},
+            {"occurrenceId": 1, "densityGPerMm3": 0.00785}
+        ],
+        "source": "bom-rev-a"
+    });
+    let com_op = client.file_center_of_mass("com-ok-1", &step, &per_occ).unwrap();
+    assert_eq!(com_op.status, "succeeded");
+    let com_proj = com_op.projection.as_ref().unwrap();
+    assert_eq!(com_proj["weightingMode"], "per_occurrence");
+    assert_eq!(com_proj["frame"], "model_mm");
+    assert!(com_proj["centerOfMassMm"][0].as_f64().unwrap() > 6.0);
+
+    // 3. 2nd format pair `step -> stl` (`policy: "certified-mesh-v1"`) + sourceAnalysisKey reuse!
+    let stl_op = client
+        .file_convert_with_policy("stl-conv-1", "stl", "certified-mesh-v1", Some(&step), None)
+        .unwrap();
+    assert_eq!(stl_op.status, "succeeded");
+    let stl_proj = stl_op.projection.as_ref().unwrap();
+    assert_eq!(stl_proj["targetFormat"], "stl");
+    assert_eq!(stl_proj["policy"], "certified-mesh-v1");
+    assert_eq!(stl_proj["fidelityClass"], "certified_mesh");
+    assert!(stl_proj["stlSha256"].as_str().is_some());
+    let (stl_bytes, _) = client.get_artifact("stl-conv-1", "stl").unwrap();
+    assert_eq!(stl_bytes.len(), 134);
+
+    // Reuse completed cam-v2 analysis for STL without extra worker job!
+    let before_v2 = cam_v2.lock().unwrap().submit_count;
+    let stl_reuse = client
+        .file_convert_with_policy("stl-reuse-1", "stl", "certified-mesh-v1", None, Some("mass-ok-1"))
+        .unwrap();
+    assert_eq!(cam_v2.lock().unwrap().submit_count, before_v2);
+    assert_eq!(stl_reuse.projection.as_ref().unwrap()["reusedFromKey"], "mass-ok-1");
+
+    // 4. Open-shell geometry rejected fail-closed with 422 invalid_geometry!
+    svc.set_profile_endpoint("cam-v2", "mock://cam-v2-open");
+    let open_err = client.file_mass("mass-open-shell", &step, &good_rho).unwrap_err();
+    assert!(open_err.contains("HTTP 422") && open_err.contains("invalid_geometry"), "got: {open_err}");
+    svc.set_profile_endpoint("cam-v2", "mock://cam-v2");
+
+    // 5. Bring orca-verify online -> `POST /v1/fdm/verify` passes and validates policy provenance!
+    mock.register("mock://orca-verify", orca_verify);
+    let bad_pol = client
+        .fdm_verify(
+            "fdm-bad-pol",
+            Some(b"G21\nG90\n"),
+            None,
+            None,
+            None,
+            Some("marlin"),
+            Some(&"a".repeat(64)),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(bad_pol.contains("HTTP 400") && bad_pol.contains("bad_policy"));
+
+    let fdm_ok = client
+        .fdm_verify("fdm-ok-1", Some(b"G21\nG90\nM82\n"), None, None, None, Some("marlin"), None, None, None)
+        .unwrap();
+    assert_eq!(fdm_ok.status, "succeeded");
+    let fproj = fdm_ok.projection.as_ref().unwrap();
+    assert_eq!(fproj["verdict"], "pass");
+    assert_eq!(fproj["authorizesProduction"], false);
+    assert_eq!(fproj["measuredTemperatureKnown"], false);
+    assert_eq!(fproj["physicalDepositionKnown"], false);
+
+    // 6. `POST /v2/cam/verify` via `/v2/` seam: PreviewOnly rejected 422; valid certified request succeeds!
+    let prog = fs::read(repo_root().join("workers/cam/spec/v1/verify/program_pass.nc")).unwrap();
+    let ctx = fs::read(repo_root().join("workers/cam/spec/v1/verify/context.json")).unwrap();
+    let preview_ref = json!({
+        "stepSha256": "a".repeat(64),
+        "stepBytes": 100,
+        "fidelity": "preview_only",
+        "epsChordMm": 0.08
+    });
+    let preview_err = client
+        .cam_verify_v2("v2-preview-bad", &prog, &ctx, Some("fanuc-0i-31i-v1"), None, Some(b"glb"), None, Some(&preview_ref), Some(0.5), None)
+        .unwrap_err();
+    assert!(preview_err.contains("HTTP 422") && preview_err.contains("preview_only_model"), "got: {preview_err}");
+
+    let v2_ok = client
+        .cam_verify_v2("v2-ok-1", &prog, &ctx, Some("fanuc-0i-31i-v1"), None, None, None, None, Some(0.5), None)
+        .unwrap();
+    assert_eq!(v2_ok.status, "succeeded");
+    let v2p = v2_ok.projection.as_ref().unwrap();
+    assert_eq!(v2p["verdict"], "pass");
+    assert_eq!(v2p["authorizesProduction"], false);
+    assert_eq!(v2p["dialect"], "fanuc-0i-31i-v1");
+
+    // Unknown /v2/ route returns 404 cleanly.
+    let v2_404 = client.request("GET", "/v2/nonexistent", &[], None, &[]).unwrap();
+    assert_eq!(v2_404.status, 404);
+
+    // 7. MCP Wave 2A tools: hiram_file_mass, hiram_file_center_of_mass, hiram_fdm_verify!
+    let allow_root = dir.join("mcp-w2");
+    fs::create_dir_all(&allow_root).unwrap();
+    fs::write(allow_root.join("box.step"), &step).unwrap();
+    fs::write(allow_root.join("plate.gcode"), b"G21\nG90\nM82\n").unwrap();
+    let mcp = McpServer::new(client.clone(), Some(allow_root)).unwrap();
+    let list = mcp
+        .handle_raw_line(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string())
+        .unwrap();
+    let names: BTreeSet<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in ["hiram_file_mass", "hiram_file_center_of_mass", "hiram_fdm_verify"] {
+        assert!(names.contains(expected), "missing MCP tool {expected}");
+    }
+    let mcp_mass = mcp
+        .handle_raw_line(
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"hiram_file_mass","arguments":{"key":"mcp-mass-1","handle":"box.step","densitySpec":good_rho}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(mcp_mass["result"]["isError"], false);
+    assert_eq!(mcp_mass["result"]["structuredContent"]["status"], "succeeded");
+    let mcp_fdm = mcp
+        .handle_raw_line(
+            &json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"hiram_fdm_verify","arguments":{"key":"mcp-fdm-1","gcodeHandle":"plate.gcode","dialect":"marlin"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(mcp_fdm["result"]["isError"], false);
+    assert_eq!(mcp_fdm["result"]["structuredContent"]["projection"]["authorizesProduction"], false);
+    // Verify no implicit ACK on MCP calls!
+    assert_eq!(client.lookup("mcp-fdm-1").unwrap().availability.as_deref(), Some("retained"));
 
     server.shutdown();
     let _ = fs::remove_dir_all(dir);

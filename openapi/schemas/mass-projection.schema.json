@@ -1,0 +1,141 @@
+{
+  "$defs": {
+    "OccurrenceMassDto": {
+      "additionalProperties": false,
+      "properties": {
+        "centerOfMassMm": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "densityGPerMm3": {
+          "type": "number"
+        },
+        "massG": {
+          "type": "number"
+        },
+        "occurrenceId": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "volumeMm3": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "occurrenceId",
+        "volumeMm3",
+        "densityGPerMm3",
+        "massG",
+        "centerOfMassMm"
+      ],
+      "type": "object"
+    },
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/mass-projection.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "centerOfMassMm": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 3,
+      "minItems": 3,
+      "type": "array"
+    },
+    "coincidentPolicy": {
+      "type": "string"
+    },
+    "densitySource": {
+      "type": "string"
+    },
+    "fidelityClass": {
+      "type": "string"
+    },
+    "geometricCentroidMm": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 3,
+      "minItems": 3,
+      "type": "array"
+    },
+    "kind": {
+      "const": "mass",
+      "type": "string"
+    },
+    "occurrences": {
+      "items": {
+        "$ref": "#/$defs/OccurrenceMassDto"
+      },
+      "type": "array"
+    },
+    "openShellCount": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "receiptSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "reportRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "solidClosed": {
+      "type": "boolean"
+    },
+    "sourceUnit": {
+      "type": "string"
+    },
+    "stepSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "totalMassG": {
+      "type": "number"
+    },
+    "totalVolumeMm3": {
+      "type": "number"
+    },
+    "unitsLength": {
+      "const": "mm",
+      "type": "string"
+    },
+    "unitsMass": {
+      "const": "g",
+      "type": "string"
+    },
+    "weightingMode": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "totalMassG",
+    "totalVolumeMm3",
+    "unitsMass",
+    "unitsLength",
+    "sourceUnit",
+    "stepSha256",
+    "geometricCentroidMm",
+    "centerOfMassMm",
+    "densitySource",
+    "weightingMode",
+    "coincidentPolicy",
+    "solidClosed",
+    "openShellCount",
+    "occurrences",
+    "reportRoleSha256",
+    "receiptSha256",
+    "fidelityClass"
+  ],
+  "title": "MassProjection",
+  "type": "object"
+}

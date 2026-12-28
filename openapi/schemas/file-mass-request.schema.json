@@ -1,0 +1,160 @@
+{
+  "$defs": {
+    "AnalysisV2Pins": {
+      "additionalProperties": false,
+      "properties": {
+        "brepPackSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "occtFpSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "workerSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      },
+      "required": [
+        "workerSha256",
+        "brepPackSha256",
+        "occtFpSha256"
+      ],
+      "type": "object"
+    },
+    "DensitySpecDto": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "densityGPerMm3": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "mode": {
+              "const": "uniform",
+              "type": "string"
+            },
+            "source": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "densityGPerMm3",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "per_occurrence",
+              "type": "string"
+            },
+            "occurrences": {
+              "items": {
+                "$ref": "#/$defs/OccurrenceDensityDto"
+              },
+              "maxItems": 4096,
+              "minItems": 1,
+              "type": "array"
+            },
+            "source": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "occurrences",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Identifier": {
+      "description": "Opaque Hiram identifier or caller-supplied external operation key.",
+      "maxLength": 96,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]{1,96}$",
+      "type": "string"
+    },
+    "OccurrenceDensityDto": {
+      "additionalProperties": false,
+      "properties": {
+        "densityGPerMm3": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "occurrenceId": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "occurrenceId",
+        "densityGPerMm3"
+      ],
+      "type": "object"
+    },
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/file-mass-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "coincidentPolicy": {
+      "default": "occurrence_sum",
+      "enum": [
+        "occurrence_sum"
+      ],
+      "type": "string"
+    },
+    "densitySpec": {
+      "$ref": "#/$defs/DensitySpecDto"
+    },
+    "metadata": {
+      "additionalProperties": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "pins": {
+      "$ref": "#/$defs/AnalysisV2Pins"
+    },
+    "sourceFormat": {
+      "default": "step",
+      "enum": [
+        "step"
+      ],
+      "type": "string"
+    },
+    "stepBase64": {
+      "contentEncoding": "base64",
+      "type": "string"
+    },
+    "tags": {
+      "items": {
+        "$ref": "#/$defs/Identifier"
+      },
+      "maxItems": 16,
+      "type": "array"
+    }
+  },
+  "required": [
+    "stepBase64",
+    "densitySpec"
+  ],
+  "title": "FileMassRequest",
+  "type": "object"
+}

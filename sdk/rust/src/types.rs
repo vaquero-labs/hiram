@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 // API version: 0.0.2-beta
 use serde::{Deserialize, Serialize};
@@ -5,9 +6,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const API_VERSION: &str = "0.0.2-beta";
-pub const OPENAPI_31_SHA256: &str = "9cdbca0e795430c1bf5a64815c8951cf47c6132da9dd94320637b14184f7dfad";
-pub const OPENAPI_32_SHA256: &str = "e9c5dfb82fd8aac9a0e2c436fae263ffbaf565002d4037c751aad3dcf4863969";
-pub const CATALOG_SHA256: &str = "26bc97ff984e89de4124184e893fd0ba3d4e00f336c36da01bdf2dadf5b5b506";
+pub const OPENAPI_31_SHA256: &str = "3cc1b14e8cd7bcf3fcfe7d2b8fc20fe8402de5d60546566c9a85a754fe227cf2";
+pub const OPENAPI_32_SHA256: &str = "917e9e75b1534c26e8a60c706c02f9288cb4fac35bcf2cccbbec694971aca064";
+pub const CATALOG_SHA256: &str = "9995c08b423bbe62b4203bee1e9881eddf17cdbe0335d8c40b76c2bc3479552c";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogOp {
@@ -22,9 +23,13 @@ pub const CATALOG_OPERATIONS: &[CatalogOp] = &[
     CatalogOp { id: "file.analyze", method: "POST", path: "/v1/file/analyze", sse_only: false },
     CatalogOp { id: "file.volume", method: "POST", path: "/v1/file/volume", sse_only: false },
     CatalogOp { id: "file.surface_area", method: "POST", path: "/v1/file/surface-area", sse_only: false },
+    CatalogOp { id: "file.mass", method: "POST", path: "/v1/file/mass", sse_only: false },
+    CatalogOp { id: "file.center_of_mass", method: "POST", path: "/v1/file/center-of-mass", sse_only: false },
     CatalogOp { id: "file.convert", method: "POST", path: "/v1/file/convert", sse_only: false },
     CatalogOp { id: "cam.verify", method: "POST", path: "/v1/cam/verify", sse_only: false },
+    CatalogOp { id: "cam.verify.v2", method: "POST", path: "/v2/cam/verify", sse_only: false },
     CatalogOp { id: "fdm.slice", method: "POST", path: "/v1/fdm/slice", sse_only: false },
+    CatalogOp { id: "fdm.verify", method: "POST", path: "/v1/fdm/verify", sse_only: false },
     CatalogOp { id: "operations.lookup", method: "GET", path: "/v1/async/operations/{key}", sse_only: false },
     CatalogOp { id: "operations.cancel", method: "POST", path: "/v1/async/operations/{key}/cancel", sse_only: false },
     CatalogOp { id: "operations.receipt", method: "GET", path: "/v1/async/operations/{key}/receipt", sse_only: false },

@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/cam-verify-v2-projection.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "authorizesProduction": {
+      "const": false,
+      "type": "boolean"
+    },
+    "coverageRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "dexelChecked": {
+      "type": "boolean"
+    },
+    "dialect": {
+      "type": "string"
+    },
+    "epsChordMm": {
+      "type": "number"
+    },
+    "evaluatedChecks": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "findingsRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "irVersion": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "kind": {
+      "const": "cam_verify_v2",
+      "type": "string"
+    },
+    "materialWitness": {
+      "type": "object"
+    },
+    "modelChecked": {
+      "type": "boolean"
+    },
+    "motionRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "receiptSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "reportRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "requiredChecks": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "unavailableChecks": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail",
+        "unknown"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "verdict",
+    "dialect",
+    "irVersion",
+    "modelChecked",
+    "dexelChecked",
+    "findingsRoleSha256",
+    "coverageRoleSha256",
+    "motionRoleSha256",
+    "reportRoleSha256",
+    "receiptSha256",
+    "requiredChecks",
+    "evaluatedChecks",
+    "unavailableChecks",
+    "authorizesProduction"
+  ],
+  "title": "CamVerifyV2Projection",
+  "type": "object"
+}

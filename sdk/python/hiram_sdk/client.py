@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
 import base64
 import json
@@ -56,17 +57,53 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def file_mass(
+        self, key: str, step_bytes: bytes, density_spec: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/mass",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def file_center_of_mass(
+        self, key: str, step_bytes: bytes, density_spec: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/center-of-mass",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def file_convert(
         self,
         key: str,
         target_format: str = "glb",
         step_bytes: Optional[bytes] = None,
         source_analysis_key: Optional[str] = None,
+        policy: Optional[str] = None,
     ) -> Dict[str, Any]:
+        resolved_policy = policy or ("certified-mesh-v1" if target_format == "stl" else "preview-v1")
         payload: Dict[str, Any] = {
             "sourceFormat": "step",
             "targetFormat": target_format,
-            "policy": "preview-v1",
+            "policy": resolved_policy,
         }
         if step_bytes is not None:
             payload["stepBase64"] = base64.b64encode(step_bytes).decode("ascii")
@@ -101,6 +138,24 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def cam_verify_v2(
+        self,
+        key: str,
+        program_bytes: bytes,
+        context_bytes: bytes,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = dict(options or {})
+        payload["programBase64"] = base64.b64encode(program_bytes).decode("ascii")
+        payload["contextBase64"] = base64.b64encode(context_bytes).decode("ascii")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v2/cam/verify",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def fdm_slice(
         self, key: str, project_bytes: bytes, plan_sha256: str, plate: int = 1
     ) -> Dict[str, Any]:
@@ -112,6 +167,40 @@ class HiramClient:
         _, _, raw = self._http.request(
             "POST",
             "/v1/fdm/slice",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def fdm_verify(
+        self,
+        key: str,
+        gcode_bytes: Optional[bytes] = None,
+        package_bytes: Optional[bytes] = None,
+        policy: Optional[Dict[str, Any]] = None,
+        dialect: Optional[str] = None,
+        slice_receipt_sha256: Optional[str] = None,
+        expected_gcode_sha256: Optional[str] = None,
+        expected_effective_settings_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if gcode_bytes is not None:
+            payload["gcodeBase64"] = base64.b64encode(gcode_bytes).decode("ascii")
+        if package_bytes is not None:
+            payload["packageBase64"] = base64.b64encode(package_bytes).decode("ascii")
+        if policy is not None:
+            payload["policy"] = policy
+        if dialect is not None:
+            payload["dialect"] = dialect
+        if slice_receipt_sha256 is not None:
+            payload["sliceReceiptSha256"] = slice_receipt_sha256
+        if expected_gcode_sha256 is not None:
+            payload["expectedGcodeSha256"] = expected_gcode_sha256
+        if expected_effective_settings_sha256 is not None:
+            payload["expectedEffectiveSettingsSha256"] = expected_effective_settings_sha256
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/fdm/verify",
             headers={"Content-Type": "application/json", "Idempotency-Key": key},
             body=json.dumps(payload).encode("utf-8"),
         )

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen.
 #![forbid(unsafe_code)]
 

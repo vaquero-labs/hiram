@@ -124,6 +124,26 @@
         ],
         "type": "object"
       },
+      "AnalysisV2Pins": {
+        "additionalProperties": false,
+        "properties": {
+          "brepPackSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "occtFpSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "brepPackSha256",
+          "occtFpSha256"
+        ],
+        "type": "object"
+      },
       "ApiErrorDetail": {
         "additionalProperties": false,
         "properties": {
@@ -323,6 +343,164 @@
         ],
         "type": "object"
       },
+      "CamVerifyV2Projection": {
+        "additionalProperties": false,
+        "properties": {
+          "authorizesProduction": {
+            "const": false,
+            "type": "boolean"
+          },
+          "coverageRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "dexelChecked": {
+            "type": "boolean"
+          },
+          "dialect": {
+            "type": "string"
+          },
+          "epsChordMm": {
+            "type": "number"
+          },
+          "evaluatedChecks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "findingsRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "irVersion": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "cam_verify_v2",
+            "type": "string"
+          },
+          "materialWitness": {
+            "type": "object"
+          },
+          "modelChecked": {
+            "type": "boolean"
+          },
+          "motionRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "reportRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "requiredChecks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unavailableChecks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "pass",
+              "fail",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "verdict",
+          "dialect",
+          "irVersion",
+          "modelChecked",
+          "dexelChecked",
+          "findingsRoleSha256",
+          "coverageRoleSha256",
+          "motionRoleSha256",
+          "reportRoleSha256",
+          "receiptSha256",
+          "requiredChecks",
+          "evaluatedChecks",
+          "unavailableChecks",
+          "authorizesProduction"
+        ],
+        "type": "object"
+      },
+      "CamVerifyV2Request": {
+        "additionalProperties": false,
+        "properties": {
+          "contextBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "controllerDialect": {
+            "enum": [
+              "linuxcnc-3axis-v1",
+              "fanuc-0i-31i-v1",
+              "haas-ngc-v1"
+            ],
+            "type": "string"
+          },
+          "controllerPolicy": {
+            "type": "object"
+          },
+          "dexelPitchMm": {
+            "exclusiveMinimum": 0,
+            "maximum": 50.0,
+            "type": "number"
+          },
+          "faceMapBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "meshBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "modelReference": {
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/VerifyV2Pins"
+          },
+          "programBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "referenceBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "programBase64",
+          "contextBase64"
+        ],
+        "type": "object"
+      },
       "CapabilitiesResponse": {
         "additionalProperties": false,
         "properties": {
@@ -368,11 +546,115 @@
         ],
         "type": "object"
       },
+      "CenterOfMassProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "centerOfMassMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "coincidentPolicy": {
+            "type": "string"
+          },
+          "densitySource": {
+            "type": "string"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "frame": {
+            "type": "string"
+          },
+          "geometricCentroidMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "kind": {
+            "const": "center_of_mass",
+            "type": "string"
+          },
+          "occurrences": {
+            "items": {
+              "$ref": "#/components/schemas/OccurrenceMassDto"
+            },
+            "type": "array"
+          },
+          "openShellCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "reportRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "solidClosed": {
+            "type": "boolean"
+          },
+          "sourceUnit": {
+            "type": "string"
+          },
+          "stepSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "totalMassG": {
+            "type": "number"
+          },
+          "totalVolumeMm3": {
+            "type": "number"
+          },
+          "unitsLength": {
+            "const": "mm",
+            "type": "string"
+          },
+          "unitsMass": {
+            "const": "g",
+            "type": "string"
+          },
+          "weightingMode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "centerOfMassMm",
+          "geometricCentroidMm",
+          "totalMassG",
+          "totalVolumeMm3",
+          "unitsMass",
+          "unitsLength",
+          "sourceUnit",
+          "stepSha256",
+          "frame",
+          "densitySource",
+          "weightingMode",
+          "coincidentPolicy",
+          "solidClosed",
+          "openShellCount",
+          "occurrences",
+          "reportRoleSha256",
+          "receiptSha256",
+          "fidelityClass"
+        ],
+        "type": "object"
+      },
       "ConvertProjection": {
         "additionalProperties": false,
         "properties": {
           "coordinateConvention": {
             "type": "string"
+          },
+          "epsChordMm": {
+            "type": "number"
           },
           "faceMapBytes": {
             "minimum": 1,
@@ -401,6 +683,9 @@
             },
             "type": "array"
           },
+          "policy": {
+            "type": "string"
+          },
           "receiptSha256": {
             "$ref": "#/components/schemas/Sha256Hex"
           },
@@ -411,6 +696,13 @@
             "type": "string"
           },
           "sourceSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "stlBytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "stlSha256": {
             "$ref": "#/components/schemas/Sha256Hex"
           },
           "targetFormat": {
@@ -440,6 +732,62 @@
           "knownLosses"
         ],
         "type": "object"
+      },
+      "DensitySpecDto": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "densityGPerMm3": {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "mode": {
+                "const": "uniform",
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "densityGPerMm3",
+              "source"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "const": "per_occurrence",
+                "type": "string"
+              },
+              "occurrences": {
+                "items": {
+                  "$ref": "#/components/schemas/OccurrenceDensityDto"
+                },
+                "maxItems": 4096,
+                "minItems": 1,
+                "type": "array"
+              },
+              "source": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "occurrences",
+              "source"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "FdmSliceRequest": {
         "additionalProperties": false,
@@ -481,6 +829,147 @@
         ],
         "type": "object"
       },
+      "FdmVerifyProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "authorizesProduction": {
+            "const": false,
+            "type": "boolean"
+          },
+          "checks": {
+            "type": "object"
+          },
+          "dialect": {
+            "enum": [
+              "marlin",
+              "klipper"
+            ],
+            "type": "string"
+          },
+          "findingsCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findingsRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "gcodeSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "inputKind": {
+            "enum": [
+              "gcode",
+              "package"
+            ],
+            "type": "string"
+          },
+          "inputSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "kind": {
+            "const": "fdm_verify",
+            "type": "string"
+          },
+          "measuredTemperatureKnown": {
+            "const": false,
+            "type": "boolean"
+          },
+          "peakVolumetricFlowMm3S": {
+            "type": "number"
+          },
+          "physicalDepositionKnown": {
+            "const": false,
+            "type": "boolean"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "reportRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "verdict": {
+            "enum": [
+              "pass",
+              "fail",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "verdict",
+          "dialect",
+          "inputKind",
+          "inputSha256",
+          "gcodeSha256",
+          "checks",
+          "findingsCount",
+          "peakVolumetricFlowMm3S",
+          "measuredTemperatureKnown",
+          "physicalDepositionKnown",
+          "authorizesProduction",
+          "findingsRoleSha256",
+          "reportRoleSha256",
+          "receiptSha256"
+        ],
+        "type": "object"
+      },
+      "FdmVerifyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "dialect": {
+            "enum": [
+              "marlin",
+              "klipper"
+            ],
+            "type": "string"
+          },
+          "expectedEffectiveSettingsSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "expectedGcodeSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "gcodeBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "packageBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/VerifyFdmPins"
+          },
+          "policy": {
+            "type": "object"
+          },
+          "referenceBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "sliceReceiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "FileAnalyzeRequest": {
         "additionalProperties": false,
         "properties": {
@@ -519,9 +1008,19 @@
         ],
         "type": "object"
       },
-      "FileConvertRequest": {
+      "FileCenterOfMassRequest": {
         "additionalProperties": false,
         "properties": {
+          "coincidentPolicy": {
+            "default": "occurrence_sum",
+            "enum": [
+              "occurrence_sum"
+            ],
+            "type": "string"
+          },
+          "densitySpec": {
+            "$ref": "#/components/schemas/DensitySpecDto"
+          },
           "metadata": {
             "additionalProperties": {
               "maxLength": 256,
@@ -531,17 +1030,7 @@
             "type": "object"
           },
           "pins": {
-            "$ref": "#/components/schemas/AnalysisPins"
-          },
-          "policy": {
-            "default": "preview-v1",
-            "enum": [
-              "preview-v1"
-            ],
-            "type": "string"
-          },
-          "sourceAnalysisKey": {
-            "$ref": "#/components/schemas/Identifier"
+            "$ref": "#/components/schemas/AnalysisV2Pins"
           },
           "sourceFormat": {
             "default": "step",
@@ -560,16 +1049,124 @@
             },
             "maxItems": 16,
             "type": "array"
+          }
+        },
+        "required": [
+          "stepBase64",
+          "densitySpec"
+        ],
+        "type": "object"
+      },
+      "FileConvertRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/AnalysisPins"
+          },
+          "pinsV2": {
+            "$ref": "#/components/schemas/AnalysisV2Pins"
+          },
+          "policy": {
+            "default": "preview-v1",
+            "enum": [
+              "preview-v1",
+              "certified-mesh-v1"
+            ],
+            "type": "string"
+          },
+          "sourceAnalysisKey": {
+            "$ref": "#/components/schemas/Identifier"
+          },
+          "sourceFormat": {
+            "default": "step",
+            "enum": [
+              "step"
+            ],
+            "type": "string"
+          },
+          "stepBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "stlChordMm": {
+            "exclusiveMinimum": 0,
+            "maximum": 0.005,
+            "type": "number"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
           },
           "targetFormat": {
             "enum": [
-              "glb"
+              "glb",
+              "stl"
             ],
             "type": "string"
           }
         },
         "required": [
           "targetFormat"
+        ],
+        "type": "object"
+      },
+      "FileMassRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "coincidentPolicy": {
+            "default": "occurrence_sum",
+            "enum": [
+              "occurrence_sum"
+            ],
+            "type": "string"
+          },
+          "densitySpec": {
+            "$ref": "#/components/schemas/DensitySpecDto"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/AnalysisV2Pins"
+          },
+          "sourceFormat": {
+            "default": "step",
+            "enum": [
+              "step"
+            ],
+            "type": "string"
+          },
+          "stepBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "stepBase64",
+          "densitySpec"
         ],
         "type": "object"
       },
@@ -659,6 +1256,155 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]{1,96}$",
         "type": "string"
+      },
+      "MassProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "centerOfMassMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "coincidentPolicy": {
+            "type": "string"
+          },
+          "densitySource": {
+            "type": "string"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "geometricCentroidMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "kind": {
+            "const": "mass",
+            "type": "string"
+          },
+          "occurrences": {
+            "items": {
+              "$ref": "#/components/schemas/OccurrenceMassDto"
+            },
+            "type": "array"
+          },
+          "openShellCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "reportRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "solidClosed": {
+            "type": "boolean"
+          },
+          "sourceUnit": {
+            "type": "string"
+          },
+          "stepSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "totalMassG": {
+            "type": "number"
+          },
+          "totalVolumeMm3": {
+            "type": "number"
+          },
+          "unitsLength": {
+            "const": "mm",
+            "type": "string"
+          },
+          "unitsMass": {
+            "const": "g",
+            "type": "string"
+          },
+          "weightingMode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "totalMassG",
+          "totalVolumeMm3",
+          "unitsMass",
+          "unitsLength",
+          "sourceUnit",
+          "stepSha256",
+          "geometricCentroidMm",
+          "centerOfMassMm",
+          "densitySource",
+          "weightingMode",
+          "coincidentPolicy",
+          "solidClosed",
+          "openShellCount",
+          "occurrences",
+          "reportRoleSha256",
+          "receiptSha256",
+          "fidelityClass"
+        ],
+        "type": "object"
+      },
+      "OccurrenceDensityDto": {
+        "additionalProperties": false,
+        "properties": {
+          "densityGPerMm3": {
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "occurrenceId": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "occurrenceId",
+          "densityGPerMm3"
+        ],
+        "type": "object"
+      },
+      "OccurrenceMassDto": {
+        "additionalProperties": false,
+        "properties": {
+          "centerOfMassMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "densityGPerMm3": {
+            "type": "number"
+          },
+          "massG": {
+            "type": "number"
+          },
+          "occurrenceId": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "volumeMm3": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "occurrenceId",
+          "volumeMm3",
+          "densityGPerMm3",
+          "massG",
+          "centerOfMassMm"
+        ],
+        "type": "object"
       },
       "OperationLinks": {
         "additionalProperties": false,
@@ -872,6 +1618,26 @@
         ],
         "type": "object"
       },
+      "VerifyFdmPins": {
+        "additionalProperties": false,
+        "properties": {
+          "interpreterSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "rulesSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "interpreterSha256",
+          "rulesSha256"
+        ],
+        "type": "object"
+      },
       "VerifyPins": {
         "additionalProperties": false,
         "properties": {
@@ -897,6 +1663,42 @@
         "required": [
           "workerSha256",
           "interpreterSha256",
+          "rulesSha256",
+          "simulatorSha256",
+          "machineSha256",
+          "toolLibrarySha256"
+        ],
+        "type": "object"
+      },
+      "VerifyV2Pins": {
+        "additionalProperties": false,
+        "properties": {
+          "cvmIrSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "interpreterSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "machineSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "rulesSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "simulatorSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "toolLibrarySha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "interpreterSha256",
+          "cvmIrSha256",
           "rulesSha256",
           "simulatorSha256",
           "machineSha256",
@@ -982,6 +1784,7 @@
   "info": {
     "description": "Unified offline manufacturing API for CAD file conversion, B-Rep geometry analysis, 3D printing, and independent CNC verification backed by durable local worker journals.",
     "license": {
+      "identifier": "AGPL-3.0-only",
       "name": "AGPL-3.0-only"
     },
     "title": "Hiram Manufacturing Toolchain API",
@@ -1065,6 +1868,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -1189,6 +2002,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -1342,6 +2165,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -1458,6 +2291,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -1580,6 +2423,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -1719,6 +2572,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -1829,6 +2692,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -1968,6 +2841,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -2006,6 +2889,160 @@
           "profile": "orca",
           "requiredRoles": [
             "sliced_package",
+            "report"
+          ],
+          "units": "mm"
+        }
+      }
+    },
+    "/v1/fdm/verify": {
+      "post": {
+        "description": "Submits verify-fdm.v1 to the isolated orca-verify profile (independent of OrcaSlicer / fdm.slice) and returns verified findings and report artifacts. Never authorizes unattended production.",
+        "operationId": "fdm.verify",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FdmVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Independently verify FDM G-code or a .gcode.3mf package without trusting slicer stats",
+        "tags": [
+          "fdm_printing"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_policy",
+            "digest_mismatch",
+            "invalid_archive",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "independent_verification",
+          "jobKind": "verify-fdm.v1",
+          "maxInputBytes": 33554432,
+          "maxOutputBytes": 33554432,
+          "profile": "orca-verify",
+          "requiredRoles": [
+            "findings",
             "report"
           ],
           "units": "mm"
@@ -2116,6 +3153,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -2162,9 +3209,164 @@
         }
       }
     },
+    "/v1/file/center-of-mass": {
+      "post": {
+        "description": "Binds file.center_of_mass distinctly from file.mass with explicit material density and frame metadata and returns a receipt-linked centerOfMassMm projection backed by verified analyze.v2 first moments.",
+        "operationId": "file.center_of_mass",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileCenterOfMassRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute density-weighted center of mass from a closed STEP solid via analyze.v2",
+        "tags": [
+          "geometry_analysis"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_density",
+            "invalid_geometry",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "brep_integration",
+          "jobKind": "analyze.v2",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam-v2",
+          "requiredRoles": [
+            "report",
+            "glb",
+            "face_map",
+            "stl"
+          ],
+          "units": "mm"
+        }
+      }
+    },
     "/v1/file/convert": {
       "post": {
-        "description": "Exports the exact GLB preview and face_map roles with explicit unit, coordinate-frame, and tessellation-loss metadata. Output file paths are resolved strictly client-side.",
+        "description": "Exports step->glb (policy preview-v1 over analyze.v1) or step->stl (policy certified-mesh-v1 over analyze.v2 with epsChordMm <= 0.005) with explicit unit, coordinate-frame, and known-loss metadata. Output file paths are resolved strictly client-side.",
         "operationId": "file.convert",
         "parameters": [
           {
@@ -2266,6 +3468,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -2282,13 +3494,14 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Convert an approved STEP solid to a traceable GLB display preview",
+        "summary": "Convert a STEP solid to a traceable GLB preview or certified binary STL",
         "tags": [
           "cad_conversion"
         ],
         "x-hiram": {
           "errorCodes": [
             "bad_request",
+            "invalid_geometry",
             "unauthorized",
             "forbidden",
             "key_conflict",
@@ -2310,6 +3523,161 @@
             "face_map"
           ],
           "units": "m"
+        }
+      }
+    },
+    "/v1/file/mass": {
+      "post": {
+        "description": "Binds file.mass distinctly with explicit material density specification and returns a receipt-linked totalMassG projection backed by verified analyze.v2 moments. Fails closed on missing/nonpositive/unmatched density (400 bad_density) or open shells (422 invalid_geometry).",
+        "operationId": "file.mass",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileMassRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute density-weighted mass from a closed STEP solid via analyze.v2",
+        "tags": [
+          "geometry_analysis"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_density",
+            "invalid_geometry",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "brep_integration",
+          "jobKind": "analyze.v2",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam-v2",
+          "requiredRoles": [
+            "report",
+            "glb",
+            "face_map",
+            "stl"
+          ],
+          "units": "g"
         }
       }
     },
@@ -2416,6 +3784,16 @@
               }
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
           },
           "503": {
             "content": {
@@ -2567,6 +3945,16 @@
             },
             "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -2610,6 +3998,166 @@
             "face_map"
           ],
           "units": "mm3"
+        }
+      }
+    },
+    "/v2/cam/verify": {
+      "post": {
+        "description": "Submits verify.v2 to the isolated cam-verify-v2 profile and returns findings, coverage, motion, and report roles. Rejects preview-only meshes, open mesh gaps, and stale STEP lineage fail-closed. Never authorizes machining.",
+        "operationId": "cam.verify.v2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CamVerifyV2Request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Independently verify a 3-axis NC program with CVM-IR dialect, certified mesh, and dexel stock",
+        "tags": [
+          "cnc_verification"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_context",
+            "bad_policy",
+            "bad_reference",
+            "preview_only_model",
+            "stale_geometry",
+            "open_mesh_gap",
+            "invalid_mesh",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "independent_verification",
+          "jobKind": "verify.v2",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam-verify-v2",
+          "requiredRoles": [
+            "findings",
+            "coverage",
+            "motion",
+            "report"
+          ],
+          "units": "mm"
         }
       }
     }

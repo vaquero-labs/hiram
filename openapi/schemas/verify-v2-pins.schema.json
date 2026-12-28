@@ -1,0 +1,46 @@
+{
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/verify-v2-pins.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "cvmIrSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "interpreterSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "machineSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "rulesSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "simulatorSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "toolLibrarySha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "workerSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    }
+  },
+  "required": [
+    "workerSha256",
+    "interpreterSha256",
+    "cvmIrSha256",
+    "rulesSha256",
+    "simulatorSha256",
+    "machineSha256",
+    "toolLibrarySha256"
+  ],
+  "title": "VerifyV2Pins",
+  "type": "object"
+}

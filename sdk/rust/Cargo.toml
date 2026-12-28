@@ -1,9 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Generated deterministically by hiram-gateway::codegen. Do not edit manually.
 [package]
 name = "hiram-client"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 publish.workspace = true
 
 [dependencies]

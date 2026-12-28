@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 package hiram
 
@@ -5,9 +6,9 @@ import "encoding/json"
 
 const (
 	APIVersion      = "0.0.2-beta"
-	OpenAPI31SHA256 = "9cdbca0e795430c1bf5a64815c8951cf47c6132da9dd94320637b14184f7dfad"
-	OpenAPI32SHA256 = "e9c5dfb82fd8aac9a0e2c436fae263ffbaf565002d4037c751aad3dcf4863969"
-	CatalogSHA256   = "26bc97ff984e89de4124184e893fd0ba3d4e00f336c36da01bdf2dadf5b5b506"
+	OpenAPI31SHA256 = "3cc1b14e8cd7bcf3fcfe7d2b8fc20fe8402de5d60546566c9a85a754fe227cf2"
+	OpenAPI32SHA256 = "917e9e75b1534c26e8a60c706c02f9288cb4fac35bcf2cccbbec694971aca064"
+	CatalogSHA256   = "9995c08b423bbe62b4203bee1e9881eddf17cdbe0335d8c40b76c2bc3479552c"
 )
 
 type CatalogOp struct {
@@ -22,9 +23,13 @@ var CatalogOperations = []CatalogOp{
 	{ID: "file.analyze", Method: "POST", Path: "/v1/file/analyze", SSEOnly: false},
 	{ID: "file.volume", Method: "POST", Path: "/v1/file/volume", SSEOnly: false},
 	{ID: "file.surface_area", Method: "POST", Path: "/v1/file/surface-area", SSEOnly: false},
+	{ID: "file.mass", Method: "POST", Path: "/v1/file/mass", SSEOnly: false},
+	{ID: "file.center_of_mass", Method: "POST", Path: "/v1/file/center-of-mass", SSEOnly: false},
 	{ID: "file.convert", Method: "POST", Path: "/v1/file/convert", SSEOnly: false},
 	{ID: "cam.verify", Method: "POST", Path: "/v1/cam/verify", SSEOnly: false},
+	{ID: "cam.verify.v2", Method: "POST", Path: "/v2/cam/verify", SSEOnly: false},
 	{ID: "fdm.slice", Method: "POST", Path: "/v1/fdm/slice", SSEOnly: false},
+	{ID: "fdm.verify", Method: "POST", Path: "/v1/fdm/verify", SSEOnly: false},
 	{ID: "operations.lookup", Method: "GET", Path: "/v1/async/operations/{key}", SSEOnly: false},
 	{ID: "operations.cancel", Method: "POST", Path: "/v1/async/operations/{key}/cancel", SSEOnly: false},
 	{ID: "operations.receipt", Method: "GET", Path: "/v1/async/operations/{key}/receipt", SSEOnly: false},

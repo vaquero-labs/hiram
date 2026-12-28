@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
 use crate::types::{ApiErrorDetail, OperationEvent};
 use serde_json::Value;

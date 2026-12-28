@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Zero-dependency Python stdlib HTTP, SHA-256 verification, and SSE transport."""
 import hashlib
 import json

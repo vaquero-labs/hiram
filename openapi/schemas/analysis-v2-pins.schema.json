@@ -1,0 +1,30 @@
+{
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/analysis-v2-pins.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "brepPackSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "occtFpSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "workerSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    }
+  },
+  "required": [
+    "workerSha256",
+    "brepPackSha256",
+    "occtFpSha256"
+  ],
+  "title": "AnalysisV2Pins",
+  "type": "object"
+}

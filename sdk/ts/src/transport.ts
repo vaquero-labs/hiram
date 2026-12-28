@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
 import { createHash } from "node:crypto";
 import type { OperationEvent } from "./types.ts";

@@ -93,6 +93,20 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "AnalysisV2Pins".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workerSha256", "brepPackSha256", "occtFpSha256"],
+            "properties": {
+                "workerSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "brepPackSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "occtFpSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
         "VerifyPins".into(),
         json!({
             "type": "object",
@@ -112,6 +126,46 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
                 "simulatorSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "machineSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "toolLibrarySha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "VerifyV2Pins".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "workerSha256",
+                "interpreterSha256",
+                "cvmIrSha256",
+                "rulesSha256",
+                "simulatorSha256",
+                "machineSha256",
+                "toolLibrarySha256"
+            ],
+            "properties": {
+                "workerSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "interpreterSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "cvmIrSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "rulesSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "simulatorSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "machineSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "toolLibrarySha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "VerifyFdmPins".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workerSha256", "interpreterSha256", "rulesSha256"],
+            "properties": {
+                "workerSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "interpreterSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "rulesSha256": { "$ref": "#/components/schemas/Sha256Hex" }
             }
         }),
     );
@@ -316,6 +370,102 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "OccurrenceDensityDto".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["occurrenceId", "densityGPerMm3"],
+            "properties": {
+                "occurrenceId": { "type": "integer", "minimum": 0 },
+                "densityGPerMm3": { "type": "number", "exclusiveMinimum": 0 }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "DensitySpecDto".into(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode", "densityGPerMm3", "source"],
+                    "properties": {
+                        "mode": { "type": "string", "const": "uniform" },
+                        "densityGPerMm3": { "type": "number", "exclusiveMinimum": 0 },
+                        "source": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode", "occurrences", "source"],
+                    "properties": {
+                        "mode": { "type": "string", "const": "per_occurrence" },
+                        "occurrences": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4096,
+                            "items": { "$ref": "#/components/schemas/OccurrenceDensityDto" }
+                        },
+                        "source": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    }
+                }
+            ]
+        }),
+    );
+
+    schemas.insert(
+        "FileMassRequest".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stepBase64", "densitySpec"],
+            "properties": {
+                "stepBase64": { "type": "string", "contentEncoding": "base64" },
+                "sourceFormat": { "type": "string", "enum": ["step"], "default": "step" },
+                "densitySpec": { "$ref": "#/components/schemas/DensitySpecDto" },
+                "coincidentPolicy": { "type": "string", "enum": ["occurrence_sum"], "default": "occurrence_sum" },
+                "pins": { "$ref": "#/components/schemas/AnalysisV2Pins" },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/components/schemas/Identifier" }
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "FileCenterOfMassRequest".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stepBase64", "densitySpec"],
+            "properties": {
+                "stepBase64": { "type": "string", "contentEncoding": "base64" },
+                "sourceFormat": { "type": "string", "enum": ["step"], "default": "step" },
+                "densitySpec": { "$ref": "#/components/schemas/DensitySpecDto" },
+                "coincidentPolicy": { "type": "string", "enum": ["occurrence_sum"], "default": "occurrence_sum" },
+                "pins": { "$ref": "#/components/schemas/AnalysisV2Pins" },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/components/schemas/Identifier" }
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
         "FileConvertRequest".into(),
         json!({
             "type": "object",
@@ -323,11 +473,13 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
             "required": ["targetFormat"],
             "properties": {
                 "sourceFormat": { "type": "string", "enum": ["step"], "default": "step" },
-                "targetFormat": { "type": "string", "enum": ["glb"] },
+                "targetFormat": { "type": "string", "enum": ["glb", "stl"] },
                 "stepBase64": { "type": "string", "contentEncoding": "base64" },
                 "sourceAnalysisKey": { "$ref": "#/components/schemas/Identifier" },
-                "policy": { "type": "string", "enum": ["preview-v1"], "default": "preview-v1" },
+                "policy": { "type": "string", "enum": ["preview-v1", "certified-mesh-v1"], "default": "preview-v1" },
+                "stlChordMm": { "type": "number", "exclusiveMinimum": 0, "maximum": 0.005 },
                 "pins": { "$ref": "#/components/schemas/AnalysisPins" },
+                "pinsV2": { "$ref": "#/components/schemas/AnalysisV2Pins" },
                 "tags": {
                     "type": "array",
                     "maxItems": 16,
@@ -366,6 +518,39 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "CamVerifyV2Request".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["programBase64", "contextBase64"],
+            "properties": {
+                "programBase64": { "type": "string", "contentEncoding": "base64" },
+                "contextBase64": { "type": "string", "contentEncoding": "base64" },
+                "controllerDialect": {
+                    "type": "string",
+                    "enum": ["linuxcnc-3axis-v1", "fanuc-0i-31i-v1", "haas-ngc-v1"]
+                },
+                "controllerPolicy": { "type": "object" },
+                "meshBase64": { "type": "string", "contentEncoding": "base64" },
+                "faceMapBase64": { "type": "string", "contentEncoding": "base64" },
+                "modelReference": { "type": "object" },
+                "dexelPitchMm": { "type": "number", "exclusiveMinimum": 0, "maximum": 50.0 },
+                "referenceBase64": { "type": "string", "contentEncoding": "base64" },
+                "pins": { "$ref": "#/components/schemas/VerifyV2Pins" },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/components/schemas/Identifier" }
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
         "FdmSliceRequest".into(),
         json!({
             "type": "object",
@@ -376,6 +561,34 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
                 "plate": { "type": "integer", "const": 1, "default": 1 },
                 "planSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "pins": { "$ref": "#/components/schemas/SlicePins" },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/components/schemas/Identifier" }
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "FdmVerifyRequest".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "gcodeBase64": { "type": "string", "contentEncoding": "base64" },
+                "packageBase64": { "type": "string", "contentEncoding": "base64" },
+                "referenceBase64": { "type": "string", "contentEncoding": "base64" },
+                "policy": { "type": "object" },
+                "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                "sliceReceiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "expectedGcodeSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "expectedEffectiveSettingsSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "pins": { "$ref": "#/components/schemas/VerifyFdmPins" },
                 "tags": {
                     "type": "array",
                     "maxItems": 16,
@@ -494,6 +707,206 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "OccurrenceMassDto".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["occurrenceId", "volumeMm3", "densityGPerMm3", "massG", "centerOfMassMm"],
+            "properties": {
+                "occurrenceId": { "type": "integer", "minimum": 0 },
+                "volumeMm3": { "type": "number" },
+                "densityGPerMm3": { "type": "number" },
+                "massG": { "type": "number" },
+                "centerOfMassMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "MassProjection".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "kind",
+                "totalMassG",
+                "totalVolumeMm3",
+                "unitsMass",
+                "unitsLength",
+                "sourceUnit",
+                "stepSha256",
+                "geometricCentroidMm",
+                "centerOfMassMm",
+                "densitySource",
+                "weightingMode",
+                "coincidentPolicy",
+                "solidClosed",
+                "openShellCount",
+                "occurrences",
+                "reportRoleSha256",
+                "receiptSha256",
+                "fidelityClass"
+            ],
+            "properties": {
+                "kind": { "type": "string", "const": "mass" },
+                "totalMassG": { "type": "number" },
+                "totalVolumeMm3": { "type": "number" },
+                "unitsMass": { "type": "string", "const": "g" },
+                "unitsLength": { "type": "string", "const": "mm" },
+                "sourceUnit": { "type": "string" },
+                "stepSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "geometricCentroidMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "centerOfMassMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "densitySource": { "type": "string" },
+                "weightingMode": { "type": "string" },
+                "coincidentPolicy": { "type": "string" },
+                "solidClosed": { "type": "boolean" },
+                "openShellCount": { "type": "integer", "minimum": 0 },
+                "occurrences": { "type": "array", "items": { "$ref": "#/components/schemas/OccurrenceMassDto" } },
+                "reportRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "fidelityClass": { "type": "string" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "CenterOfMassProjection".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "kind",
+                "centerOfMassMm",
+                "geometricCentroidMm",
+                "totalMassG",
+                "totalVolumeMm3",
+                "unitsMass",
+                "unitsLength",
+                "sourceUnit",
+                "stepSha256",
+                "frame",
+                "densitySource",
+                "weightingMode",
+                "coincidentPolicy",
+                "solidClosed",
+                "openShellCount",
+                "occurrences",
+                "reportRoleSha256",
+                "receiptSha256",
+                "fidelityClass"
+            ],
+            "properties": {
+                "kind": { "type": "string", "const": "center_of_mass" },
+                "centerOfMassMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "geometricCentroidMm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "totalMassG": { "type": "number" },
+                "totalVolumeMm3": { "type": "number" },
+                "unitsMass": { "type": "string", "const": "g" },
+                "unitsLength": { "type": "string", "const": "mm" },
+                "sourceUnit": { "type": "string" },
+                "stepSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "frame": { "type": "string" },
+                "densitySource": { "type": "string" },
+                "weightingMode": { "type": "string" },
+                "coincidentPolicy": { "type": "string" },
+                "solidClosed": { "type": "boolean" },
+                "openShellCount": { "type": "integer", "minimum": 0 },
+                "occurrences": { "type": "array", "items": { "$ref": "#/components/schemas/OccurrenceMassDto" } },
+                "reportRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "fidelityClass": { "type": "string" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "FdmVerifyProjection".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "kind",
+                "verdict",
+                "dialect",
+                "inputKind",
+                "inputSha256",
+                "gcodeSha256",
+                "checks",
+                "findingsCount",
+                "peakVolumetricFlowMm3S",
+                "measuredTemperatureKnown",
+                "physicalDepositionKnown",
+                "authorizesProduction",
+                "findingsRoleSha256",
+                "reportRoleSha256",
+                "receiptSha256"
+            ],
+            "properties": {
+                "kind": { "type": "string", "const": "fdm_verify" },
+                "verdict": { "type": "string", "enum": ["pass", "fail", "unknown"] },
+                "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                "inputKind": { "type": "string", "enum": ["gcode", "package"] },
+                "inputSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "gcodeSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "checks": { "type": "object" },
+                "findingsCount": { "type": "integer", "minimum": 0 },
+                "peakVolumetricFlowMm3S": { "type": "number" },
+                "measuredTemperatureKnown": { "type": "boolean", "const": false },
+                "physicalDepositionKnown": { "type": "boolean", "const": false },
+                "authorizesProduction": { "type": "boolean", "const": false },
+                "findingsRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "reportRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "CamVerifyV2Projection".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "kind",
+                "verdict",
+                "dialect",
+                "irVersion",
+                "modelChecked",
+                "dexelChecked",
+                "findingsRoleSha256",
+                "coverageRoleSha256",
+                "motionRoleSha256",
+                "reportRoleSha256",
+                "receiptSha256",
+                "requiredChecks",
+                "evaluatedChecks",
+                "unavailableChecks",
+                "authorizesProduction"
+            ],
+            "properties": {
+                "kind": { "type": "string", "const": "cam_verify_v2" },
+                "verdict": { "type": "string", "enum": ["pass", "fail", "unknown"] },
+                "dialect": { "type": "string" },
+                "irVersion": { "type": "integer", "minimum": 1 },
+                "modelChecked": { "type": "boolean" },
+                "dexelChecked": { "type": "boolean" },
+                "epsChordMm": { "type": "number" },
+                "findingsRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "coverageRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "motionRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "reportRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "requiredChecks": { "type": "array", "items": { "type": "string" } },
+                "evaluatedChecks": { "type": "array", "items": { "type": "string" } },
+                "unavailableChecks": { "type": "array", "items": { "type": "string" } },
+                "materialWitness": { "type": "object" },
+                "authorizesProduction": { "type": "boolean", "const": false }
+            }
+        }),
+    );
+
+    schemas.insert(
         "ConvertProjection".into(),
         json!({
             "type": "object",
@@ -523,6 +936,10 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
                 "glbBytes": { "type": "integer", "minimum": 1 },
                 "faceMapSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "faceMapBytes": { "type": "integer", "minimum": 1 },
+                "stlSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "stlBytes": { "type": "integer", "minimum": 1 },
+                "epsChordMm": { "type": "number" },
+                "policy": { "type": "string" },
                 "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "units": { "type": "string" },
                 "coordinateConvention": { "type": "string" },
@@ -798,6 +1215,7 @@ fn operation_object(op: &OperationSpec, dialect: OpenApiDialect) -> Value {
         ("403", "Principal lacks capability scope or attempted cross-principal key read."),
         ("404", "Operation key not found for principal."),
         ("409", "Idempotency key conflict, receipt mismatch, or integrity hold."),
+        ("422", "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."),
         ("503", "Worker profile unavailable or transient storage pressure."),
     ] {
         responses.insert(
@@ -904,7 +1322,8 @@ pub fn emit_openapi(dialect: OpenApiDialect) -> Value {
             "version": API_VERSION,
             "description": "Unified offline manufacturing API for CAD file conversion, B-Rep geometry analysis, 3D printing, and independent CNC verification backed by durable local worker journals.",
             "license": {
-                "name": "AGPL-3.0-only"
+                "name": "AGPL-3.0-only",
+                "identifier": "AGPL-3.0-only"
             }
         }),
     );

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Hand-checked stdlib HTTP, SHA-256 verification, and SSE transport for hiram-go.
 package hiram
 
