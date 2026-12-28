@@ -455,20 +455,38 @@ pub mod mock {
                     }
                     state.submit_count += 1;
                     let job_id = format!("j-{}-{}", state.authority, state.submit_count);
-                    let receipt_obj = json!({
-                        "v": 1,
-                        "authority": state.authority,
-                        "key": key,
-                        "jobId": job_id,
-                        "manifestSha256": msha,
-                        "state": "cancelled",
-                        "execution": 0,
-                        "code": "cancelled",
-                        "kind": state.job_kind,
-                        "pins": Value::Null,
-                        "finishedAt": "2026-12-27T12:00:00Z",
-                        "artifacts": []
-                    });
+                    let receipt_obj = if state.job_kind == "slice.v1" {
+                        json!({
+                            "v": 1,
+                            "authority": state.authority,
+                            "key": key,
+                            "jobId": job_id,
+                            "manifestSha256": msha,
+                            "state": "cancelled",
+                            "execution": 0,
+                            "code": "cancelled",
+                            "workerSha256": Value::Null,
+                            "packSha256": Value::Null,
+                            "profilesSha256": Value::Null,
+                            "finishedAt": "2026-12-27T12:00:00Z",
+                            "artifacts": []
+                        })
+                    } else {
+                        json!({
+                            "v": 1,
+                            "authority": state.authority,
+                            "key": key,
+                            "jobId": job_id,
+                            "manifestSha256": msha,
+                            "state": "cancelled",
+                            "execution": 0,
+                            "code": "cancelled",
+                            "kind": state.job_kind,
+                            "pins": Value::Null,
+                            "finishedAt": "2026-12-27T12:00:00Z",
+                            "artifacts": []
+                        })
+                    };
                     let receipt_bytes = serde_json::to_vec(&receipt_obj).unwrap();
                     let receipt_sha256 = sha256_hex(&receipt_bytes);
                     let job = MockJob {

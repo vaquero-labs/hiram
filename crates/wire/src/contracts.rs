@@ -112,19 +112,81 @@ impl SliceManifest {
     }
 
     pub fn verify(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        if r.state != "succeeded" || r.code != "ok" || r.execution == 0 {
+            return Err("bad_receipt");
+        }
+        if !self.pins_match(&r) {
+            return Err("bad_receipt");
+        }
+        let artifacts = parse_artifacts(r.artifacts)?;
+        SLICE.artifacts(&artifacts)
+    }
+
+    /// Verify any terminal `slice.v1` receipt (`succeeded`, `failed`, or `cancelled`),
+    /// enforcing zero artifacts on non-success and null pins on pre-admission cancellation.
+    pub fn verify_terminal(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        match r.state.as_str() {
+            "succeeded" => {
+                if r.code != "ok" || r.execution == 0 || !self.pins_match(&r) {
+                    return Err("bad_receipt");
+                }
+                let artifacts = parse_artifacts(r.artifacts)?;
+                SLICE.artifacts(&artifacts)
+            }
+            "failed" => {
+                if r.code == "ok"
+                    || r.code == "cancelled"
+                    || !identifier(&r.code)
+                    || r.execution == 0
+                    || !r.artifacts.is_empty()
+                    || !self.pins_match(&r)
+                {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            "cancelled" => {
+                if r.code != "cancelled" || !r.artifacts.is_empty() {
+                    return Err("bad_receipt");
+                }
+                if r.execution == 0 {
+                    let all_null = r.worker_sha256.is_none()
+                        && r.pack_sha256.is_none()
+                        && r.profiles_sha256.is_none();
+                    if !all_null && !self.pins_match(&r) {
+                        return Err("bad_receipt");
+                    }
+                    if job["revision"].as_u64() == Some(1) && !all_null {
+                        return Err("bad_receipt");
+                    }
+                } else if !self.pins_match(&r) {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            _ => Err("bad_receipt"),
+        }
+    }
+
+    fn pins_match(&self, r: &SliceReceipt<'_>) -> bool {
+        r.worker_sha256.as_deref() == Some(self.worker_sha256.as_str())
+            && r.pack_sha256.as_deref() == Some(self.pack_sha256.as_str())
+            && r.profiles_sha256.as_deref() == Some(self.profiles_sha256.as_str())
+    }
+
+    fn verify_common<'a>(&self, data: &'a [u8], job: &Value) -> Result<SliceReceipt<'a>> {
         if data.len() > MAX_HEADER || !object(data, true) {
             return Err("bad_receipt");
         }
-        let r: SliceReceipt<'_> = serde_json::from_slice(data).map_err(|_| "bad_receipt")?;
+        let r: SliceReceipt<'a> = serde_json::from_slice(data).map_err(|_| "bad_receipt")?;
         if r.v != 1
             || r.finished_at.is_empty()
             || !identifier(&r.authority)
             || !identifier(&r.key)
             || !identifier(&r.job_id)
             || !digest(&r.manifest_sha256)
-            || r.state != "succeeded"
-            || r.code != "ok"
-            || r.execution == 0
             || job["authority"] != r.authority
             || job["key"] != r.key
             || job["jobId"] != r.job_id
@@ -132,14 +194,10 @@ impl SliceManifest {
             || job["state"] != r.state
             || job["code"] != r.code
             || job["execution"] != r.execution
-            || r.worker_sha256 != self.worker_sha256
-            || r.pack_sha256 != self.pack_sha256
-            || r.profiles_sha256 != self.profiles_sha256
         {
             return Err("bad_receipt");
         }
-        let artifacts = parse_artifacts(r.artifacts)?;
-        SLICE.artifacts(&artifacts)
+        Ok(r)
     }
 }
 
@@ -154,9 +212,9 @@ struct SliceReceipt<'a> {
     state: String,
     execution: u32,
     code: String,
-    worker_sha256: String,
-    pack_sha256: String,
-    profiles_sha256: String,
+    worker_sha256: Option<String>,
+    pack_sha256: Option<String>,
+    profiles_sha256: Option<String>,
     finished_at: String,
     #[serde(borrow)]
     artifacts: Vec<&'a RawValue>,
@@ -453,6 +511,13 @@ impl AnyManifest {
         match self {
             Self::Slice(m) => m.verify(receipt_bytes, job),
             Self::Cam(m) => m.verify(receipt_bytes, job),
+        }
+    }
+
+    pub fn verify_terminal(&self, receipt_bytes: &[u8], job: &Value) -> Result<()> {
+        match self {
+            Self::Slice(m) => m.verify_terminal(receipt_bytes, job),
+            Self::Cam(m) => m.verify_terminal(receipt_bytes, job),
         }
     }
 }

@@ -1074,3 +1074,242 @@ fn real_unix_socket_worker_end_to_end_with_gateway_http_and_restart() {
     server2.shutdown();
     let _ = fs::remove_dir_all(dir);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Regression tests for #31 findings:
+//    - cancel/receipt/ack on vanished observed key trip sticky integrity_hold
+//    - SliceManifest::verify_terminal enforced on failed/cancelled slice receipts
+//    - MCP openat+O_NOFOLLOW rejects file/dir symlinks and allows `part..v2.step`
+//    - Chunked HTTP size-line cap rejects oversized chunk headers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lost_observation_trips_sticky_integrity_hold_on_cancel_receipt_and_ack() {
+    let dir = temp_dir("lost-obs-hold");
+    let store = RouteStore::open(&dir.join("router.db")).unwrap();
+    let mock = Arc::new(MockTransport::default());
+    let cam = make_cam_mock("cam-auth-hold");
+    let orca = make_orca_mock("orca-auth-hold");
+    mock.register("mock://cam", cam.clone());
+    mock.register("mock://orca", orca.clone());
+
+    let svc = Arc::new(GatewayService::new(
+        store,
+        mock,
+        GatewayConfig {
+            principals: default_principals(),
+            profile_endpoints: BTreeMap::from([
+                ("cam".into(), "mock://cam".into()),
+                ("orca".into(), "mock://orca".into()),
+            ]),
+            recovery_endpoints: BTreeMap::new(),
+        },
+    ));
+    let alice = default_principals()[0].clone();
+    let step = ftc09_step_bytes();
+
+    // Admit 3 observed jobs.
+    let c_op = svc
+        .submit_file_volume(&alice, Some("vanish-cancel"), step.clone(), "step", Some("mm3"), None, Default::default())
+        .unwrap()
+        .operation;
+    let _r_op = svc
+        .submit_file_volume(&alice, Some("vanish-receipt"), step.clone(), "step", Some("mm3"), None, Default::default())
+        .unwrap()
+        .operation;
+    let a_op = svc
+        .submit_file_volume(&alice, Some("vanish-ack"), step, "step", Some("mm3"), None, Default::default())
+        .unwrap()
+        .operation;
+    let a_receipt = a_op.receipt_sha256.unwrap();
+
+    // Wipe worker journal so all 3 previously-observed keys vanish!
+    cam.lock().unwrap().jobs.clear();
+
+    // 1. `cancel_operation` MUST trip sticky `integrity_hold` and NEVER fabricate a pre-admission cancel tombstone!
+    let err_cancel = svc.cancel_operation(&alice, "vanish-cancel").unwrap_err();
+    assert_eq!(err_cancel.status, 409);
+    assert_eq!(err_cancel.code, "integrity_hold");
+    assert!(
+        cam.lock().unwrap().jobs.get(&c_op.worker_key).is_none(),
+        "cancel must NOT fabricate a pre-admission tombstone when an observed key vanished"
+    );
+    assert_eq!(svc.lookup_operation(&alice, "vanish-cancel").unwrap_err().code, "integrity_hold");
+
+    // 2. `get_receipt` MUST trip sticky `integrity_hold`.
+    let err_receipt = svc.get_receipt(&alice, "vanish-receipt").unwrap_err();
+    assert_eq!(err_receipt.status, 409);
+    assert_eq!(err_receipt.code, "integrity_hold");
+    assert_eq!(svc.lookup_operation(&alice, "vanish-receipt").unwrap_err().code, "integrity_hold");
+
+    // 3. `ack_operation` MUST trip sticky `integrity_hold`.
+    let err_ack = svc.ack_operation(&alice, "vanish-ack", &a_receipt).unwrap_err();
+    assert_eq!(err_ack.status, 409);
+    assert_eq!(err_ack.code, "integrity_hold");
+    assert_eq!(svc.lookup_operation(&alice, "vanish-ack").unwrap_err().code, "integrity_hold");
+
+    // 4. `get_receipt` enforces `SliceManifest::verify_terminal` on non-succeeded `slice.v1` receipts.
+    let slice_op = svc
+        .submit_fdm_slice(&alice, Some("slice-tamper"), b"PK\x03\x04dummy3mf".to_vec(), 1, &"a".repeat(64), None, Default::default())
+        .unwrap()
+        .operation;
+    // Mutate worker job into a failed `slice.v1` receipt that illegally retains an artifact -> MUST fail contract verification!
+    {
+        let mut w = orca.lock().unwrap();
+        let job = w.jobs.get_mut(&slice_op.worker_key).unwrap();
+        job.state = "failed".into();
+        job.code = "engine_failed".into();
+        let bad_receipt = serde_json::to_vec(&json!({
+            "v": 1,
+            "authority": "orca-auth-hold",
+            "key": job.key,
+            "jobId": job.job_id,
+            "manifestSha256": job.manifest_sha256,
+            "state": "failed",
+            "execution": 1,
+            "code": "engine_failed",
+            "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "packSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "profilesSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "finishedAt": "2026-12-27T12:00:00Z",
+            "artifacts": [{"role": "report", "sha256": "b".repeat(64), "bytes": 12}]
+        }))
+        .unwrap();
+        job.receipt_sha256 = sha256_hex(&bad_receipt);
+        job.receipt_bytes = bad_receipt;
+    }
+    let bad_rcpt_err = svc.get_receipt(&alice, "slice-tamper").unwrap_err();
+    assert_eq!(bad_rcpt_err.status, 502);
+    assert_eq!(bad_rcpt_err.code, "bad_receipt");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_allow_root_blocks_symlinks_and_allows_double_dot_filenames() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("mcp-symlink");
+    let store = RouteStore::open(&dir.join("router.db")).unwrap();
+    let mock = Arc::new(MockTransport::default());
+    mock.register("mock://cam", make_cam_mock("cam-auth-mcp"));
+
+    let svc = Arc::new(GatewayService::new(
+        store,
+        mock,
+        GatewayConfig {
+            principals: default_principals(),
+            profile_endpoints: BTreeMap::from([("cam".into(), "mock://cam".into())]),
+            recovery_endpoints: BTreeMap::new(),
+        },
+    ));
+    let mut server = start_server(
+        svc,
+        HttpServerOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let allow_root = dir.join("allow");
+    let nested = allow_root.join("sub");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let step = ftc09_step_bytes();
+    fs::write(allow_root.join("part..v2.step"), &step).unwrap();
+    fs::write(nested.join("inner.step"), &step).unwrap();
+    fs::write(outside.join("secret.step"), &step).unwrap();
+
+    // Plant symlinks: file -> outside, file -> inside, dir -> outside.
+    symlink(outside.join("secret.step"), allow_root.join("link_out.step")).unwrap();
+    symlink(allow_root.join("part..v2.step"), allow_root.join("link_in.step")).unwrap();
+    symlink(&outside, allow_root.join("link_dir")).unwrap();
+
+    let client = GatewayClient::new(server.base_url(), "bob-secret-token-0987654321").unwrap();
+    let mcp = McpServer::new(client, Some(allow_root)).unwrap();
+
+    let calls = [
+        // 1. Valid filename containing `..` MUST succeed!
+        ("part..v2.step", "ok-ddot", false),
+        // 2. Valid nested file MUST succeed!
+        ("sub/inner.step", "ok-nested", false),
+        // 3. Symlink to file outside allow-root MUST fail (`O_NOFOLLOW`)!
+        ("link_out.step", "bad-link-out", true),
+        // 4. Symlink even to file inside allow-root MUST fail (`O_NOFOLLOW`)!
+        ("link_in.step", "bad-link-in", true),
+        // 5. Intermediate directory symlink escaping allow-root MUST fail (`O_DIRECTORY|O_NOFOLLOW`)!
+        ("link_dir/secret.step", "bad-link-dir", true),
+        // 6. Parent traversal MUST fail!
+        ("../outside/secret.step", "bad-parent", true),
+        // 7. Absolute path MUST fail!
+        ("/etc/hosts", "bad-abs", true),
+    ];
+
+    for (handle, key, expect_error) in calls {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "hiram_file_volume",
+                "arguments": { "key": key, "handle": handle }
+            }
+        });
+        let resp = mcp.handle_raw_line(&req.to_string()).unwrap();
+        assert_eq!(
+            resp["result"]["isError"].as_bool().unwrap(),
+            expect_error,
+            "unexpected result for handle `{handle}`: {resp}"
+        );
+    }
+
+    // Also verify HTTP chunked header line cap rejects oversized chunk headers cleanly with 400!
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        let huge_chunk_line = format!("{}\r\n", "0".repeat(2048));
+        let raw_req = format!(
+            "POST /v1/file/volume HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer bob-secret-token-0987654321\r\n\
+             Idempotency-Key: chunk-bad-1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n{huge_chunk_line}"
+        );
+        stream.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp_text = String::new();
+        stream.read_to_string(&mut resp_text).unwrap();
+        assert!(
+            resp_text.starts_with("HTTP/1.1 400 "),
+            "expected 400 for oversized chunk line, got: {resp_text}"
+        );
+
+        // And a valid chunked request succeeds!
+        let mut stream2 = TcpStream::connect(server.addr()).unwrap();
+        let chunk_payload = b"SOLID";
+        let valid_req = format!(
+            "POST /v1/file/volume HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer bob-secret-token-0987654321\r\n\
+             Idempotency-Key: chunk-ok-1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n{:x}\r\nSOLID\r\n0\r\n\r\n",
+            chunk_payload.len()
+        );
+        stream2.write_all(valid_req.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        stream2.read_to_string(&mut resp2).unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 200 ") || resp2.starts_with("HTTP/1.1 202 "),
+            "expected 200/202 for valid chunked request, got: {resp2}"
+        );
+    }
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}

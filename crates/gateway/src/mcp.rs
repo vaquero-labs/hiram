@@ -306,26 +306,91 @@ impl McpServer {
     }
 
     fn read_scoped_handle(&self, handle: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Component, Path};
+
         let Some(root) = &self.allow_root else {
-            return Err("file handles are disabled (start `hiram mcp serve --allow-root <DIR>`)".into());
+            return Err(
+                "file handles are disabled (start `hiram mcp serve --allow-root <DIR>`)".into(),
+            );
         };
         if handle.is_empty()
-            || handle.starts_with('/')
             || handle.contains('\\')
-            || handle.contains("..")
+            || handle.contains('\0')
             || handle.chars().any(char::is_control)
         {
             return Err(format!("rejected unscoped or unsafe handle `{handle}`"));
         }
-        let candidate = root.join(handle);
-        let canonical = fs::canonicalize(&candidate)
-            .map_err(|_| format!("unscoped or missing handle `{handle}`"))?;
-        if !canonical.starts_with(root) {
-            return Err(format!("handle `{handle}` escapes configured allow-root"));
+        let mut components: Vec<CString> = Vec::new();
+        for comp in Path::new(handle).components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let cs = CString::new(seg.as_bytes())
+                        .map_err(|_| format!("rejected invalid handle `{handle}`"))?;
+                    components.push(cs);
+                }
+                _ => {
+                    return Err(format!("rejected unscoped or traversal handle `{handle}`"));
+                }
+            }
         }
-        use std::io::Read;
-        let file = fs::File::open(&canonical).map_err(|e| format!("open failed: {e}"))?;
-        let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
+        if components.is_empty() || components.len() > 32 {
+            return Err(format!("rejected handle depth `{handle}`"));
+        }
+
+        let root_cstr = CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| "invalid allow-root path".to_string())?;
+        // SAFETY: valid NUL-terminated path; returned fd is immediately owned by OwnedFd.
+        let root_raw = unsafe {
+            libc::open(
+                root_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(format!("allow-root unavailable: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: root_raw >= 0 is a freshly opened unique fd.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let last_idx = components.len() - 1;
+        for seg in &components[..last_idx] {
+            // SAFETY: dir_fd is a live directory fd, seg is NUL-terminated, O_NOFOLLOW forbids symlinks.
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err(format!(
+                    "handle `{handle}` rejected (symlink or missing directory)"
+                ));
+            }
+            // SAFETY: next_raw >= 0 is a freshly opened unique fd.
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        // SAFETY: dir_fd is a live directory fd, final component opened with O_NOFOLLOW | O_NONBLOCK.
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                components[last_idx].as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if file_raw < 0 {
+            return Err(format!(
+                "handle `{handle}` rejected (symlink, missing, or unreadable)"
+            ));
+        }
+        // SAFETY: file_raw >= 0 is a freshly opened unique fd transferred exclusively to File.
+        let file = unsafe { fs::File::from_raw_fd(file_raw) };
+        let meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
         if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
             return Err(format!("handle `{handle}` size or type out of bounds"));
         }

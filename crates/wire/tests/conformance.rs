@@ -211,3 +211,106 @@ fn base64_roundtrip_and_strict_rejections() {
     // Size ceiling enforcement before allocation
     assert_eq!(base64_decode(&base64_encode(&[0u8; 16]), 15), Err("size_overflow"));
 }
+
+#[test]
+fn slice_manifest_verify_terminal_enforces_failed_and_cancelled_contracts() {
+    let manifest_bytes = read("workers/orca/spec/v1/manifest.json");
+    let manifest = SliceManifest::parse(&manifest_bytes).unwrap();
+    let msha = sha256_hex(&manifest_bytes);
+
+    // Valid failed receipt: zero artifacts, execution >= 1, matching pins.
+    let failed_job = serde_json::json!({
+        "authority": "shop-01",
+        "key": "slice-fail",
+        "jobId": "j-fail",
+        "manifestSha256": msha,
+        "state": "failed",
+        "execution": 1,
+        "code": "engine_failed",
+        "revision": 3
+    });
+    let failed_receipt = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "authority": "shop-01",
+        "key": "slice-fail",
+        "jobId": "j-fail",
+        "manifestSha256": msha,
+        "state": "failed",
+        "execution": 1,
+        "code": "engine_failed",
+        "workerSha256": manifest.worker_sha256,
+        "packSha256": manifest.pack_sha256,
+        "profilesSha256": manifest.profiles_sha256,
+        "finishedAt": "2026-12-27T12:00:00Z",
+        "artifacts": []
+    }))
+    .unwrap();
+    assert!(manifest.verify_terminal(&failed_receipt, &failed_job).is_ok());
+
+    // Failed receipt claiming artifacts must be rejected.
+    let failed_with_artifact = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "authority": "shop-01",
+        "key": "slice-fail",
+        "jobId": "j-fail",
+        "manifestSha256": msha,
+        "state": "failed",
+        "execution": 1,
+        "code": "engine_failed",
+        "workerSha256": manifest.worker_sha256,
+        "packSha256": manifest.pack_sha256,
+        "profilesSha256": manifest.profiles_sha256,
+        "finishedAt": "2026-12-27T12:00:00Z",
+        "artifacts": [{"role": "report", "sha256": "a".repeat(64), "bytes": 10}]
+    }))
+    .unwrap();
+    assert!(manifest.verify_terminal(&failed_with_artifact, &failed_job).is_err());
+
+    // Valid pre-admission cancelled receipt (execution=0, revision=1, null pins, empty artifacts).
+    let cancelled_job = serde_json::json!({
+        "authority": "shop-01",
+        "key": "slice-cancel",
+        "jobId": "j-cancel",
+        "manifestSha256": msha,
+        "state": "cancelled",
+        "execution": 0,
+        "code": "cancelled",
+        "revision": 1
+    });
+    let cancelled_receipt = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "authority": "shop-01",
+        "key": "slice-cancel",
+        "jobId": "j-cancel",
+        "manifestSha256": msha,
+        "state": "cancelled",
+        "execution": 0,
+        "code": "cancelled",
+        "workerSha256": serde_json::Value::Null,
+        "packSha256": serde_json::Value::Null,
+        "profilesSha256": serde_json::Value::Null,
+        "finishedAt": "2026-12-27T12:00:00Z",
+        "artifacts": []
+    }))
+    .unwrap();
+    assert!(manifest.verify_terminal(&cancelled_receipt, &cancelled_job).is_ok());
+
+    // Pre-admission cancelled receipt with non-null pins must be rejected.
+    let cancelled_bad_pins = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "authority": "shop-01",
+        "key": "slice-cancel",
+        "jobId": "j-cancel",
+        "manifestSha256": msha,
+        "state": "cancelled",
+        "execution": 0,
+        "code": "cancelled",
+        "workerSha256": manifest.worker_sha256,
+        "packSha256": manifest.pack_sha256,
+        "profilesSha256": manifest.profiles_sha256,
+        "finishedAt": "2026-12-27T12:00:00Z",
+        "artifacts": []
+    }))
+    .unwrap();
+    assert!(manifest.verify_terminal(&cancelled_bad_pins, &cancelled_job).is_err());
+}

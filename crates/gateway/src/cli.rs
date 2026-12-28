@@ -490,10 +490,18 @@ fn run_fdm(args: &[String]) -> Result<(), String> {
     let get_flag = |flag: &str| -> Option<String> {
         tail.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
     };
-    let file = tail
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .ok_or("missing 3MF project file path")?;
+    let positional = || -> Option<&str> {
+        let mut i = 0;
+        while i < tail.len() {
+            if tail[i].starts_with("--") {
+                i += if matches!(tail[i].as_str(), "--wait") { 1 } else { 2 };
+            } else {
+                return Some(tail[i].as_str());
+            }
+        }
+        None
+    };
+    let file = positional().ok_or("missing 3MF project file path")?;
     let key = get_flag("--key").ok_or("missing --key")?;
     let plan = get_flag("--plan-sha256").ok_or("missing --plan-sha256")?;
     let plate: u8 = get_flag("--plate").and_then(|v| v.parse().ok()).unwrap_or(1);

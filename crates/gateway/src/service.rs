@@ -124,6 +124,7 @@ pub fn wire_for_profile(profile: &str) -> Wire {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct RawDownload {
     pub bytes: Vec<u8>,
     pub sha256: String,
@@ -1087,11 +1088,11 @@ impl GatewayService {
                         "previously observed key `{}` vanished from authority `{}`",
                         binding.external_key, binding.authority
                     );
-                    let _ = self.store.mark_integrity_hold(
+                    self.store.mark_integrity_hold(
                         &binding.principal,
                         &binding.external_key,
                         &msg,
-                    );
+                    )?;
                     return Err(ServiceError::new(409, "integrity_hold", msg, false));
                 }
             }
@@ -1192,11 +1193,11 @@ impl GatewayService {
                         "previously observed key `{}` vanished from authority `{}`",
                         binding.external_key, target.authority
                     );
-                    let _ = self.store.mark_integrity_hold(
+                    self.store.mark_integrity_hold(
                         &binding.principal,
                         &binding.external_key,
                         &msg,
-                    );
+                    )?;
                     return Err(ServiceError::new(409, "integrity_hold", msg, false));
                 }
                 Ok(self.pending_response(binding))
@@ -1222,6 +1223,31 @@ impl GatewayService {
         }
         let endpoint = self.resolve_binding_endpoint(&binding);
         let wire = wire_for_profile(&binding.profile);
+        if binding.observed {
+            match self.transport.call(
+                &endpoint,
+                wire,
+                &binding.authority,
+                "lookup",
+                json!({ "key": binding.worker_key }),
+                Vec::new(),
+            ) {
+                Ok(_) => {}
+                Err(WorkerError::Remote { code, .. }) if code == "unknown_key" => {
+                    let msg = format!(
+                        "previously observed key `{}` vanished from authority `{}` before cancel",
+                        binding.external_key, binding.authority
+                    );
+                    self.store.mark_integrity_hold(
+                        &binding.principal,
+                        &binding.external_key,
+                        &msg,
+                    )?;
+                    return Err(ServiceError::new(409, "integrity_hold", msg, false));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let (snap, _) = self.transport.call(
             &endpoint,
             wire,
@@ -1247,14 +1273,31 @@ impl GatewayService {
         Self::ensure_not_held(&target)?;
         let endpoint = self.resolve_binding_endpoint(&target);
         let wire = wire_for_profile(&target.profile);
-        let (snap, _) = self.transport.call(
+        let (snap, _) = match self.transport.call(
             &endpoint,
             wire,
             &target.authority,
             "lookup",
             json!({ "key": target.worker_key }),
             Vec::new(),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(WorkerError::Remote { code, .. })
+                if code == "unknown_key" && (binding.observed || target.observed) =>
+            {
+                let msg = format!(
+                    "previously observed key `{}` vanished from authority `{}` during receipt fetch",
+                    binding.external_key, target.authority
+                );
+                self.store.mark_integrity_hold(
+                    &binding.principal,
+                    &binding.external_key,
+                    &msg,
+                )?;
+                return Err(ServiceError::new(409, "integrity_hold", msg, false));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let receipt_sha = snap["receiptSha256"].as_str().ok_or_else(|| {
             ServiceError::new(409, "not_ready", "operation has no terminal receipt yet", true)
         })?;
@@ -1280,14 +1323,9 @@ impl GatewayService {
         }
         let manifest = AnyManifest::parse(&target.manifest_bytes)
             .map_err(|e| ServiceError::new(500, e, "corrupt bound manifest", false))?;
-        if snap["state"] == "succeeded" {
-            manifest
-                .verify_success(&receipt_bytes, &snap)
-                .map_err(|e| ServiceError::new(502, e, "receipt failed contract verification", false))?;
-        } else if let AnyManifest::Cam(cm) = &manifest {
-            cm.verify_terminal(&receipt_bytes, &snap)
-                .map_err(|e| ServiceError::new(502, e, "terminal receipt invalid", false))?;
-        }
+        manifest
+            .verify_terminal(&receipt_bytes, &snap)
+            .map_err(|e| ServiceError::new(502, e, "receipt failed contract verification", false))?;
         Ok(RawDownload {
             sha256: receipt_sha.to_string(),
             bytes: receipt_bytes,
@@ -1384,7 +1422,7 @@ impl GatewayService {
         Self::ensure_not_held(&target)?;
         let endpoint = self.resolve_binding_endpoint(&target);
         let wire = wire_for_profile(&target.profile);
-        let (snap, _) = self.transport.call(
+        let (snap, _) = match self.transport.call(
             &endpoint,
             wire,
             &target.authority,
@@ -1394,7 +1432,24 @@ impl GatewayService {
                 "receiptSha256": receipt_sha256
             }),
             Vec::new(),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(WorkerError::Remote { code, .. })
+                if code == "unknown_key" && (binding.observed || target.observed) =>
+            {
+                let msg = format!(
+                    "previously observed key `{}` vanished from authority `{}` during ack",
+                    binding.external_key, target.authority
+                );
+                self.store.mark_integrity_hold(
+                    &binding.principal,
+                    &binding.external_key,
+                    &msg,
+                )?;
+                return Err(ServiceError::new(409, "integrity_hold", msg, false));
+            }
+            Err(e) => return Err(e.into()),
+        };
         self.record_and_project(&binding, &snap)
     }
 
@@ -1460,7 +1515,7 @@ impl GatewayService {
             "cancelled" => "cancelled",
             _ => "admitted",
         };
-        let _ = self.store.record_observation(
+        self.store.record_observation(
             &binding.principal,
             &binding.external_key,
             admission_state,
@@ -1468,7 +1523,7 @@ impl GatewayService {
             job_id.as_deref(),
             receipt_sha256.as_deref(),
             &snap_str,
-        );
+        )?;
 
         let target = self.effective_worker_binding(binding)?;
         let wire = wire_for_profile(&target.profile);

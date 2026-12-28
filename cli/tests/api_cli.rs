@@ -164,7 +164,23 @@ fn cli_api_file_convert_client_out_and_mcp_stdio() {
             ])
         },
     )));
+    let orca = Arc::new(Mutex::new(MockWorkerState::new(
+        "cli-orca-auth",
+        "slice.v1",
+        json!({
+            "workerSha256": "1".repeat(64),
+            "packSha256": "2".repeat(64),
+            "profilesSha256": "3".repeat(64)
+        }),
+        |_key, _manifest_bytes, _uploads| {
+            BTreeMap::from([
+                ("sliced_package".into(), b"PK\x03\x04sliced-3mf".to_vec()),
+                ("report".into(), br#"{"layers":10}"#.to_vec()),
+            ])
+        },
+    )));
     mock.register("mock://cam", cam.clone());
+    mock.register("mock://orca", orca);
 
     let token = "cli-test-secret-token-1234567890";
     let svc = Arc::new(GatewayService::new(
@@ -174,9 +190,12 @@ fn cli_api_file_convert_client_out_and_mcp_stdio() {
             principals: vec![PrincipalPolicy {
                 name: "cli-user".into(),
                 token: token.into(),
-                allowed_profiles: ["cam"].into_iter().map(String::from).collect(),
+                allowed_profiles: ["cam", "orca"].into_iter().map(String::from).collect(),
             }],
-            profile_endpoints: BTreeMap::from([("cam".into(), "mock://cam".into())]),
+            profile_endpoints: BTreeMap::from([
+                ("cam".into(), "mock://cam".into()),
+                ("orca".into(), "mock://orca".into()),
+            ]),
             recovery_endpoints: BTreeMap::new(),
         },
     ));
@@ -291,6 +310,32 @@ fn cli_api_file_convert_client_out_and_mcp_stdio() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hiram-mcp");
     assert_eq!(lines[1]["result"]["structuredContent"]["key"], "quote-001");
+
+    // 5. `hiram fdm slice` with flags BEFORE positional 3MF file path!
+    let proj_file = dir.join("plate.3mf");
+    fs::write(&proj_file, b"PK\x03\x04dummy-project-3mf").unwrap();
+    let fdm_out = Command::new(env!("CARGO_BIN_EXE_hiram"))
+        .args([
+            "fdm",
+            "slice",
+            "--key",
+            "fdm-flag-order-01",
+            "--plan-sha256",
+            &"a".repeat(64),
+            "--plate",
+            "1",
+            proj_file.to_str().unwrap(),
+            "--url",
+            &url,
+            "--token",
+            token,
+        ])
+        .output()
+        .unwrap();
+    assert!(fdm_out.status.success(), "`hiram fdm slice` failed: {fdm_out:?}");
+    let fdm_op: Value = serde_json::from_slice(&fdm_out.stdout).unwrap();
+    assert_eq!(fdm_op["key"], "fdm-flag-order-01");
+    assert_eq!(fdm_op["status"], "succeeded");
 
     server.shutdown();
     let _ = fs::remove_dir_all(dir);

@@ -218,17 +218,45 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ServiceError> {
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
+        const MAX_CHUNK_LINE: u64 = 1024;
+        const MAX_TRAILER_LINES: usize = 32;
         loop {
             let mut size_line = String::new();
-            reader
+            let sz_n = reader
+                .by_ref()
+                .take(MAX_CHUNK_LINE)
                 .read_line(&mut size_line)
                 .map_err(|_| ServiceError::new(400, "bad_request", "malformed chunk header", false))?;
+            if sz_n == 0 || !size_line.ends_with('\n') {
+                return Err(ServiceError::new(400, "bad_request", "oversized or truncated chunk header", false));
+            }
             let hex = size_line.trim().split(';').next().unwrap_or("");
             let chunk_len = usize::from_str_radix(hex, 16)
                 .map_err(|_| ServiceError::new(400, "bad_request", "invalid chunk size", false))?;
             if chunk_len == 0 {
-                let mut trailer = String::new();
-                let _ = reader.read_line(&mut trailer);
+                let mut closed = false;
+                for _ in 0..MAX_TRAILER_LINES {
+                    let mut trailer = String::new();
+                    let tr_n = reader
+                        .by_ref()
+                        .take(MAX_CHUNK_LINE)
+                        .read_line(&mut trailer)
+                        .map_err(|_| ServiceError::new(400, "bad_request", "malformed chunk trailer", false))?;
+                    if tr_n == 0 {
+                        closed = true;
+                        break;
+                    }
+                    if !trailer.ends_with('\n') {
+                        return Err(ServiceError::new(400, "bad_request", "oversized chunk trailer", false));
+                    }
+                    if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err(ServiceError::new(400, "bad_request", "too many chunk trailer lines", false));
+                }
                 break;
             }
             if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
@@ -243,6 +271,9 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ServiceError> {
             reader
                 .read_exact(&mut crlf)
                 .map_err(|_| ServiceError::new(400, "bad_request", "missing chunk CRLF", false))?;
+            if crlf != *b"\r\n" {
+                return Err(ServiceError::new(400, "bad_request", "invalid chunk terminator", false));
+            }
         }
     } else if let Some(cl) = headers.get("content-length") {
         let len: usize = cl
