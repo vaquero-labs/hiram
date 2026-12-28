@@ -180,9 +180,20 @@ pub struct Claim<A: Adapter> {
 struct SupervisorLock(Option<File>);
 
 impl SupervisorLock {
-    fn new(file: File) -> Self {
-        crate::platform::register_tracked_fd(file.as_raw_fd());
-        Self(Some(file))
+    fn open(path: &Path) -> Result<Self> {
+        crate::platform::with_fork_lock(|| {
+            let file = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|_| "bad_spool")?;
+            file.try_lock().map_err(|_| "spool_locked")?;
+            crate::platform::register_tracked_fd(file.as_raw_fd());
+            Ok(Self(Some(file)))
+        })
     }
 }
 
@@ -307,16 +318,7 @@ impl<A: Adapter> Journal<A> {
     pub fn open(data: &Path, limit: usize) -> Result<Self> {
         private_dir(data)?;
         let data = data.canonicalize().map_err(|_| "bad_spool")?;
-        let worker_lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(data.join("worker.lock"))
-            .map_err(|_| "bad_spool")?;
-        worker_lock.try_lock().map_err(|_| "spool_locked")?;
-        let worker_lock = SupervisorLock::new(worker_lock);
+        let worker_lock = SupervisorLock::open(&data.join("worker.lock"))?;
         let path = data.join("journal.sqlite3");
         let identity = data.join("authority");
         let existing = path.try_exists().map_err(|_| "bad_spool")?;
@@ -561,17 +563,24 @@ impl<A: Adapter> Journal<A> {
         Ok(data)
     }
 
-    fn inputs(&self, hash: &str) -> Result<(A::Manifest, Vec<Vec<u8>>)> {
+    /// Parse the manifest (<= MAX_HEADER) and verify every referenced upload exists
+    /// with the declared byte length via metadata-only SQLite queries, avoiding
+    /// reading/hashing large BLOB payloads outside `MemoryBudget` on `Submit`.
+    /// `put()` already verified SHA-256 on insert and `claim_bounded()` re-verifies
+    /// SHA-256 under `MemoryBudget` before execution.
+    fn manifest_and_check_inputs(&self, hash: &str) -> Result<A::Manifest> {
         let m = A::parse(&self.upload("manifest", hash)?)?;
-        let mut inputs = Vec::new();
-        for (kind, hash, size) in A::inputs(&m) {
-            let bytes = self.upload(kind, hash)?;
-            if bytes.len() != size {
+        for (kind, input_hash, size) in A::inputs(&m) {
+            let rows = self.db.run(
+                "SELECT length(data) FROM uploads WHERE kind=? AND hash=?",
+                &[Text(kind), Text(input_hash)],
+            )?;
+            let row = rows.first().ok_or("missing_input")?;
+            if parse_usize(row, 0)? != size {
                 return Err("bad_manifest");
             }
-            inputs.push(bytes);
         }
-        Ok((m, inputs))
+        Ok(m)
     }
 
     fn put(&self, put: Put, data: Vec<u8>) -> Result<Reply> {
@@ -706,7 +715,7 @@ impl<A: Adapter> Journal<A> {
             self.terminal(&mut job, Err("cancelled"))?;
         } else {
             let pins = pins.ok_or("worker_blocked")?;
-            let (m, _) = self.inputs(&job.manifest_sha256)?;
+            let m = self.manifest_and_check_inputs(&job.manifest_sha256)?;
             A::check(pins, &m)?;
             let waiting = self.db.one("SELECT count(*) FROM jobs WHERE state='queued'", &[])?;
             if waiting.text(0)?.parse::<usize>().map_err(|_| "journal_error")? >= self.limit {
@@ -1414,5 +1423,78 @@ mod tests {
         j.db.run("UPDATE identity SET version=99 WHERE singleton=1", &[]).unwrap();
         drop(j);
         assert_eq!(Journal::<TestAdapter>::open(dir.path(), 8).err(), Some("unsupported_journal"));
+    }
+
+    #[test]
+    fn submit_checks_input_metadata_only_and_claim_verifies_digest_under_budget() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+        let blob = b"abcd";
+        let bh = sha256(blob);
+
+        // Missing input upload fails Submit with missing_input.
+        let m_missing = serde_json::to_vec(&json!({"blob": format!("{bh}:4")})).unwrap();
+        let mh_missing = sha256(&m_missing);
+        j.handle(
+            Op::Put(Put { kind: "manifest".into(), sha256: mh_missing.clone(), bytes: m_missing.len() }, m_missing),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(
+            j.handle(Op::Submit("miss".into(), mh_missing, Labels::default()), Some(&()), &Value::Null).err(),
+            Some("missing_input")
+        );
+
+        // Stage the 4-byte blob, then test size mismatch -> bad_manifest.
+        j.handle(
+            Op::Put(Put { kind: "blob".into(), sha256: bh.clone(), bytes: blob.len() }, blob.to_vec()),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        let m_bad_size = serde_json::to_vec(&json!({"blob": format!("{bh}:8")})).unwrap();
+        let mh_bad_size = sha256(&m_bad_size);
+        j.handle(
+            Op::Put(Put { kind: "manifest".into(), sha256: mh_bad_size.clone(), bytes: m_bad_size.len() }, m_bad_size),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(
+            j.handle(Op::Submit("badsize".into(), mh_bad_size, Labels::default()), Some(&()), &Value::Null).err(),
+            Some("bad_manifest")
+        );
+
+        // Corrupt the stored blob bytes (same length = 4): Submit checks metadata only
+        // (does NOT load/hash the input BLOB outside MemoryBudget), and claim_bounded
+        // enforces MemoryBudget first and catches the tampered digest as integrity_lost.
+        let m_ok = serde_json::to_vec(&json!({"blob": format!("{bh}:4")})).unwrap();
+        let mh_ok = sha256(&m_ok);
+        j.handle(
+            Op::Put(Put { kind: "manifest".into(), sha256: mh_ok.clone(), bytes: m_ok.len() }, m_ok),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        j.db.run("UPDATE uploads SET data=? WHERE kind='blob' AND hash=?", &[Blob(b"WXYZ"), Text(&bh)])
+            .unwrap();
+        let zero_mem = Arc::new(MemoryBudget::new(0));
+        assert!(
+            j.handle_bounded(
+                Op::Submit("tampered".into(), mh_ok, Labels::default()),
+                Some(&()),
+                &Value::Null,
+                Some(&zero_mem),
+            )
+            .is_ok(),
+            "Submit must not load input BLOBs outside MemoryBudget"
+        );
+        // claim_bounded reserves from MemoryBudget BEFORE reading the BLOB.
+        assert_eq!(j.claim_bounded(&(), Some(&zero_mem)).err(), Some("storage_pressure"));
+        // With budget available, claim_bounded reads and catches the corrupted BLOB digest.
+        let enough_mem = Arc::new(MemoryBudget::new(64));
+        assert_eq!(j.claim_bounded(&(), Some(&enough_mem)).err(), Some("integrity_lost"));
+        assert_eq!(enough_mem.used(), 0);
     }
 }

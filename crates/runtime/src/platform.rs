@@ -365,10 +365,15 @@ pub fn prepare(cmd: &mut Command, _lock: Option<File>) {
 /// Prepare a child process group with PDEATHSIG (Linux), RLIMIT_CORE=0, and
 /// configured file/CPU limits. Never exposes a journal lock FD to the child.
 pub fn prepare_bounded(cmd: &mut Command, _lock: Option<File>, limits: ProcessLimits) {
-    prepare_child(cmd, None, limits);
+    prepare_child(cmd, None, None, limits);
 }
 
-fn prepare_child(cmd: &mut Command, live_write_fd: Option<RawFd>, limits: ProcessLimits) {
+fn prepare_child(
+    cmd: &mut Command,
+    live_write_fd: Option<RawFd>,
+    handshake: Option<(RawFd, RawFd)>,
+    limits: ProcessLimits,
+) {
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
     let parent = std::process::id() as i32;
@@ -406,6 +411,25 @@ fn prepare_child(cmd: &mut Command, live_write_fd: Option<RawFd>, limits: Proces
                 };
                 if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+            }
+            // Report our PID to the trusted monitor and wait for its 'G' gate byte
+            // BEFORE execve() so no untrusted binary can ever run before the monitor
+            // has armed kqueue/pidfd on this exact PID and verified supervisor liveness.
+            // Both ready_w and go_r are FD_CLOEXEC and also closed explicitly here.
+            if let Some((ready_w, go_r)) = handshake {
+                let my_pid = libc::getpid();
+                let wrote = write_all_raw(ready_w, &my_pid.to_le_bytes());
+                let _ = libc::close(ready_w);
+                if !wrote {
+                    let _ = libc::close(go_r);
+                    libc::_exit(127);
+                }
+                let mut gate = [0u8; 1];
+                let got = read_exact_raw(go_r, &mut gate);
+                let _ = libc::close(go_r);
+                if got != 1 || gate[0] != b'G' {
+                    libc::_exit(127);
                 }
             }
             Ok(())
@@ -634,29 +658,32 @@ unsafe fn run_monitor_child(
     wd_r: RawFd,
     ready_r: RawFd,
     ack_w: RawFd,
+    go_w: RawFd,
     live_r: RawFd,
     fence_fd: RawFd,
     dev_null_fd: RawFd,
-    parent_pipe_fds: [RawFd; 4],
+    parent_pipe_fds: [RawFd; 5],
 ) -> ! {
     unsafe {
         let _ = libc::setpgid(0, 0);
         let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let kept = [wd_r, ready_r, ack_w, live_r, fence_fd];
+        let kept = [wd_r, ready_r, ack_w, go_w, live_r, fence_fd];
         monitor_sanitize_fds(&kept, &parent_pipe_fds, dev_null_fd);
 
         // Tell supervisor that parent FDs are closed and monitor owns the LOCK_SH fence.
         if !write_all_raw(ack_w, b"R") {
+            let _ = libc::close(go_w);
             libc::_exit(0);
         }
 
-        // Wait for the spawned child PID (or 0 if spawn failed).
+        // Wait for the newly forked child's pre_exec to report its own PID.
         let mut pid_bytes = [0u8; 4];
         let got = read_exact_raw(ready_r, &mut pid_bytes);
         let _ = libc::close(ready_r);
         if got < 4 {
-            // Supervisor died in the spawn window: wait for any child/descendant
-            // holding live_w to exit before releasing active.lock.
+            // Supervisor died or spawn failed before child pre_exec reported its PID.
+            // Close go_w FIRST so any racing child pre_exec exits before execve().
+            let _ = libc::close(go_w);
             let mut discard = [0u8; 256];
             loop {
                 let n = libc::read(live_r, discard.as_mut_ptr().cast(), discard.len());
@@ -669,6 +696,7 @@ unsafe fn run_monitor_child(
 
         let child_pid = i32::from_le_bytes(pid_bytes);
         if child_pid <= 1 {
+            let _ = libc::close(go_w);
             libc::_exit(0);
         }
 
@@ -684,10 +712,38 @@ unsafe fn run_monitor_child(
         let mut child_exited = false;
         let mut live_eof = false;
 
+        // Check whether supervisor already died/aborted before we release the child's
+        // execve() gate on go_w.
+        let release_gate = |supervisor_done: &mut bool, child_exited: &mut bool| {
+            let mut probe = [0u8; 1];
+            let r = libc::read(wd_r, probe.as_mut_ptr().cast(), 1);
+            if r < 0 && last_errno() == libc::EAGAIN {
+                // Supervisor is alive: unblock child execve() and ack arming.
+                let _ = write_all_raw(go_w, b"G");
+                let _ = libc::close(go_w);
+                let _ = write_all_raw(ack_w, b"K");
+                let _ = libc::close(ack_w);
+            } else {
+                // Supervisor died or aborted during spawn: close go_w without 'G' so
+                // pre_exec exits without execve(), and SIGKILL the process group.
+                let _ = libc::close(go_w);
+                let _ = libc::close(ack_w);
+                *supervisor_done = true;
+                let _ = libc::close(wd_r);
+                if r == 1 && probe[0] == b'D' {
+                    *child_exited = true;
+                } else if !*child_exited {
+                    let _ = libc::kill(-child_pid, libc::SIGKILL);
+                    let _ = libc::kill(child_pid, libc::SIGKILL);
+                }
+            }
+        };
+
         #[cfg(target_os = "macos")]
         {
             let kq = libc::kqueue();
             if kq < 0 {
+                let _ = libc::close(go_w);
                 let _ = write_all_raw(ack_w, b"E");
                 libc::_exit(1);
             }
@@ -718,6 +774,7 @@ unsafe fn run_monitor_child(
                 if last_errno() == libc::ESRCH {
                     child_exited = true;
                 } else {
+                    let _ = libc::close(go_w);
                     let _ = write_all_raw(ack_w, b"E");
                     libc::_exit(1);
                 }
@@ -725,6 +782,7 @@ unsafe fn run_monitor_child(
                 if receipt.data == libc::ESRCH as isize {
                     child_exited = true;
                 } else {
+                    let _ = libc::close(go_w);
                     let _ = write_all_raw(ack_w, b"E");
                     libc::_exit(1);
                 }
@@ -756,9 +814,8 @@ unsafe fn run_monitor_child(
                 break;
             }
 
-            // Arm confirmed: signal supervisor to proceed.
-            let _ = write_all_raw(ack_w, b"K");
-            let _ = libc::close(ack_w);
+            // Arm confirmed: release child execve() gate only if supervisor is alive.
+            release_gate(&mut supervisor_done, &mut child_exited);
 
             let mut events = [libc::kevent {
                 ident: 0,
@@ -836,8 +893,7 @@ unsafe fn run_monitor_child(
             if pidfd < 0 && last_errno() == libc::ESRCH {
                 child_exited = true;
             }
-            let _ = write_all_raw(ack_w, b"K");
-            let _ = libc::close(ack_w);
+            release_gate(&mut supervisor_done, &mut child_exited);
 
             let mut pidfd_open = pidfd >= 0;
             while !(supervisor_done && child_exited && live_eof) {
@@ -932,7 +988,6 @@ struct MonitorHandle {
     pid: libc::pid_t,
     wd_w: Option<OwnedFd>,
     _wd_track: Option<TrackedFd>,
-    ready_w: Option<OwnedFd>,
 }
 
 impl MonitorHandle {
@@ -947,20 +1002,22 @@ impl MonitorHandle {
             }
         }
         self._wd_track.take();
-        self.ready_w.take();
         self.reap()
     }
 
-    fn abort_before_spawn(mut self) {
-        if let Some(ready) = self.ready_w.take() {
-            // SAFETY: ready is a valid owned write pipe to monitor.
+    fn abort_inside_spawn_lock(mut self) {
+        // Called while SPAWN_LOCK is already held by run_monitored (after ready_w/go_r/live_w
+        // have been dropped so monitor sees EOF or clean 'D' immediately).
+        if let Some(wd) = self.wd_w.take() {
+            // SAFETY: wd is a valid owned write pipe to monitor.
             unsafe {
-                let _ = write_all_raw(ready.as_raw_fd(), &0i32.to_le_bytes());
+                let _ = write_all_raw(wd.as_raw_fd(), b"D");
             }
+            self._wd_track.take();
+            drop(wd);
+        } else {
+            self._wd_track.take();
         }
-        // Called while SPAWN_LOCK is already held by run_monitored.
-        self._wd_track.take();
-        self.wd_w.take();
         let _ = self.reap();
     }
 
@@ -983,10 +1040,9 @@ impl MonitorHandle {
 
 impl Drop for MonitorHandle {
     fn drop(&mut self) {
-        self.ready_w.take();
         if let Some(wd) = self.wd_w.take() {
             if let Some(track) = self._wd_track.take() {
-                // Only lock if not already held (abort_before_spawn already took wd_w).
+                // Only lock if not already held (abort_inside_spawn_lock already took wd_w).
                 close_tracked_fd(wd, track);
             }
         } else {
@@ -1169,9 +1225,10 @@ pub fn run_monitored(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
     // Serialize pipe creation + fresh LOCK_SH fence open + monitor fork + child spawn
-    // across threads so no concurrent monitor can inherit another job's fence OFD or
-    // transient pipe ends, and TRACKED_FDS stays atomically consistent with fork().
-    let (mut monitor, ack_r, mut child, pid) = {
+    // + pid/armed handshake across threads so no concurrent monitor can inherit another
+    // job's fence OFD or transient ready_w/ack_r pipe ends, and TRACKED_FDS stays
+    // atomically consistent with fork().
+    let (monitor, mut child, pid, armed_ok) = {
         let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let fresh_fence = fence.as_ref().and_then(reopen_independent_ro).or(fence);
         let fence_raw = fresh_fence.as_ref().map_or(-1, AsRawFd::as_raw_fd);
@@ -1189,6 +1246,7 @@ pub fn run_monitored(
         let (wd_r, wd_w) = make_cloexec_pipe()?;
         let (ready_r, ready_w) = make_cloexec_pipe()?;
         let (ack_r, ack_w) = make_cloexec_pipe()?;
+        let (go_r, go_w) = make_cloexec_pipe()?;
         let (live_r, live_w) = make_cloexec_pipe()?;
         let dev_null =
             File::options().read(true).write(true).open("/dev/null").map_err(|_| "engine_unavailable")?;
@@ -1207,19 +1265,27 @@ pub fn run_monitored(
                     wd_r.as_raw_fd(),
                     ready_r.as_raw_fd(),
                     ack_w.as_raw_fd(),
+                    go_w.as_raw_fd(),
                     live_r.as_raw_fd(),
                     fence_raw,
                     dev_null.as_raw_fd(),
-                    [wd_w.as_raw_fd(), ready_w.as_raw_fd(), ack_r.as_raw_fd(), live_w.as_raw_fd()],
+                    [
+                        wd_w.as_raw_fd(),
+                        ready_w.as_raw_fd(),
+                        ack_r.as_raw_fd(),
+                        go_r.as_raw_fd(),
+                        live_w.as_raw_fd(),
+                    ],
                 )
             }
         }
 
-        // Drop supervisor's copy of fresh_fence immediately while SPAWN_LOCK is held
-        // so ONLY the trusted monitor owns this LOCK_SH open file description.
+        // Drop supervisor's copy of monitor-side pipes and fresh_fence immediately while
+        // SPAWN_LOCK is held so ONLY the trusted monitor owns this LOCK_SH OFD and go_w.
         drop(wd_r);
         drop(ready_r);
         drop(ack_w);
+        drop(go_w);
         drop(live_r);
         drop(dev_null);
         drop(fresh_fence);
@@ -1228,7 +1294,6 @@ pub fn run_monitored(
             pid: monitor_pid,
             wd_w: Some(wd_w),
             _wd_track: Some(wd_track),
-            ready_w: Some(ready_w),
         };
 
         // Wait for monitor to finish closing parent FDs and confirm LOCK_SH handoff.
@@ -1236,48 +1301,55 @@ pub fn run_monitored(
         // SAFETY: ack_r is a valid owned pipe.
         let n_r = unsafe { read_exact_raw(ack_r.as_raw_fd(), &mut ready_ack) };
         if n_r != 1 || ready_ack[0] != b'R' {
-            monitor.abort_before_spawn();
+            drop(ready_w);
+            drop(go_r);
+            drop(live_w);
+            drop(ack_r);
+            monitor.abort_inside_spawn_lock();
             return Err("engine_unavailable");
         }
 
-        let live_w_raw = live_w.as_raw_fd();
-        prepare_child(cmd, Some(live_w_raw), limits);
+        prepare_child(
+            cmd,
+            Some(live_w.as_raw_fd()),
+            Some((ready_w.as_raw_fd(), go_r.as_raw_fd())),
+            limits,
+        );
         cmd.stdout(if capture.stdout_max.is_some() { Stdio::piped() } else { Stdio::null() });
         cmd.stderr(if capture.stderr_max.is_some() { Stdio::piped() } else { Stdio::null() });
 
-        let child = match cmd.spawn() {
+        let spawned = cmd.spawn();
+        // Close ALL transient child handshake pipes inside SPAWN_LOCK so no concurrent
+        // monitor fork() can ever inherit ready_w, go_r, live_w, or ack_r.
+        drop(ready_w);
+        drop(go_r);
+        drop(live_w);
+
+        let child = match spawned {
             Ok(c) => c,
             Err(_) => {
-                drop(live_w);
-                monitor.abort_before_spawn();
+                drop(ack_r);
+                monitor.abort_inside_spawn_lock();
                 return Err("engine_unavailable");
             }
         };
-        // Only the child and its descendants hold live_w now.
-        drop(live_w);
         let pid = child.id() as i32;
-        (monitor, ack_r, child, pid)
+
+        // Read the 1-byte 'K' arming ack and close ack_r BEFORE releasing SPAWN_LOCK.
+        // Any !armed_ok cleanup runs AFTER SPAWN_LOCK drops.
+        let mut armed_ack = [0u8; 1];
+        // SAFETY: ack_r is a valid owned pipe.
+        let n_k = unsafe { read_exact_raw(ack_r.as_raw_fd(), &mut armed_ack) };
+        let armed_ok = n_k == 1 && armed_ack[0] == b'K';
+        drop(ack_r);
+        (monitor, child, pid, armed_ok)
     };
 
-    if let Some(rw) = monitor.ready_w.take() {
-        // SAFETY: rw is a valid owned write pipe.
-        if !unsafe { write_all_raw(rw.as_raw_fd(), &pid.to_le_bytes()) } {
-            kill_group(pid as u32);
-            let _ = child.wait();
-            return Err("engine_unavailable");
-        }
-    }
-
-    // Wait for monitor to arm kqueue/pidfd on `pid` (still unreaped, so zero PID-reuse race).
-    let mut armed_ack = [0u8; 1];
-    // SAFETY: ack_r is a valid owned pipe.
-    let n_k = unsafe { read_exact_raw(ack_r.as_raw_fd(), &mut armed_ack) };
-    if n_k != 1 || armed_ack[0] != b'K' {
+    if !armed_ok {
         kill_group(pid as u32);
         let _ = child.wait();
         return Err("engine_unavailable");
     }
-    drop(ack_r);
 
     let stdout_drain = capture
         .stdout_max
@@ -1634,5 +1706,57 @@ mod tests {
             run_bounded_stdout(&mut cmd, 10, 4, None, None, ProcessLimits::default()).err(),
             Some("resource_limit")
         );
+
+        // ENOENT execve failure must abort monitor cleanly and release active.lock immediately.
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let active_path = dir.path().join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&active_path).unwrap();
+        let fence = File::options().read(true).open(&active_path).unwrap();
+        let mut missing = Command::new("/nonexistent/hiram-missing-engine");
+        assert_eq!(
+            run_monitored(&mut missing, 10, None, Some(fence), ProcessLimits::default(), OutputCapture::null()).err(),
+            Some("engine_unavailable")
+        );
+        let check = File::options().write(true).open(&active_path).unwrap();
+        assert!(check.try_lock().is_ok(), "active.lock leaked after ENOENT spawn failure");
+    }
+
+    #[test]
+    fn monitor_multi_slot_concurrent_spawns_release_active_lock_cleanly() {
+        use std::sync::{Arc, Barrier};
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let active_path = dir.path().join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&active_path).unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let b = barrier.clone();
+            let p = active_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let fence = File::options().read(true).open(&p).unwrap();
+                b.wait();
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "sleep 0.05; printf 'slot-%s' \"$1\"", "sh"])
+                    .arg(i.to_string())
+                    .stdin(Stdio::null());
+                let out = run_monitored(
+                    &mut cmd,
+                    10,
+                    None,
+                    Some(fence),
+                    ProcessLimits::default(),
+                    OutputCapture::bounded_stdout(64),
+                )
+                .unwrap();
+                assert!(out.status.success());
+                assert_eq!(out.stdout, format!("slot-{i}").into_bytes());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let check = File::options().write(true).open(&active_path).unwrap();
+        assert!(check.try_lock().is_ok(), "active.lock must be unlocked once all 4 monitors exit");
     }
 }
