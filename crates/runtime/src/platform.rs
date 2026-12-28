@@ -486,10 +486,10 @@ unsafe fn read_exact_raw(fd: RawFd, buf: &mut [u8]) -> usize {
     off
 }
 
-// Track supervisor-owned lock and monitor pipe FDs in a lock-free table so
-// forked trusted monitors close all other threads' locks and pipes without
-// ever calling close() on unrelated kernel-guarded FDs (e.g. Apple SQLite).
-const MAX_TRACKED_FDS: usize = 128;
+// Track supervisor-owned lock, socket, and pipe FDs in a lock-free table so
+// forked trusted monitors close all other threads' locks, sockets, and pipes
+// without ever calling close() on unrelated kernel-guarded FDs (e.g. Apple SQLite).
+const MAX_TRACKED_FDS: usize = 256;
 static TRACKED_FDS: [AtomicI32; MAX_TRACKED_FDS] = [const { AtomicI32::new(-1) }; MAX_TRACKED_FDS];
 
 pub(crate) fn register_tracked_fd(fd: RawFd) {
@@ -514,9 +514,24 @@ pub(crate) fn with_fork_lock<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn close_tracked_file(file: File) {
+    close_tracked_value(file);
+}
+
+pub(crate) fn close_tracked_value<T: AsRawFd>(val: T) {
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    unregister_tracked_fd(file.as_raw_fd());
-    drop(file);
+    unregister_tracked_fd(val.as_raw_fd());
+    drop(val);
+}
+
+pub(crate) fn make_nonblocking_pipe() -> crate::Result<(OwnedFd, OwnedFd)> {
+    with_fork_lock(|| {
+        let (r, w) = make_cloexec_pipe()?;
+        set_nonblocking(r.as_raw_fd())?;
+        set_nonblocking(w.as_raw_fd())?;
+        register_tracked_fd(r.as_raw_fd());
+        register_tracked_fd(w.as_raw_fd());
+        Ok((r, w))
+    })
 }
 
 fn close_tracked_fd(fd: OwnedFd, track: TrackedFd) {

@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Atomic in-flight memory budget reserved before allocating binary upload payloads.
+/// Atomic in-flight memory budget reserved before allocating binary upload,
+/// claim, or download payload buffers.
+#[derive(Debug)]
 pub struct MemoryBudget {
     limit: usize,
     used: AtomicUsize,
@@ -23,16 +26,40 @@ impl Drop for MemoryGuard<'_> {
     }
 }
 
+/// Owned, Send+Sync memory permit carried with payload buffers until the final
+/// write completes or the buffer is dropped (including on disconnect/timeout).
+#[derive(Debug)]
+pub struct OwnedMemoryGuard {
+    budget: Arc<MemoryBudget>,
+    bytes: usize,
+}
+
+impl OwnedMemoryGuard {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for OwnedMemoryGuard {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 impl MemoryBudget {
     pub fn new(limit: usize) -> Self {
         Self { limit, used: AtomicUsize::new(0) }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
 
-    pub fn reserve(&self, bytes: usize) -> Result<MemoryGuard<'_>> {
+    fn try_add(&self, bytes: usize) -> Result<()> {
         let mut cur = self.used.load(Ordering::Acquire);
         loop {
             let Some(next) = cur.checked_add(bytes) else {
@@ -42,10 +69,20 @@ impl MemoryBudget {
                 return Err("storage_pressure");
             }
             match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(MemoryGuard { budget: self, bytes }),
+                Ok(_) => return Ok(()),
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    pub fn reserve(&self, bytes: usize) -> Result<MemoryGuard<'_>> {
+        self.try_add(bytes)?;
+        Ok(MemoryGuard { budget: self, bytes })
+    }
+
+    pub fn reserve_owned(self: &Arc<Self>, bytes: usize) -> Result<OwnedMemoryGuard> {
+        self.try_add(bytes)?;
+        Ok(OwnedMemoryGuard { budget: Arc::clone(self), bytes })
     }
 }
 
@@ -286,7 +323,96 @@ pub fn read_header(input: &mut impl Read) -> Result<Vec<u8>> {
     Ok(header)
 }
 
+pub enum ParsedHeader {
+    Ready(Op),
+    PutPending(Put),
+}
+
 impl Wire {
+    /// Parse and validate a v1 control header without reading binary `put` payload bytes.
+    pub fn parse_header(&self, data: &[u8], authority: &str, id: &mut String) -> Result<ParsedHeader> {
+        if !object(data, true) {
+            return Err("bad_frame");
+        }
+        let h: Header = serde_json::from_slice(data).map_err(|_| "bad_frame")?;
+        if !identifier(&h.id) {
+            return Err("bad_frame");
+        }
+        *id = h.id;
+        if h.v != 1 {
+            return Err("unsupported_version");
+        }
+        if h.authority.as_deref() != Some(authority) && !(h.op == "capabilities" && h.authority.is_none()) {
+            return Err("authority_mismatch");
+        }
+        let body = h.body.get();
+        if !body.starts_with('{') {
+            return Err("bad_request");
+        }
+        match h.op.as_str() {
+            "capabilities" => {
+                let _: Empty = serde_json::from_str(body).map_err(|_| "bad_request")?;
+                Ok(ParsedHeader::Ready(Op::Capabilities))
+            }
+            "put" => {
+                let p: Put = serde_json::from_str(body).map_err(|_| "bad_request")?;
+                let limit = match p.kind.as_str() {
+                    "manifest" => MAX_HEADER,
+                    kind => self.uploads.iter().find(|(name, _)| *name == kind).ok_or("bad_request")?.1,
+                };
+                if !digest(&p.sha256) || !(1..=limit).contains(&p.bytes) {
+                    return Err("bad_request");
+                }
+                Ok(ParsedHeader::PutPending(p))
+            }
+            "submit" => {
+                let Submit { key, manifest_sha256: hash, tags, metadata } =
+                    serde_json::from_str(body).map_err(|_| "bad_request")?;
+                if !identifier(&key) || !digest(&hash) {
+                    return Err("bad_request");
+                }
+                let labels = Labels { tags, metadata };
+                labels.check()?;
+                Ok(ParsedHeader::Ready(Op::Submit(key, hash, labels)))
+            }
+            "cancel" => {
+                let Intent { key, manifest_sha256: hash } =
+                    serde_json::from_str(body).map_err(|_| "bad_request")?;
+                if !identifier(&key) || !digest(&hash) {
+                    return Err("bad_request");
+                }
+                Ok(ParsedHeader::Ready(Op::Cancel(key, hash)))
+            }
+            "lookup" => {
+                let Lookup { key } = serde_json::from_str(body).map_err(|_| "bad_request")?;
+                if !identifier(&key) {
+                    return Err("bad_request");
+                }
+                Ok(ParsedHeader::Ready(Op::Lookup(key)))
+            }
+            "get" => {
+                let Get { key, receipt_sha256: hash, role } =
+                    serde_json::from_str(body).map_err(|_| "bad_request")?;
+                if !identifier(&key)
+                    || !digest(&hash)
+                    || (role != "receipt" && !self.roles.contains(&role.as_str()))
+                {
+                    return Err("bad_request");
+                }
+                Ok(ParsedHeader::Ready(Op::Get(key, hash, role)))
+            }
+            "ack" => {
+                let Ack { key, receipt_sha256: hash } =
+                    serde_json::from_str(body).map_err(|_| "bad_request")?;
+                if !identifier(&key) || !digest(&hash) {
+                    return Err("bad_request");
+                }
+                Ok(ParsedHeader::Ready(Op::Ack(key, hash)))
+            }
+            _ => Err("bad_request"),
+        }
+    }
+
     pub fn read_request(&self, input: &mut impl Read, authority: &str, id: &mut String) -> Result<Op> {
         self.read_request_bounded(input, authority, id, None).map(|(op, _)| op)
     }
@@ -305,6 +431,20 @@ impl Wire {
         Ok(res)
     }
 
+    pub fn read_request_owned(
+        &self,
+        input: &mut impl Read,
+        authority: &str,
+        id: &mut String,
+        mem: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(Op, Option<OwnedMemoryGuard>)> {
+        let res = self.read_message_owned(input, authority, id, mem)?;
+        if !matches!(input.read(&mut [0]), Ok(0)) {
+            return Err("bad_frame");
+        }
+        Ok(res)
+    }
+
     pub fn read_message(&self, input: &mut impl Read, authority: &str, id: &mut String) -> Result<Op> {
         self.read_message_bounded(input, authority, id, None).map(|(op, _)| op)
     }
@@ -317,93 +457,40 @@ impl Wire {
         mem: Option<&'a MemoryBudget>,
     ) -> Result<(Op, Option<MemoryGuard<'a>>)> {
         let data = read_header(input)?;
-        if !object(&data, true) {
-            return Err("bad_frame");
-        }
-        let h: Header = serde_json::from_slice(&data).map_err(|_| "bad_frame")?;
-        if !identifier(&h.id) {
-            return Err("bad_frame");
-        }
-        *id = h.id;
-        if h.v != 1 {
-            return Err("unsupported_version");
-        }
-        if h.authority.as_deref() != Some(authority) && !(h.op == "capabilities" && h.authority.is_none()) {
-            return Err("authority_mismatch");
-        }
-        let body = h.body.get();
-        if !body.starts_with('{') {
-            return Err("bad_request");
-        }
-        let mut guard = None;
-        let op = match h.op.as_str() {
-            "capabilities" => {
-                let _: Empty = serde_json::from_str(body).map_err(|_| "bad_request")?;
-                Op::Capabilities
-            }
-            "put" => {
-                let p: Put = serde_json::from_str(body).map_err(|_| "bad_request")?;
-                let limit = match p.kind.as_str() {
-                    "manifest" => MAX_HEADER,
-                    kind => self.uploads.iter().find(|(name, _)| *name == kind).ok_or("bad_request")?.1,
+        match self.parse_header(&data, authority, id)? {
+            ParsedHeader::Ready(op) => Ok((op, None)),
+            ParsedHeader::PutPending(p) => {
+                let guard = match mem {
+                    Some(budget) => Some(budget.reserve(p.bytes)?),
+                    None => None,
                 };
-                if !digest(&p.sha256) || !(1..=limit).contains(&p.bytes) {
-                    return Err("bad_request");
-                }
-                if let Some(budget) = mem {
-                    guard = Some(budget.reserve(p.bytes)?);
-                }
                 let mut bytes = vec![0; p.bytes];
                 input.read_exact(&mut bytes).map_err(|_| "bad_frame")?;
-                Op::Put(p, bytes)
+                Ok((Op::Put(p, bytes), guard))
             }
-            "submit" => {
-                let Submit { key, manifest_sha256: hash, tags, metadata } =
-                    serde_json::from_str(body).map_err(|_| "bad_request")?;
-                if !identifier(&key) || !digest(&hash) {
-                    return Err("bad_request");
-                }
-                let labels = Labels { tags, metadata };
-                labels.check()?;
-                Op::Submit(key, hash, labels)
+        }
+    }
+
+    pub fn read_message_owned(
+        &self,
+        input: &mut impl Read,
+        authority: &str,
+        id: &mut String,
+        mem: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(Op, Option<OwnedMemoryGuard>)> {
+        let data = read_header(input)?;
+        match self.parse_header(&data, authority, id)? {
+            ParsedHeader::Ready(op) => Ok((op, None)),
+            ParsedHeader::PutPending(p) => {
+                let guard = match mem {
+                    Some(budget) => Some(budget.reserve_owned(p.bytes)?),
+                    None => None,
+                };
+                let mut bytes = vec![0; p.bytes];
+                input.read_exact(&mut bytes).map_err(|_| "bad_frame")?;
+                Ok((Op::Put(p, bytes), guard))
             }
-            "cancel" => {
-                let Intent { key, manifest_sha256: hash } =
-                    serde_json::from_str(body).map_err(|_| "bad_request")?;
-                if !identifier(&key) || !digest(&hash) {
-                    return Err("bad_request");
-                }
-                Op::Cancel(key, hash)
-            }
-            "lookup" => {
-                let Lookup { key } = serde_json::from_str(body).map_err(|_| "bad_request")?;
-                if !identifier(&key) {
-                    return Err("bad_request");
-                }
-                Op::Lookup(key)
-            }
-            "get" => {
-                let Get { key, receipt_sha256: hash, role } =
-                    serde_json::from_str(body).map_err(|_| "bad_request")?;
-                if !identifier(&key)
-                    || !digest(&hash)
-                    || (role != "receipt" && !self.roles.contains(&role.as_str()))
-                {
-                    return Err("bad_request");
-                }
-                Op::Get(key, hash, role)
-            }
-            "ack" => {
-                let Ack { key, receipt_sha256: hash } =
-                    serde_json::from_str(body).map_err(|_| "bad_request")?;
-                if !identifier(&key) || !digest(&hash) {
-                    return Err("bad_request");
-                }
-                Op::Ack(key, hash)
-            }
-            _ => return Err("bad_request"),
-        };
-        Ok((op, guard))
+        }
     }
 }
 

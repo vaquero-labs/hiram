@@ -109,6 +109,10 @@ impl Db {
         Ok(db)
     }
 
+    pub fn checkpoint_truncate(&self) {
+        let _ = self.run("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
+    }
+
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.run("BEGIN IMMEDIATE", &[])?;
         let result = f().and_then(|value| {

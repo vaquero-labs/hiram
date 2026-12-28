@@ -19,6 +19,7 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const JOURNAL_VERSION: u32 = 2;
 
@@ -171,6 +172,7 @@ pub struct Claim<A: Adapter> {
     pub token: String,
     pub inputs: Vec<Vec<u8>>,
     pub manifest: A::Manifest,
+    pub(crate) _memory_guard: Option<OwnedMemoryGuard>,
 }
 
 /// Exclusive supervisor-only lock wrapper (`data/worker.lock`). Registers its FD
@@ -471,6 +473,10 @@ impl<A: Adapter> Journal<A> {
             .map_err(|_| "spool_locked")
     }
 
+    pub fn checkpoint_truncate(&self) {
+        self.db.checkpoint_truncate();
+    }
+
     pub fn accounting(&self) -> Result<Accounting> {
         read_accounting(&self.db)
     }
@@ -717,20 +723,65 @@ impl<A: Adapter> Journal<A> {
     }
 
     pub fn claim(&self, pins: &A::Pins) -> Result<Option<Claim<A>>> {
+        self.claim_bounded(pins, None)
+    }
+
+    /// Claim the oldest queued job compatible with `pins`, skipping stale pin-mismatched
+    /// rows without loading their large inputs and reserving input bytes from `mem`
+    /// BEFORE reading BLOBs from SQLite.
+    pub fn claim_bounded(
+        &self,
+        pins: &A::Pins,
+        mem: Option<&Arc<MemoryBudget>>,
+    ) -> Result<Option<Claim<A>>> {
         self.db.transaction(|| {
-            let rows =
-                self.db.run("SELECT key FROM jobs WHERE state='queued' ORDER BY rowid LIMIT 1", &[])?;
-            let Some(row) = rows.first() else {
-                return Ok(None);
-            };
-            let mut job = self.job(row.text(0)?)?;
-            let (manifest, inputs) = self.inputs(&job.manifest_sha256)?;
-            A::check(pins, &manifest)?;
-            job.execution += 1;
-            self.save(&mut job, "running", "claimed")?;
-            let token = random_id()?;
-            self.db.run("UPDATE jobs SET token=? WHERE key=?", &[Text(&token), Text(&job.key)])?;
-            Ok(Some(Claim { key: job.key, token, inputs, manifest }))
+            let rows = self.db.run("SELECT key FROM jobs WHERE state='queued' ORDER BY rowid", &[])?;
+            let mut first_pin_err: Option<&'static str> = None;
+            for row in rows {
+                let mut job = self.job(row.text(0)?)?;
+                let manifest = A::parse(&self.upload("manifest", &job.manifest_sha256)?)?;
+                if let Err(code) = A::check(pins, &manifest) {
+                    if is_pin_error(code) {
+                        if first_pin_err.is_none() {
+                            first_pin_err = Some(code);
+                        }
+                        continue;
+                    }
+                    return Err(code);
+                }
+                let specs = A::inputs(&manifest);
+                let total_bytes = specs
+                    .iter()
+                    .try_fold(0usize, |acc, (_, _, size)| acc.checked_add(*size))
+                    .ok_or("bad_manifest")?;
+                let guard = match mem {
+                    Some(budget) if total_bytes > 0 => Some(budget.reserve_owned(total_bytes)?),
+                    _ => None,
+                };
+                let mut inputs = Vec::with_capacity(specs.len());
+                for (kind, hash, size) in specs {
+                    let bytes = self.upload(kind, hash)?;
+                    if bytes.len() != size {
+                        return Err("bad_manifest");
+                    }
+                    inputs.push(bytes);
+                }
+                job.execution += 1;
+                self.save(&mut job, "running", "claimed")?;
+                let token = random_id()?;
+                self.db.run("UPDATE jobs SET token=? WHERE key=?", &[Text(&token), Text(&job.key)])?;
+                return Ok(Some(Claim {
+                    key: job.key,
+                    token,
+                    inputs,
+                    manifest,
+                    _memory_guard: guard,
+                }));
+            }
+            if let Some(code) = first_pin_err {
+                return Err(code);
+            }
+            Ok(None)
         })
     }
 
@@ -846,17 +897,36 @@ impl<A: Adapter> Journal<A> {
         Ok(())
     }
 
-    fn get(&self, key: &str, hash: &str, role: &str) -> Result<Reply> {
+    fn get_bounded(
+        &self,
+        key: &str,
+        hash: &str,
+        role: &str,
+        mem: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(Reply, Option<OwnedMemoryGuard>)> {
         let job = self.job(key)?;
         if job.receipt_sha256.as_deref() != Some(hash) {
             return Err("receipt_mismatch");
         }
+        if role == "receipt" {
+            let len_row = self.db.one("SELECT length(receipt) FROM jobs WHERE key=?", &[Text(key)])?;
+            let receipt_len = parse_usize(&len_row, 0)?;
+            if receipt_len == 0 || receipt_len > MAX_HEADER {
+                return Err("integrity_lost");
+            }
+            let guard = match mem {
+                Some(budget) => Some(budget.reserve_owned(receipt_len)?),
+                None => None,
+            };
+            let bytes = self.db.one("SELECT receipt FROM jobs WHERE key=?", &[Text(key)])?.into_blob()?;
+            if bytes.len() != receipt_len || sha256(&bytes) != hash {
+                return Err("integrity_lost");
+            }
+            return Ok((Reply(json!({"role":role,"sha256":hash,"bytes":bytes.len()}), bytes), guard));
+        }
         let bytes = self.db.one("SELECT receipt FROM jobs WHERE key=?", &[Text(key)])?.into_blob()?;
         if sha256(&bytes) != hash {
             return Err("integrity_lost");
-        }
-        if role == "receipt" {
-            return Ok(Reply(json!({"role":role,"sha256":hash,"bytes":bytes.len()}), bytes));
         }
         if job.availability.as_deref() == Some("expired") {
             return Err("artifact_expired");
@@ -868,11 +938,21 @@ impl<A: Adapter> Journal<A> {
             .iter()
             .find(|a| a["role"] == role)
             .ok_or("unknown_role")?;
+        let expected_bytes = desc["bytes"].as_u64().ok_or("integrity_lost")?;
+        if expected_bytes == 0 || expected_bytes > A::WIRE.output as u64 {
+            return Err("integrity_lost");
+        }
+        // Reserve artifact result bytes BEFORE loading the BLOB from SQLite; the
+        // returned guard travels with the reply until the final socket/stdio write.
+        let guard = match mem {
+            Some(budget) => Some(budget.reserve_owned(expected_bytes as usize)?),
+            None => None,
+        };
         let data = A::fetch(&self.db, key, role)?;
         if desc["sha256"] != sha256(&data) || desc["bytes"] != data.len() {
             return Err("integrity_lost");
         }
-        Ok(Reply(desc.clone(), data))
+        Ok((Reply(desc.clone(), data), guard))
     }
 
     fn recover(&self) -> Result<()> {
@@ -953,16 +1033,26 @@ impl<A: Adapter> Journal<A> {
     }
 
     pub fn handle(&self, op: Op, pins: Option<&A::Pins>, caps: &Value) -> Result<Reply> {
+        self.handle_bounded(op, pins, caps, None).map(|(reply, _)| reply)
+    }
+
+    pub fn handle_bounded(
+        &self,
+        op: Op,
+        pins: Option<&A::Pins>,
+        caps: &Value,
+        mem: Option<&Arc<MemoryBudget>>,
+    ) -> Result<(Reply, Option<OwnedMemoryGuard>)> {
         match op {
-            Op::Capabilities => Ok(caps.clone().into()),
-            Op::Lookup(k) => Ok(json!(self.job(&k)?).into()),
-            Op::Get(k, h, r) => self.get(&k, &h, &r),
-            Op::Put(p, bytes) => self.put(p, bytes),
+            Op::Capabilities => Ok((caps.clone().into(), None)),
+            Op::Lookup(k) => Ok((json!(self.job(&k)?).into(), None)),
+            Op::Get(k, h, r) => self.get_bounded(&k, &h, &r, mem),
+            Op::Put(p, bytes) => Ok((self.put(p, bytes)?, None)),
             Op::Submit(k, h, labels) => self.db.transaction(|| {
                 labels.check()?;
-                Ok(json!(self.intent(k, h, Some(labels), pins)?).into())
+                Ok((json!(self.intent(k, h, Some(labels), pins)?).into(), None))
             }),
-            Op::Cancel(k, h) => self.db.transaction(|| Ok(json!(self.intent(k, h, None, pins)?).into())),
+            Op::Cancel(k, h) => self.db.transaction(|| Ok((json!(self.intent(k, h, None, pins)?).into(), None))),
             Op::Ack(k, h) => self.db.transaction(|| {
                 let mut job = self.job(&k)?;
                 if job.receipt_sha256.as_ref() != Some(&h) {
@@ -974,10 +1064,14 @@ impl<A: Adapter> Journal<A> {
                     let state = job.state.clone();
                     self.save(&mut job, &state, "acknowledged")?;
                 }
-                Ok(json!(job).into())
+                Ok((json!(job).into(), None))
             }),
         }
     }
+}
+
+pub(crate) fn is_pin_error(code: &str) -> bool {
+    matches!(code, "pin_mismatch" | "worker_mismatch" | "pack_missing" | "profile_unapproved")
 }
 
 #[cfg(test)]
