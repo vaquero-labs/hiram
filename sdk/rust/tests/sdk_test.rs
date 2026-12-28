@@ -21,8 +21,9 @@ fn sdk_metadata_and_byte_verification() {
 }
 
 #[test]
-fn live_gateway_replay_if_configured() {
-    let Ok(url) = std::env::var("HIRAM_TEST_API_URL") else { return };
+#[ignore = "requires a running gateway and receipt via HIRAM_TEST_API_URL"]
+fn live_gateway_replay() {
+    let url = std::env::var("HIRAM_TEST_API_URL").unwrap();
     let token = std::env::var("HIRAM_TEST_API_TOKEN").unwrap();
     let key = std::env::var("HIRAM_TEST_KEY").unwrap();
     let expected_receipt = std::env::var("HIRAM_TEST_RECEIPT_SHA256").unwrap();
@@ -33,6 +34,7 @@ fn live_gateway_replay_if_configured() {
     assert_eq!(op.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
     let receipt = client.get_receipt(&key, Some(&expected_receipt)).unwrap();
     assert_eq!(sha256_hex(&receipt), expected_receipt);
+    assert_eq!(client.get_receipt(&key, Some(&"0".repeat(64))).unwrap_err().code, "digest_mismatch");
     let (metrics_bytes, _) = client.get_artifact(&key, "metrics").unwrap();
     let metrics: serde_json::Value = serde_json::from_slice(&metrics_bytes).unwrap();
     assert!(metrics["volumeMm3"].as_f64().unwrap() > 0.0);

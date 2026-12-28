@@ -755,9 +755,7 @@ impl ClientBackend {
                     &[],
                 )?;
                 let actual = sha256_hex(&r.body);
-                if let Some(hdr) = r.header("x-hiram-receipt-sha256")
-                    && hdr != actual
-                {
+                if r.header("x-hiram-receipt-sha256") != Some(actual.as_str()) {
                     return Err(AbiError::new(
                         StatusCode::DigestMismatch,
                         200,

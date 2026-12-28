@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-pub const API_VERSION: &str = "0.0.2-beta";
+pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenApiDialect {
@@ -634,8 +634,8 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
                 "properties": {
                     "id": {
                         "type": "string",
-                        "pattern": "^[1-9][0-9]*$",
-                        "description": "Monotonic positive decimal snapshot revision."
+                        "pattern": "^(0|[1-9][0-9]*)$",
+                        "description": "Monotonic decimal snapshot revision. Zero denotes pending admission."
                     },
                     "event": {
                         "type": "string",
@@ -683,7 +683,7 @@ fn operation_object(op: &OperationSpec, dialect: OpenApiDialect) -> Value {
             "in": "header",
             "required": false,
             "schema": { "type": "string", "pattern": "^[0-9]+$" },
-            "description": "Last seen positive decimal snapshot revision for reconnect resynchronization."
+            "description": "Last seen decimal snapshot revision for reconnect resynchronization."
         }));
     }
 
@@ -706,6 +706,12 @@ fn operation_object(op: &OperationSpec, dialect: OpenApiDialect) -> Value {
             "200".into(),
             json!({
                 "description": "Exact verified UTF-8 receipt JSON bytes.",
+                "headers": {
+                    "X-Hiram-Receipt-Sha256": {
+                        "required": true,
+                        "schema": { "$ref": "#/components/schemas/Sha256Hex" }
+                    }
+                },
                 "content": {
                     "application/json": {
                         "schema": { "type": "object" }
@@ -718,6 +724,16 @@ fn operation_object(op: &OperationSpec, dialect: OpenApiDialect) -> Value {
             "200".into(),
             json!({
                 "description": "Exact verified raw artifact bytes for the requested role.",
+                "headers": {
+                    "X-Hiram-Receipt-Sha256": {
+                        "required": true,
+                        "schema": { "$ref": "#/components/schemas/Sha256Hex" }
+                    },
+                    "X-Hiram-Sha256": {
+                        "required": true,
+                        "schema": { "$ref": "#/components/schemas/Sha256Hex" }
+                    }
+                },
                 "content": {
                     "application/octet-stream": {
                         "schema": { "type": "string", "contentEncoding": "binary" }
@@ -962,10 +978,41 @@ pub fn emit_standalone_schemas() -> BTreeMap<String, Value> {
                 doc.insert(k, v);
             }
         }
-        doc.insert("$defs".into(), Value::Object(defs.clone()));
+        // Keep every document self-contained without duplicating the entire API.
+        let mut used = Map::new();
+        collect_definitions(&Value::Object(doc.clone()), &defs, &mut used);
+        if !used.is_empty() {
+            doc.insert("$defs".into(), Value::Object(used));
+        }
         out.insert(format!("{file_stem}.schema.json"), Value::Object(doc));
     }
     out
+}
+
+fn collect_definitions(value: &Value, all: &Map<String, Value>, used: &mut Map<String, Value>) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(name) = obj
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("#/$defs/"))
+                && !used.contains_key(name)
+            {
+                let definition = &all[name];
+                used.insert(name.to_owned(), definition.clone());
+                collect_definitions(definition, all, used);
+            }
+            for child in obj.values() {
+                collect_definitions(child, all, used);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_definitions(child, all, used);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn rewrite_refs_to_defs(value: &Value) -> Value {

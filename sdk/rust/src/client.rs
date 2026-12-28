@@ -77,7 +77,13 @@ impl Client {
     /// Fetch raw receipt bytes and verify SHA-256 before returning.
     pub fn get_receipt(&self, key: &str, expected_sha256: Option<&str>) -> Result<Vec<u8>, ClientError> {
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/receipt"), &[], None, &[])?;
-        verify_bytes(&resp.body, expected_sha256.or_else(|| resp.header("x-hiram-receipt-sha256")), None)?;
+        let actual = verify_bytes(&resp.body, expected_sha256, None)?;
+        if resp.header("x-hiram-receipt-sha256") != Some(actual.as_str()) {
+            return Err(ClientError {
+                status: 200, code: "digest_mismatch".into(),
+                message: "missing or incorrect receipt digest header".into(), retryable: false,
+            });
+        }
         Ok(resp.body)
     }
 
@@ -89,10 +95,16 @@ impl Client {
             .as_array()
             .and_then(|arr| arr.iter().find(|a| a["role"].as_str() == Some(role)))
             .ok_or_else(|| ClientError { status: 404, code: "not_found".into(), message: format!("role {role} missing"), retryable: false })?;
-        let expected_sha = item["sha256"].as_str();
-        let expected_len = item["bytes"].as_u64().map(|n| n as usize);
+        let expected_sha = item["sha256"].as_str().unwrap_or("");
+        let expected_len = item["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        if expected_sha.is_empty() || expected_len == 0 {
+            return Err(ClientError {
+                status: 200, code: "bad_receipt".into(),
+                message: "incomplete artifact descriptor".into(), retryable: false,
+            });
+        }
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/artifacts/{role}"), &[], None, &[])?;
-        let actual = verify_bytes(&resp.body, expected_sha, expected_len)?;
+        let actual = verify_bytes(&resp.body, Some(expected_sha), Some(expected_len))?;
         Ok((resp.body, actual))
     }
 

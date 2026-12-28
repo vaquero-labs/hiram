@@ -34,7 +34,7 @@ class HiramPythonSdkTest(unittest.TestCase):
     def test_live_replay_if_configured(self) -> None:
         url = os.environ.get("HIRAM_TEST_API_URL")
         if not url:
-            return
+            self.skipTest("HIRAM_TEST_API_URL is unset")
         client = HiramClient(url, os.environ["HIRAM_TEST_API_TOKEN"])
         key = os.environ["HIRAM_TEST_KEY"]
         expected_receipt = os.environ["HIRAM_TEST_RECEIPT_SHA256"]
@@ -43,6 +43,9 @@ class HiramPythonSdkTest(unittest.TestCase):
         self.assertEqual(op["receiptSha256"], expected_receipt)
         receipt = client.get_receipt(key, expected_receipt)
         self.assertEqual(sha256_hex(receipt), expected_receipt)
+        with self.assertRaises(HiramApiError) as ctx:
+            client.get_receipt(key, "0" * 64)
+        self.assertEqual(ctx.exception.code, "digest_mismatch")
         metrics_bytes, _ = client.get_artifact(key, "metrics")
         metrics = json.loads(metrics_bytes.decode("utf-8"))
         self.assertGreater(metrics["volumeMm3"], 0.0)

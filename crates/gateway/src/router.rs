@@ -55,6 +55,7 @@ pub enum RouteError {
     Forbidden,
     NotFound,
     IntegrityHold(String),
+    StaleObservation,
     Storage(String),
 }
 
@@ -418,43 +419,69 @@ impl RouteStore {
         }
     }
 
+    // The caller's binding can be stale after the round trip to the worker. Re-read
+    // the observation under the write lock, including across gateway processes.
     pub fn record_observation(
         &self,
-        principal: &str,
-        external_key: &str,
-        admission_state: &str,
-        revision: u64,
-        job_id: Option<&str>,
-        receipt_sha256: Option<&str>,
-        snapshot_json: &str,
+        binding: &Binding,
+        snapshot: &Value,
     ) -> Result<(), RouteError> {
+        let revision = snapshot["revision"]
+            .as_i64()
+            .filter(|r| *r > 0)
+            .ok_or_else(|| RouteError::IntegrityHold("invalid worker revision".into()))?;
+        let job = snapshot["jobId"]
+            .as_str()
+            .filter(|s| identifier(s))
+            .ok_or_else(|| RouteError::IntegrityHold("invalid worker job ID".into()))?;
+        let receipt = snapshot["receiptSha256"].as_str();
+        let state = if snapshot["state"] == "cancelled" {
+            "cancelled"
+        } else {
+            "admitted"
+        };
+        let raw = snapshot.to_string();
+        let principal = &binding.principal;
+        let key = &binding.external_key;
         let db = self.db.lock().unwrap();
-        let now = now_unix();
         db.transaction_immediate(|conn| {
-            let p_job = job_id.map_or(Param::Null, Param::Text);
-            let p_rcpt = receipt_sha256.map_or(Param::Null, Param::Text);
-            conn.run(
-                "UPDATE bindings SET admission_state=?, observed=1, \
-                 last_revision=CASE WHEN ?>last_revision THEN ? ELSE last_revision END, \
-                 last_job_id=coalesce(?, last_job_id), \
-                 last_receipt_sha256=coalesce(?, last_receipt_sha256), \
-                 last_snapshot_json=?, updated_at=? \
-                 WHERE principal=? AND external_key=?",
-                &[
-                    Param::Text(admission_state),
-                    Param::Int(revision as i64),
-                    Param::Int(revision as i64),
-                    p_job,
-                    p_rcpt,
-                    Param::Text(snapshot_json),
-                    Param::Int(now),
-                    Param::Text(principal),
-                    Param::Text(external_key),
-                ],
+            let row = conn.one(
+                "SELECT admission_state,last_revision,last_job_id,last_receipt_sha256,last_snapshot_json
+                 FROM bindings WHERE principal=? AND external_key=?",
+                &[Param::Text(principal), Param::Text(key)],
             )?;
-            Ok(())
-        })?;
-        Ok(())
+            if row.text(0)? == "integrity_hold" {
+                return Ok(Err(RouteError::IntegrityHold("operation is held".into())));
+            }
+            let last = row.int(1)?;
+            if revision < last {
+                // A delayed poll is allowed. Never return it as the current head.
+                return Ok(Err(RouteError::StaleObservation));
+            }
+            let prior = row.opt_text(4)?;
+            if row.opt_text(2)?.is_some_and(|v| v != job)
+                || row.opt_text(3)?.is_some_and(|v| Some(v) != receipt)
+                || (revision == last && prior.is_some_and(|v| v != raw))
+            {
+                let reason = "worker changed a recorded job, receipt or revision";
+                Self::hold(conn, principal, key, reason)?;
+                return Ok(Err(RouteError::IntegrityHold(reason.into())));
+            }
+            // A poll of an unchanged revision must not dirty the WAL.
+            if revision != last || prior.is_none() {
+                conn.run(
+                    "UPDATE bindings SET admission_state=?, observed=1, last_revision=?,
+                     last_job_id=?, last_receipt_sha256=?, last_snapshot_json=?, updated_at=?
+                     WHERE principal=? AND external_key=?",
+                    &[
+                        Param::Text(state), Param::Int(revision), Param::Text(job),
+                        receipt.map_or(Param::Null, Param::Text), Param::Text(&raw),
+                        Param::Int(now_unix()), Param::Text(principal), Param::Text(key),
+                    ],
+                )?;
+            }
+            Ok(Ok(()))
+        })?
     }
 
     pub fn mark_integrity_hold(
@@ -464,26 +491,32 @@ impl RouteStore {
         reason: &str,
     ) -> Result<(), RouteError> {
         let db = self.db.lock().unwrap();
+        db.transaction_immediate(|conn| Self::hold(conn, principal, external_key, reason))?;
+        Ok(())
+    }
+
+    fn hold(conn: &Db, principal: &str, external_key: &str, reason: &str) -> Result<(), DbError> {
         let now = now_unix();
-        db.transaction_immediate(|conn| {
-            conn.run(
-                "UPDATE bindings SET admission_state='integrity_hold', updated_at=? \
-                 WHERE principal=? AND external_key=?",
-                &[Param::Int(now), Param::Text(principal), Param::Text(external_key)],
-            )?;
-            conn.run(
-                "INSERT INTO binding_audit(principal, external_key, event, detail, created_at) \
-                 VALUES(?,?,?,?,?)",
-                &[
-                    Param::Text(principal),
-                    Param::Text(external_key),
-                    Param::Text("integrity_hold"),
-                    Param::Text(reason),
-                    Param::Int(now),
-                ],
-            )?;
-            Ok(())
-        })?;
+        conn.run(
+            "UPDATE bindings SET admission_state='integrity_hold', updated_at=?
+             WHERE principal=? AND external_key=?",
+            &[
+                Param::Int(now),
+                Param::Text(principal),
+                Param::Text(external_key),
+            ],
+        )?;
+        conn.run(
+            "INSERT INTO binding_audit(principal, external_key, event, detail, created_at)
+             VALUES(?,?,?,?,?)",
+            &[
+                Param::Text(principal),
+                Param::Text(external_key),
+                Param::Text("integrity_hold"),
+                Param::Text(reason),
+                Param::Int(now),
+            ],
+        )?;
         Ok(())
     }
 }

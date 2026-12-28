@@ -649,7 +649,13 @@ impl Client {
     /// Fetch raw receipt bytes and verify SHA-256 before returning.
     pub fn get_receipt(&self, key: &str, expected_sha256: Option<&str>) -> Result<Vec<u8>, ClientError> {
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/receipt"), &[], None, &[])?;
-        verify_bytes(&resp.body, expected_sha256.or_else(|| resp.header("x-hiram-receipt-sha256")), None)?;
+        let actual = verify_bytes(&resp.body, expected_sha256, None)?;
+        if resp.header("x-hiram-receipt-sha256") != Some(actual.as_str()) {
+            return Err(ClientError {
+                status: 200, code: "digest_mismatch".into(),
+                message: "missing or incorrect receipt digest header".into(), retryable: false,
+            });
+        }
         Ok(resp.body)
     }
 
@@ -661,10 +667,16 @@ impl Client {
             .as_array()
             .and_then(|arr| arr.iter().find(|a| a["role"].as_str() == Some(role)))
             .ok_or_else(|| ClientError { status: 404, code: "not_found".into(), message: format!("role {role} missing"), retryable: false })?;
-        let expected_sha = item["sha256"].as_str();
-        let expected_len = item["bytes"].as_u64().map(|n| n as usize);
+        let expected_sha = item["sha256"].as_str().unwrap_or("");
+        let expected_len = item["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        if expected_sha.is_empty() || expected_len == 0 {
+            return Err(ClientError {
+                status: 200, code: "bad_receipt".into(),
+                message: "incomplete artifact descriptor".into(), retryable: false,
+            });
+        }
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/artifacts/{role}"), &[], None, &[])?;
-        let actual = verify_bytes(&resp.body, expected_sha, expected_len)?;
+        let actual = verify_bytes(&resp.body, Some(expected_sha), Some(expected_len))?;
         Ok((resp.body, actual))
     }
 
@@ -752,8 +764,9 @@ fn sdk_metadata_and_byte_verification() {
 }
 
 #[test]
-fn live_gateway_replay_if_configured() {
-    let Ok(url) = std::env::var("HIRAM_TEST_API_URL") else { return };
+#[ignore = "requires a running gateway and receipt via HIRAM_TEST_API_URL"]
+fn live_gateway_replay() {
+    let url = std::env::var("HIRAM_TEST_API_URL").unwrap();
     let token = std::env::var("HIRAM_TEST_API_TOKEN").unwrap();
     let key = std::env::var("HIRAM_TEST_KEY").unwrap();
     let expected_receipt = std::env::var("HIRAM_TEST_RECEIPT_SHA256").unwrap();
@@ -764,6 +777,7 @@ fn live_gateway_replay_if_configured() {
     assert_eq!(op.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
     let receipt = client.get_receipt(&key, Some(&expected_receipt)).unwrap();
     assert_eq!(sha256_hex(&receipt), expected_receipt);
+    assert_eq!(client.get_receipt(&key, Some(&"0".repeat(64))).unwrap_err().code, "digest_mismatch");
     let (metrics_bytes, _) = client.get_artifact(&key, "metrics").unwrap();
     let metrics: serde_json::Value = serde_json::from_slice(&metrics_bytes).unwrap();
     assert!(metrics["volumeMm3"].as_f64().unwrap() > 0.0);
@@ -950,7 +964,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from .transport import HttpTransport, parse_sse_events, verify_bytes
-from .types import OperationEvent
+from .types import HiramApiError, OperationEvent
 
 
 class HiramClient:
@@ -1078,7 +1092,9 @@ class HiramClient:
 
     def get_receipt(self, key: str, expected_sha256: Optional[str] = None) -> bytes:
         _, hdrs, raw = self._http.request("GET", f"/v1/async/operations/{key}/receipt")
-        verify_bytes(raw, expected_sha256 or hdrs.get("x-hiram-receipt-sha256"))
+        actual = verify_bytes(raw, expected_sha256)
+        if hdrs.get("x-hiram-receipt-sha256") != actual:
+            raise HiramApiError(200, "digest_mismatch", "missing or incorrect receipt digest header")
         return raw
 
     def get_artifact(self, key: str, role: str) -> Tuple[bytes, str]:
@@ -1086,6 +1102,8 @@ class HiramClient:
         desc = next((a for a in receipt.get("artifacts", []) if a["role"] == role), None)
         if desc is None:
             raise ValueError(f"role `{role}` missing from verified receipt")
+        if not desc.get("sha256") or type(desc.get("bytes")) is not int or desc["bytes"] <= 0:
+            raise HiramApiError(200, "bad_receipt", "incomplete artifact descriptor")
         _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/artifacts/{role}")
         digest = verify_bytes(raw, desc["sha256"], int(desc["bytes"]))
         return raw, digest
@@ -1172,7 +1190,7 @@ class HiramPythonSdkTest(unittest.TestCase):
     def test_live_replay_if_configured(self) -> None:
         url = os.environ.get("HIRAM_TEST_API_URL")
         if not url:
-            return
+            self.skipTest("HIRAM_TEST_API_URL is unset")
         client = HiramClient(url, os.environ["HIRAM_TEST_API_TOKEN"])
         key = os.environ["HIRAM_TEST_KEY"]
         expected_receipt = os.environ["HIRAM_TEST_RECEIPT_SHA256"]
@@ -1181,6 +1199,9 @@ class HiramPythonSdkTest(unittest.TestCase):
         self.assertEqual(op["receiptSha256"], expected_receipt)
         receipt = client.get_receipt(key, expected_receipt)
         self.assertEqual(sha256_hex(receipt), expected_receipt)
+        with self.assertRaises(HiramApiError) as ctx:
+            client.get_receipt(key, "0" * 64)
+        self.assertEqual(ctx.exception.code, "digest_mismatch")
         metrics_bytes, _ = client.get_artifact(key, "metrics")
         metrics = json.loads(metrics_bytes.decode("utf-8"))
         self.assertGreater(metrics["volumeMm3"], 0.0)
@@ -1592,12 +1613,12 @@ func (c *Client) GetReceipt(key, expectedSHA string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	want := expectedSHA
-	if want == "" {
-		want = hdrs.Get("X-Hiram-Receipt-Sha256")
-	}
-	if _, err := VerifyBytes(raw, want, 0); err != nil {
+	actual, err := VerifyBytes(raw, expectedSHA, 0)
+	if err != nil {
 		return nil, err
+	}
+	if hdrs.Get("X-Hiram-Receipt-Sha256") != actual {
+		return nil, &APIError{Status: 200, Code: "digest_mismatch", Message: "missing or incorrect receipt digest header"}
 	}
 	return raw, nil
 }
@@ -1622,6 +1643,9 @@ func (c *Client) GetArtifact(key, role string) ([]byte, string, error) {
 	}
 	if target == nil {
 		return nil, "", fmt.Errorf("role %q missing from receipt", role)
+	}
+	if target.SHA256 == "" || target.Bytes <= 0 {
+		return nil, "", &APIError{Status: 200, Code: "bad_receipt", Message: "incomplete artifact descriptor"}
 	}
 	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/artifacts/"+role, nil, nil)
 	if err != nil {
@@ -1707,7 +1731,7 @@ func TestCatalogAndByteVerification(t *testing.T) {
 func TestLiveReplayIfConfigured(t *testing.T) {
 	url := os.Getenv("HIRAM_TEST_API_URL")
 	if url == "" {
-		return
+		t.Skip("HIRAM_TEST_API_URL is unset")
 	}
 	client := NewClient(url, os.Getenv("HIRAM_TEST_API_TOKEN"))
 	key := os.Getenv("HIRAM_TEST_KEY")
@@ -1723,6 +1747,10 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	receipt, err := client.GetReceipt(key, expectedReceipt)
 	if err != nil || SHA256Hex(receipt) != expectedReceipt {
 		t.Fatalf("receipt mismatch: %v", err)
+	}
+	_, err = client.GetReceipt(key, SHA256Hex([]byte("wrong receipt")))
+	if apiErr, ok := err.(*APIError); !ok || apiErr.Code != "digest_mismatch" {
+		t.Fatalf("wrong digest was not rejected: %v", err)
 	}
 	metricsBytes, _, err := client.GetArtifact(key, "metrics")
 	if err != nil {
@@ -1774,6 +1802,7 @@ fn generate_ts_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static
     "moduleResolution": "NodeNext",
     "strict": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true
   },
   "include": ["src/**/*.ts", "test/**/*.mts"]
@@ -1997,7 +2026,7 @@ export class HttpTransport {
     .to_string();
 
     let client_ts = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-import { HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
 import type {
   ArtifactDescriptor,
   AsyncOperationResponse,
@@ -2121,7 +2150,10 @@ export class HiramClient {
 
   async getReceipt(key: string, expectedSha256?: string): Promise<Uint8Array> {
     const res = await this.tx.request("GET", `/v1/async/operations/${key}/receipt`);
-    verifyBytes(res.bytes, expectedSha256 ?? res.headers.get("x-hiram-receipt-sha256"));
+    const actual = verifyBytes(res.bytes, expectedSha256);
+    if (res.headers.get("x-hiram-receipt-sha256") !== actual) {
+      throw new HiramApiError(200, "digest_mismatch", "missing or incorrect receipt digest header");
+    }
     return res.bytes;
   }
 
@@ -2130,6 +2162,9 @@ export class HiramClient {
     const receipt = decodeJson<{ artifacts: ArtifactDescriptor[] }>(receiptBytes);
     const desc = receipt.artifacts.find((a) => a.role === role);
     if (!desc) throw new Error(`role ${role} missing from verified receipt`);
+    if (!desc.sha256 || !Number.isSafeInteger(desc.bytes) || desc.bytes <= 0) {
+      throw new HiramApiError(200, "bad_receipt", "incomplete artifact descriptor");
+    }
     const res = await this.tx.request("GET", `/v1/async/operations/${key}/artifacts/${role}`);
     const sha256 = verifyBytes(res.bytes, desc.sha256, desc.bytes);
     return { bytes: res.bytes, sha256 };
@@ -2211,9 +2246,9 @@ test("catalog metadata and byte verification", () => {
   assert.equal(events[0].event, "snapshot");
 });
 
-test("live gateway replay if configured", async () => {
+test("live gateway replay if configured", async (t) => {
   const url = process.env["HIRAM_TEST_API_URL"];
-  if (!url) return;
+  if (!url) return t.skip("HIRAM_TEST_API_URL is unset");
   const client = new HiramClient(url, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
   const key = process.env["HIRAM_TEST_KEY"] ?? "";
   const expectedReceipt = process.env["HIRAM_TEST_RECEIPT_SHA256"] ?? "";
@@ -2223,6 +2258,7 @@ test("live gateway replay if configured", async () => {
   assert.equal(op.receiptSha256, expectedReceipt);
   const receipt = await client.getReceipt(key, expectedReceipt);
   assert.equal(sha256Hex(receipt), expectedReceipt);
+  await assert.rejects(client.getReceipt(key, "0".repeat(64)), { code: "digest_mismatch" });
   const { bytes } = await client.getArtifact(key, "metrics");
   const metrics = JSON.parse(new TextDecoder().decode(bytes)) as {
     volumeMm3: number;

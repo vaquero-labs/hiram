@@ -329,9 +329,11 @@ fn differential_check_against_spec_models_geometry_py() {
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let geom_py = repo_root.join("spec/models/geometry.py");
-    if !geom_py.exists() {
-        return;
-    }
+    assert!(
+        geom_py.is_file(),
+        "missing geometry oracle at {}",
+        geom_py.display()
+    );
 
     // Build a deterministic corpus of linear swept cylinder-vs-AABB cases (in exact integer/half-mm coords)
     // and cross-check every single result against Python's exact `fractions.Fraction` oracle in geometry.py.
@@ -1030,6 +1032,23 @@ fn model_positive_and_negative_solids_slopes_concave_and_containment() {
     let wb = rep_buried.witness.as_ref().unwrap();
     assert!(wb.lo_mm > 7.9, "buried center is 8 mm from top face: {wb:?}");
     assert!(recheck_mesh_witness(wb, 0.03, 0.0, 0.06, &box_mesh, 0.050));
+}
+
+#[test]
+fn dexel_flute_reach_is_measured_from_the_actual_tip_below_stock() {
+    use hiram_cam_contract::{BoundsMm, verifier::model::DexelStock};
+    let bounds = BoundsMm {
+        min: [0.0; 3],
+        max: [1.0; 3],
+    };
+    for start in [[0.5, 0.5, -1.0], [-1.0, 0.5, -1.0]] {
+        let mut stock = DexelStock::new(bounds.clone(), 1.0).unwrap();
+        let end = [0.5, 0.5, -1.0];
+        stock.subtract_flute_sweep(start, end, None, 1.0, 1.5);
+        assert_eq!(stock.z_top_hi, [1.0], "an uncut cap remains");
+        stock.subtract_flute_sweep(start, end, None, 1.0, 2.0);
+        assert_eq!(stock.z_top_hi, [0.0], "the full column was swept");
+    }
 }
 
 #[test]

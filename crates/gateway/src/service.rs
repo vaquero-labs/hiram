@@ -68,6 +68,12 @@ impl ServiceError {
 impl From<RouteError> for ServiceError {
     fn from(err: RouteError) -> Self {
         match err {
+            RouteError::StaleObservation => Self::new(
+                503,
+                "unavailable",
+                "a newer revision was observed, retry lookup",
+                true,
+            ),
             RouteError::BadKey => Self::new(400, "bad_request", "invalid operation key", false),
             RouteError::Conflict(msg) => Self::new(409, "key_conflict", msg, false),
             RouteError::Forbidden => Self::new(403, "forbidden", "cross-principal access denied", false),
@@ -526,7 +532,7 @@ impl GatewayService {
                     false,
                 ));
             }
-            let src_binding = self.store.get_for_principal(&principal.name, src_key)?;
+            let src_binding = self.authorized_binding(principal, src_key)?;
             let src_root = self.effective_worker_binding(&src_binding)?;
             if src_root.profile != "cam" {
                 return Err(ServiceError::new(
@@ -536,8 +542,21 @@ impl GatewayService {
                     false,
                 ));
             }
+            if let Some(pins) = &client_pins
+                && serde_json::to_value(pins).unwrap() != src_root.parsed_pins()
+            {
+                return Err(ServiceError::new(
+                    409,
+                    "key_conflict",
+                    "requested pins differ from sourceAnalysisKey",
+                    false,
+                ));
+            }
             let src_op = self.lookup_binding(&src_root)?;
-            if src_op.status != "succeeded" || src_op.receipt_sha256.is_none() {
+            if src_op.status != "succeeded"
+                || src_op.receipt_sha256.is_none()
+                || src_op.availability.as_deref() == Some("expired")
+            {
                 return Err(ServiceError::new(
                     409,
                     "not_ready",
@@ -578,7 +597,7 @@ impl GatewayService {
                 last_revision: src_op.revision,
                 last_job_id: src_op.job_id.clone(),
                 last_receipt_sha256: src_op.receipt_sha256.clone(),
-                last_snapshot_json: src_root.last_snapshot_json.clone(),
+                last_snapshot_json: None,
                 reused_from_key: Some(src_root.external_key),
             };
             let binding = match self.store.reserve_or_get(&req)? {
@@ -664,13 +683,7 @@ impl GatewayService {
         // worker upgrades, rotations, or active profile outages!
         if let Some(existing) = self.store.find_owned(&principal.name, key)? {
             return self.reconcile_existing(
-                &existing,
-                operation,
-                &norm_opts,
-                &src_descs,
-                &fp,
-                &uploads,
-                &labels,
+                &existing, operation, &norm_opts, &src_descs, &fp, uploads, &labels,
             );
         }
 
@@ -729,7 +742,7 @@ impl GatewayService {
         let binding = match self.store.reserve_or_get(&reservation)? {
             ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
         };
-        self.dispatch_or_reconcile(&binding, &uploads, &labels)
+        self.dispatch_or_reconcile(&binding, uploads, &labels)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -824,7 +837,7 @@ impl GatewayService {
                 &norm_opts,
                 &src_descs,
                 &fp,
-                &uploads,
+                uploads,
                 &labels,
             );
         }
@@ -887,7 +900,7 @@ impl GatewayService {
         let binding = match self.store.reserve_or_get(&reservation)? {
             ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
         };
-        self.dispatch_or_reconcile(&binding, &uploads, &labels)
+        self.dispatch_or_reconcile(&binding, uploads, &labels)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -951,7 +964,7 @@ impl GatewayService {
                 &norm_opts,
                 &src_descs,
                 &fp,
-                &uploads,
+                uploads,
                 &labels,
             );
         }
@@ -1014,7 +1027,7 @@ impl GatewayService {
         let binding = match self.store.reserve_or_get(&reservation)? {
             ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
         };
-        self.dispatch_or_reconcile(&binding, &uploads, &labels)
+        self.dispatch_or_reconcile(&binding, uploads, &labels)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1025,7 +1038,7 @@ impl GatewayService {
         norm_opts: &str,
         src_descs: &str,
         fp: &str,
-        uploads: &[(&str, String, Vec<u8>)],
+        uploads: Vec<(&str, String, Vec<u8>)>,
         labels: &Labels,
     ) -> Result<SubmitResult, ServiceError> {
         if existing.operation != operation
@@ -1061,7 +1074,7 @@ impl GatewayService {
     fn dispatch_or_reconcile(
         &self,
         binding: &Binding,
-        uploads: &[(&str, String, Vec<u8>)],
+        uploads: Vec<(&str, String, Vec<u8>)>,
         labels: &Labels,
     ) -> Result<SubmitResult, ServiceError> {
         Self::ensure_not_held(binding)?;
@@ -1079,8 +1092,15 @@ impl GatewayService {
         ) {
             Ok((snap, _)) => {
                 let op = self.record_and_project(binding, &snap)?;
-                let status = if op.status == "succeeded" { 200 } else { 202 };
-                return Ok(SubmitResult { http_status: status, operation: op });
+                let status = if op.receipt_sha256.is_some() {
+                    200
+                } else {
+                    202
+                };
+                return Ok(SubmitResult {
+                    http_status: status,
+                    operation: op,
+                });
             }
             Err(WorkerError::Remote { code, .. }) if code == "unknown_key" => {
                 if binding.observed {
@@ -1102,14 +1122,8 @@ impl GatewayService {
         // Step 2: Unobserved reservation -> stage inputs and exact frozen manifest bytes.
         for (kind, sha, bytes) in uploads {
             let desc = json!({ "kind": kind, "sha256": sha, "bytes": bytes.len() });
-            self.transport.call(
-                &endpoint,
-                wire,
-                &binding.authority,
-                "put",
-                desc,
-                bytes.clone(),
-            )?;
+            self.transport
+                .call(&endpoint, wire, &binding.authority, "put", desc, bytes)?;
         }
         let manifest_desc = json!({
             "kind": "manifest",
@@ -1145,8 +1159,26 @@ impl GatewayService {
             Vec::new(),
         )?;
         let op = self.record_and_project(binding, &snap)?;
-        let status = if op.status == "succeeded" { 200 } else { 202 };
-        Ok(SubmitResult { http_status: status, operation: op })
+        let status = if op.receipt_sha256.is_some() {
+            200
+        } else {
+            202
+        };
+        Ok(SubmitResult {
+            http_status: status,
+            operation: op,
+        })
+    }
+
+    fn authorized_binding(
+        &self,
+        principal: &PrincipalPolicy,
+        key: &str,
+    ) -> Result<Binding, ServiceError> {
+        let binding = self.store.get_for_principal(&principal.name, key)?;
+        self.require_profile_access(principal, &binding.profile)?;
+        Self::ensure_not_held(&binding)?;
+        Ok(binding)
     }
 
     pub fn lookup_operation(
@@ -1154,13 +1186,15 @@ impl GatewayService {
         principal: &PrincipalPolicy,
         external_key: &str,
     ) -> Result<AsyncOperationResponse, ServiceError> {
-        let binding = self.store.get_for_principal(&principal.name, external_key)?;
+        let binding = self.authorized_binding(principal, external_key)?;
         self.lookup_binding(&binding)
     }
 
     fn effective_worker_binding(&self, binding: &Binding) -> Result<Binding, ServiceError> {
         if let Some(src_key) = &binding.reused_from_key {
-            Ok(self.store.get_for_principal(&binding.principal, src_key)?)
+            let source = self.store.get_for_principal(&binding.principal, src_key)?;
+            Self::ensure_not_held(&source)?;
+            Ok(source)
         } else {
             Ok(binding.clone())
         }
@@ -1211,8 +1245,7 @@ impl GatewayService {
         principal: &PrincipalPolicy,
         external_key: &str,
     ) -> Result<AsyncOperationResponse, ServiceError> {
-        let binding = self.store.get_for_principal(&principal.name, external_key)?;
-        Self::ensure_not_held(&binding)?;
+        let binding = self.authorized_binding(principal, external_key)?;
         if binding.reused_from_key.is_some() {
             return Err(ServiceError::new(
                 409,
@@ -1232,7 +1265,7 @@ impl GatewayService {
                 json!({ "key": binding.worker_key }),
                 Vec::new(),
             ) {
-                Ok(_) => {}
+                Ok((snap, _)) => self.observe(&binding, &binding, &snap)?,
                 Err(WorkerError::Remote { code, .. }) if code == "unknown_key" => {
                     let msg = format!(
                         "previously observed key `{}` vanished from authority `{}` before cancel",
@@ -1267,10 +1300,8 @@ impl GatewayService {
         principal: &PrincipalPolicy,
         external_key: &str,
     ) -> Result<RawDownload, ServiceError> {
-        let binding = self.store.get_for_principal(&principal.name, external_key)?;
-        Self::ensure_not_held(&binding)?;
+        let binding = self.authorized_binding(principal, external_key)?;
         let target = self.effective_worker_binding(&binding)?;
-        Self::ensure_not_held(&target)?;
         let endpoint = self.resolve_binding_endpoint(&target);
         let wire = wire_for_profile(&target.profile);
         let (snap, _) = match self.transport.call(
@@ -1298,6 +1329,25 @@ impl GatewayService {
             }
             Err(e) => return Err(e.into()),
         };
+        // Validate terminal bytes before making their digest durable. A pending
+        // job still counts as observed, even when this request returns not_ready.
+        if snap["receiptSha256"].is_null() {
+            self.observe(&binding, &target, &snap)?;
+            return Err(ServiceError::new(
+                409,
+                "not_ready",
+                "operation has no terminal receipt yet",
+                true,
+            ));
+        }
+        let receipt = self.fetch_receipt(&target, &snap)?;
+        self.observe(&binding, &target, &snap)?;
+        Ok(receipt)
+    }
+
+    fn fetch_receipt(&self, target: &Binding, snap: &Value) -> Result<RawDownload, ServiceError> {
+        let endpoint = self.resolve_binding_endpoint(target);
+        let wire = wire_for_profile(&target.profile);
         let receipt_sha = snap["receiptSha256"].as_str().ok_or_else(|| {
             ServiceError::new(409, "not_ready", "operation has no terminal receipt yet", true)
         })?;
@@ -1324,13 +1374,13 @@ impl GatewayService {
         let manifest = AnyManifest::parse(&target.manifest_bytes)
             .map_err(|e| ServiceError::new(500, e, "corrupt bound manifest", false))?;
         manifest
-            .verify_terminal(&receipt_bytes, &snap)
+            .verify_terminal(&receipt_bytes, snap)
             .map_err(|e| ServiceError::new(502, e, "receipt failed contract verification", false))?;
         Ok(RawDownload {
             sha256: receipt_sha.to_string(),
             bytes: receipt_bytes,
             content_type: "application/json".to_string(),
-            authority: target.authority,
+            authority: target.authority.clone(),
             receipt_sha256: receipt_sha.to_string(),
             role: "receipt".to_string(),
         })
@@ -1342,7 +1392,7 @@ impl GatewayService {
         external_key: &str,
         role: &str,
     ) -> Result<RawDownload, ServiceError> {
-        let binding = self.store.get_for_principal(&principal.name, external_key)?;
+        let binding = self.authorized_binding(principal, external_key)?;
         let target = self.effective_worker_binding(&binding)?;
         let wire = wire_for_profile(&target.profile);
         if !wire.roles.contains(&role) {
@@ -1364,27 +1414,7 @@ impl GatewayService {
             .find(|a| a.role == role)
             .ok_or_else(|| ServiceError::new(404, "not_found", "role missing from receipt", false))?;
 
-        let endpoint = self.resolve_binding_endpoint(&target);
-        let (_, bytes) = self.transport.call(
-            &endpoint,
-            wire,
-            &target.authority,
-            "get",
-            json!({
-                "key": target.worker_key,
-                "receiptSha256": receipt.receipt_sha256,
-                "role": role
-            }),
-            Vec::new(),
-        )?;
-        if bytes.len() != expected.bytes || sha256_hex(&bytes) != expected.sha256 {
-            return Err(ServiceError::new(
-                502,
-                "digest_mismatch",
-                "artifact bytes do not match receipt descriptor",
-                false,
-            ));
-        }
+        let bytes = self.fetch_role(&target, &receipt.receipt_sha256, expected)?;
         let content_type = match role {
             "glb" => "model/gltf-binary",
             "metrics" | "features" | "face_map" | "findings" | "coverage" | "motion" | "report" => {
@@ -1416,10 +1446,20 @@ impl GatewayService {
                 false,
             ));
         }
-        let binding = self.store.get_for_principal(&principal.name, external_key)?;
-        Self::ensure_not_held(&binding)?;
+        let binding = self.authorized_binding(principal, external_key)?;
         let target = self.effective_worker_binding(&binding)?;
-        Self::ensure_not_held(&target)?;
+        if target
+            .last_receipt_sha256
+            .as_deref()
+            .is_some_and(|h| h != receipt_sha256)
+        {
+            return Err(ServiceError::new(
+                409,
+                "receipt_mismatch",
+                "receipt differs from the recorded digest",
+                false,
+            ));
+        }
         let endpoint = self.resolve_binding_endpoint(&target);
         let wire = wire_for_profile(&target.profile);
         let (snap, _) = match self.transport.call(
@@ -1497,6 +1537,44 @@ impl GatewayService {
         }
     }
 
+    fn observe(
+        &self,
+        binding: &Binding,
+        target: &Binding,
+        snap: &Value,
+    ) -> Result<(), ServiceError> {
+        let terminal = matches!(
+            snap["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled")
+        );
+        if snap["authority"] != target.authority
+            || snap["key"] != target.worker_key
+            || snap["manifestSha256"] != target.manifest_sha256
+            || !snap["revision"].as_i64().is_some_and(|r| r > 0)
+            || !snap["jobId"].as_str().is_some_and(identifier)
+            || !snap["execution"]
+                .as_u64()
+                .is_some_and(|n| u32::try_from(n).is_ok())
+            || (!terminal
+                && !matches!(
+                    snap["state"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ))
+            || (terminal && !snap["receiptSha256"].as_str().is_some_and(digest))
+            || (!terminal && !snap["receiptSha256"].is_null())
+        {
+            let reason = "worker snapshot disagrees with the reserved operation";
+            self.store
+                .mark_integrity_hold(&target.principal, &target.external_key, reason)?;
+            return Err(ServiceError::new(409, "integrity_hold", reason, false));
+        }
+        self.store.record_observation(target, snap)?;
+        if binding.reused_from_key.is_some() {
+            self.store.record_observation(binding, snap)?;
+        }
+        Ok(())
+    }
+
     fn record_and_project(
         &self,
         binding: &Binding,
@@ -1509,47 +1587,23 @@ impl GatewayService {
         let code = snap["code"].as_str().map(ToOwned::to_owned);
         let availability = snap["availability"].as_str().map(ToOwned::to_owned);
         let receipt_sha256 = snap["receiptSha256"].as_str().map(ToOwned::to_owned);
-        let snap_str = serde_json::to_string(snap).unwrap();
-
-        let admission_state = match state.as_str() {
-            "cancelled" => "cancelled",
-            _ => "admitted",
-        };
-        self.store.record_observation(
-            &binding.principal,
-            &binding.external_key,
-            admission_state,
-            revision,
-            job_id.as_deref(),
-            receipt_sha256.as_deref(),
-            &snap_str,
-        )?;
-
         let target = self.effective_worker_binding(binding)?;
+        self.observe(binding, &target, snap)?;
         let wire = wire_for_profile(&target.profile);
         let mut artifacts = Vec::new();
         let mut projection = None;
-
-        if state == "succeeded"
-            && let Some(rsha) = receipt_sha256.as_deref()
-        {
-            let endpoint = self.resolve_binding_endpoint(&target);
-            if let Ok((_, receipt_bytes)) = self.transport.call(
-                &endpoint,
-                wire,
-                &target.authority,
-                "get",
-                json!({ "key": target.worker_key, "receiptSha256": rsha, "role": "receipt" }),
-                Vec::new(),
-            ) && sha256_hex(&receipt_bytes) == rsha
-                && let Ok(manifest) = AnyManifest::parse(&target.manifest_bytes)
-                && manifest.verify_success(&receipt_bytes, snap).is_ok()
-                && let Ok(receipt_json) = serde_json::from_slice::<Value>(&receipt_bytes)
-                && let Ok(parsed_artifacts) =
-                    serde_json::from_value::<Vec<Artifact>>(receipt_json["artifacts"].clone())
-            {
-                artifacts = parsed_artifacts;
-                projection = self.build_projection(binding, &target, rsha, &artifacts);
+        if state == "succeeded" {
+            let receipt = self.fetch_receipt(&target, snap)?;
+            let receipt_json: Value = serde_json::from_slice(&receipt.bytes).map_err(|_| {
+                ServiceError::new(502, "bad_receipt", "invalid receipt JSON", false)
+            })?;
+            artifacts =
+                serde_json::from_value(receipt_json["artifacts"].clone()).map_err(|_| {
+                    ServiceError::new(502, "bad_receipt", "invalid receipt artifacts", false)
+                })?;
+            if availability.as_deref() != Some("expired") {
+                projection =
+                    Some(self.build_projection(binding, &target, &receipt.sha256, &artifacts)?);
             }
         }
 
@@ -1578,36 +1632,92 @@ impl GatewayService {
         })
     }
 
+    fn fetch_role(
+        &self,
+        target: &Binding,
+        receipt_sha: &str,
+        expected: &Artifact,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let endpoint = self.resolve_binding_endpoint(target);
+        let wire = wire_for_profile(&target.profile);
+        let (_, bytes) = self.transport.call(
+            &endpoint,
+            wire,
+            &target.authority,
+            "get",
+            json!({
+                "key": target.worker_key,
+                "receiptSha256": receipt_sha,
+                "role": expected.role
+            }),
+            Vec::new(),
+        )?;
+        if bytes.len() != expected.bytes || sha256_hex(&bytes) != expected.sha256 {
+            return Err(ServiceError::new(
+                502,
+                "digest_mismatch",
+                "artifact bytes do not match receipt descriptor",
+                false,
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn fetch_verified_role_json(
         &self,
         target: &Binding,
         receipt_sha: &str,
         artifacts: &[Artifact],
         role: &str,
-    ) -> Option<(Artifact, Value)> {
-        let desc = artifacts.iter().find(|a| a.role == role)?.clone();
-        let endpoint = self.resolve_binding_endpoint(target);
-        let wire = wire_for_profile(&target.profile);
-        let (_, bytes) = self
-            .transport
-            .call(
-                &endpoint,
-                wire,
-                &target.authority,
-                "get",
-                json!({
-                    "key": target.worker_key,
-                    "receiptSha256": receipt_sha,
-                    "role": role
-                }),
-                Vec::new(),
-            )
-            .ok()?;
-        if bytes.len() != desc.bytes || sha256_hex(&bytes) != desc.sha256 {
-            return None;
+    ) -> Result<(Artifact, Value), ServiceError> {
+        let desc = artifacts
+            .iter()
+            .find(|a| a.role == role)
+            .ok_or_else(invalid_output)?;
+        let bytes = self.fetch_role(target, receipt_sha, desc)?;
+        let val = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_output())?;
+        let inputs = target.parsed_inputs();
+        let input = |kind: &str| {
+            inputs
+                .iter()
+                .find(|d| d.kind == kind)
+                .map(|d| d.sha256.as_str())
+        };
+        let matches_input =
+            |kind: &str, field: &str| input(kind).is_some_and(|hash| val[field] == hash);
+        match role {
+            "metrics" => {
+                let bounds = val["boundsMm"].as_array().ok_or_else(invalid_output)?;
+                if !matches_input("step", "stepSha256")
+                    || val["units"] != "mm"
+                    || bounds.len() != 6
+                    || !bounds.iter().all(Value::is_number)
+                {
+                    return Err(invalid_output());
+                }
+            }
+            "findings" | "coverage" => {
+                if val["schemaVersion"] != 1
+                    || val["kind"] != format!("verify.{role}.v1")
+                    || val["pins"] != target.parsed_pins()
+                    || !matches_input("program", "programSha256")
+                    || !matches_input("context", "contextSha256")
+                {
+                    return Err(invalid_output());
+                }
+                if role == "findings"
+                    && (val["referenceSha256"].as_str() != input("reference")
+                        || !matches!(
+                            val["verdict"].as_str().ok_or_else(invalid_output)?,
+                            "pass" | "fail" | "unknown"
+                        ))
+                {
+                    return Err(invalid_output());
+                }
+            }
+            _ => return Err(invalid_output()),
         }
-        let val = serde_json::from_slice::<Value>(&bytes).ok()?;
-        Some((desc, val))
+        Ok((desc.clone(), val))
     }
 
     fn build_projection(
@@ -1616,62 +1726,87 @@ impl GatewayService {
         target: &Binding,
         receipt_sha: &str,
         artifacts: &[Artifact],
-    ) -> Option<Value> {
+    ) -> Result<Value, ServiceError> {
         match binding.operation.as_str() {
             "file.volume" => {
                 let (desc, metrics) =
                     self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
                 let proj = VolumeProjection {
                     kind: "volume".into(),
-                    volume_mm3: metrics["volumeMm3"].as_f64()?,
+                    volume_mm3: metrics["volumeMm3"].as_f64().ok_or_else(invalid_output)?,
                     units: "mm3".into(),
-                    source_unit: metrics["sourceUnit"].as_str()?.to_string(),
-                    step_sha256: metrics["stepSha256"].as_str()?.to_string(),
+                    source_unit: metrics["sourceUnit"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    step_sha256: metrics["stepSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
                     metrics_role_sha256: desc.sha256,
                     receipt_sha256: receipt_sha.to_string(),
                     bounds_mm: metrics["boundsMm"]
-                        .as_array()?
+                        .as_array()
+                        .ok_or_else(invalid_output)?
                         .iter()
                         .filter_map(Value::as_f64)
                         .collect(),
-                    solid_occurrences: metrics["solidOccurrences"].as_u64()?,
-                    faces: metrics["faces"].as_u64()?,
-                    triangles: metrics["triangles"].as_u64()?,
+                    solid_occurrences: metrics["solidOccurrences"]
+                        .as_u64()
+                        .ok_or_else(invalid_output)?,
+                    faces: metrics["faces"].as_u64().ok_or_else(invalid_output)?,
+                    triangles: metrics["triangles"].as_u64().ok_or_else(invalid_output)?,
                     fidelity_class: "brep_integration".into(),
                 };
-                serde_json::to_value(proj).ok()
+                serde_json::to_value(proj).map_err(|_| invalid_output())
             }
             "file.surface_area" => {
                 let (desc, metrics) =
                     self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
                 let proj = SurfaceAreaProjection {
                     kind: "surface_area".into(),
-                    area_mm2: metrics["areaMm2"].as_f64()?,
+                    area_mm2: metrics["areaMm2"].as_f64().ok_or_else(invalid_output)?,
                     units: "mm2".into(),
-                    source_unit: metrics["sourceUnit"].as_str()?.to_string(),
-                    step_sha256: metrics["stepSha256"].as_str()?.to_string(),
+                    source_unit: metrics["sourceUnit"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    step_sha256: metrics["stepSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
                     metrics_role_sha256: desc.sha256,
                     receipt_sha256: receipt_sha.to_string(),
                     bounds_mm: metrics["boundsMm"]
-                        .as_array()?
+                        .as_array()
+                        .ok_or_else(invalid_output)?
                         .iter()
                         .filter_map(Value::as_f64)
                         .collect(),
-                    solid_occurrences: metrics["solidOccurrences"].as_u64()?,
-                    faces: metrics["faces"].as_u64()?,
-                    triangles: metrics["triangles"].as_u64()?,
+                    solid_occurrences: metrics["solidOccurrences"]
+                        .as_u64()
+                        .ok_or_else(invalid_output)?,
+                    faces: metrics["faces"].as_u64().ok_or_else(invalid_output)?,
+                    triangles: metrics["triangles"].as_u64().ok_or_else(invalid_output)?,
                     fidelity_class: "brep_integration".into(),
                 };
-                serde_json::to_value(proj).ok()
+                serde_json::to_value(proj).map_err(|_| invalid_output())
             }
             "file.convert" => {
-                let glb = artifacts.iter().find(|a| a.role == "glb")?;
-                let face_map = artifacts.iter().find(|a| a.role == "face_map")?;
+                let glb = artifacts
+                    .iter()
+                    .find(|a| a.role == "glb")
+                    .ok_or_else(invalid_output)?;
+                let face_map = artifacts
+                    .iter()
+                    .find(|a| a.role == "face_map")
+                    .ok_or_else(invalid_output)?;
                 let step_sha = binding
                     .parsed_inputs()
                     .into_iter()
                     .find(|d| d.kind == "step")
-                    .map(|d| d.sha256)?;
+                    .map(|d| d.sha256)
+                    .ok_or_else(invalid_output)?;
                 let proj = ConvertProjection {
                     kind: "convert".into(),
                     source_format: "step".into(),
@@ -1692,12 +1827,12 @@ impl GatewayService {
                         .collect(),
                     reused_from_key: binding.reused_from_key.clone(),
                 };
-                serde_json::to_value(proj).ok()
+                serde_json::to_value(proj).map_err(|_| invalid_output())
             }
             "file.analyze" => {
                 let (desc, metrics) =
                     self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
-                Some(json!({
+                Ok(json!({
                     "kind": "analyze",
                     "metricsRoleSha256": desc.sha256,
                     "receiptSha256": receipt_sha,
@@ -1709,8 +1844,11 @@ impl GatewayService {
                     self.fetch_verified_role_json(target, receipt_sha, artifacts, "findings")?;
                 let (c_desc, coverage) =
                     self.fetch_verified_role_json(target, receipt_sha, artifacts, "coverage")?;
-                let m_desc = artifacts.iter().find(|a| a.role == "motion")?;
-                Some(json!({
+                let m_desc = artifacts
+                    .iter()
+                    .find(|a| a.role == "motion")
+                    .ok_or_else(invalid_output)?;
+                Ok(json!({
                     "kind": "cam_verify",
                     "verdict": findings["verdict"],
                     "findingsRoleSha256": f_desc.sha256,
@@ -1724,9 +1862,15 @@ impl GatewayService {
                 }))
             }
             "fdm.slice" => {
-                let pkg = artifacts.iter().find(|a| a.role == "sliced_package")?;
-                let rep = artifacts.iter().find(|a| a.role == "report")?;
-                Some(json!({
+                let pkg = artifacts
+                    .iter()
+                    .find(|a| a.role == "sliced_package")
+                    .ok_or_else(invalid_output)?;
+                let rep = artifacts
+                    .iter()
+                    .find(|a| a.role == "report")
+                    .ok_or_else(invalid_output)?;
+                Ok(json!({
                     "kind": "fdm_slice",
                     "slicedPackageSha256": pkg.sha256,
                     "slicedPackageBytes": pkg.bytes,
@@ -1736,7 +1880,16 @@ impl GatewayService {
                     "independentVerificationIncluded": false
                 }))
             }
-            _ => None,
+            _ => Err(invalid_output()),
         }
     }
+}
+
+fn invalid_output() -> ServiceError {
+    ServiceError::new(
+        502,
+        "invalid_output",
+        "result is incomplete or disagrees with the submitted inputs",
+        false,
+    )
 }

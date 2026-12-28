@@ -675,8 +675,8 @@
             "type": "string"
           },
           "id": {
-            "description": "Monotonic positive decimal snapshot revision.",
-            "pattern": "^[1-9][0-9]*$",
+            "description": "Monotonic decimal snapshot revision. Zero denotes pending admission.",
+            "pattern": "^(0|[1-9][0-9]*)$",
             "type": "string"
           }
         },
@@ -1303,7 +1303,21 @@
                 }
               }
             },
-            "description": "Exact verified raw artifact bytes for the requested role."
+            "description": "Exact verified raw artifact bytes for the requested role.",
+            "headers": {
+              "X-Hiram-Receipt-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              },
+              "X-Hiram-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1525,7 +1539,7 @@
             }
           },
           {
-            "description": "Last seen positive decimal snapshot revision for reconnect resynchronization.",
+            "description": "Last seen decimal snapshot revision for reconnect resynchronization.",
             "in": "header",
             "name": "Last-Event-ID",
             "required": false,
@@ -1657,7 +1671,15 @@
                 }
               }
             },
-            "description": "Exact verified UTF-8 receipt JSON bytes."
+            "description": "Exact verified UTF-8 receipt JSON bytes.",
+            "headers": {
+              "X-Hiram-Receipt-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              }
+            }
           },
           "400": {
             "content": {

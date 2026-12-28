@@ -31,7 +31,11 @@ check:
 check-cam: build-cam
 	cargo test --frozen -p hiram-cam
 
-.PHONY: check-reports check-live
+.PHONY: check-reports check-live check-sdk-live
+check-sdk-live:
+	cargo build --frozen -p hiram
+	python3 -B sdk/test_live.py "$${CARGO_TARGET_DIR:-target}/debug/hiram"
+
 check-reports:
 	python3 -B benchmarks/report.py --check
 check-live: build-cam

@@ -8,7 +8,8 @@ use hiram_wire::{
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ impl Default for HttpServerOptions {
 
 pub struct ServerHandle {
     addr: SocketAddr,
-    stop: Arc<AtomicBool>,
+    stop: UnixStream,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -51,9 +52,8 @@ impl ServerHandle {
     }
 
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
         if let Some(h) = self.accept_thread.take() {
+            let _ = self.stop.shutdown(std::net::Shutdown::Write);
             let _ = h.join();
         }
     }
@@ -78,9 +78,8 @@ pub fn start_server(
     let listener = TcpListener::bind(opts.listen_addr)?;
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_accept = stop.clone();
+    // Wake on requests or shutdown, even when the accept backlog is full.
+    let (stop, stop_accept) = UnixStream::pair()?;
 
     let openapi_31: Arc<Vec<u8>> = Arc::new(emit_openapi_json(OpenApiDialect::V31).into_bytes());
     let openapi_32: Arc<Vec<u8>> = Arc::new(emit_openapi_json(OpenApiDialect::V32).into_bytes());
@@ -106,18 +105,36 @@ pub fn start_server(
     }
 
     let accept_thread = thread::spawn(move || {
-        while !stop_accept.load(Ordering::Acquire) {
+        let mut fds = [listener.as_raw_fd(), stop_accept.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        loop {
+            // SAFETY: both socket owners stay live and fds is a writable array of pollfd.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if fds[1].revents != 0 || fds[0].revents & libc::POLLIN == 0 {
+                break;
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if stop_accept.load(Ordering::Acquire) {
-                        break;
-                    }
                     let _ = tx.try_send(stream);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -779,7 +796,7 @@ fn handle_sse(
     poll_interval: Duration,
     max_duration: Duration,
 ) {
-    let mut cursor: u64 = last_event_id.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let prior = last_event_id.and_then(|s| s.parse::<u64>().ok());
     let initial = match service.lookup_operation(principal, key) {
         Ok(op) => op,
         Err(e) => {
@@ -793,18 +810,18 @@ fn handle_sse(
         return;
     }
 
-    let emit = |stream: &mut TcpStream, op: &hiram_wire::AsyncOperationResponse| -> io::Result<()> {
-        let id = op.revision.max(1);
-        let data = serde_json::to_string(op).unwrap_or_else(|_| "{}".into());
-        write!(stream, "id: {id}\nevent: snapshot\ndata: {data}\n\n")?;
-        stream.flush()
-    };
+    let emit =
+        |stream: &mut TcpStream, op: &hiram_wire::AsyncOperationResponse| -> io::Result<()> {
+            let id = op.revision;
+            let data = serde_json::to_string(op).unwrap_or_else(|_| "{}".into());
+            write!(stream, "id: {id}\nevent: snapshot\ndata: {data}\n\n")?;
+            stream.flush()
+        };
 
-    if initial.revision != cursor || cursor == 0 {
-        if emit(stream, &initial).is_err() {
-            return;
-        }
-        cursor = initial.revision.max(1);
+    // Revision zero represents the durable reservation, before worker admission.
+    let mut cursor = initial.revision;
+    if prior != Some(cursor) && emit(stream, &initial).is_err() {
+        return;
     }
     if matches!(initial.status.as_str(), "succeeded" | "failed" | "cancelled") {
         return;

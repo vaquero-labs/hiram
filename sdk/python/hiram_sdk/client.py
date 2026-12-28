@@ -4,7 +4,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from .transport import HttpTransport, parse_sse_events, verify_bytes
-from .types import OperationEvent
+from .types import HiramApiError, OperationEvent
 
 
 class HiramClient:
@@ -132,7 +132,9 @@ class HiramClient:
 
     def get_receipt(self, key: str, expected_sha256: Optional[str] = None) -> bytes:
         _, hdrs, raw = self._http.request("GET", f"/v1/async/operations/{key}/receipt")
-        verify_bytes(raw, expected_sha256 or hdrs.get("x-hiram-receipt-sha256"))
+        actual = verify_bytes(raw, expected_sha256)
+        if hdrs.get("x-hiram-receipt-sha256") != actual:
+            raise HiramApiError(200, "digest_mismatch", "missing or incorrect receipt digest header")
         return raw
 
     def get_artifact(self, key: str, role: str) -> Tuple[bytes, str]:
@@ -140,6 +142,8 @@ class HiramClient:
         desc = next((a for a in receipt.get("artifacts", []) if a["role"] == role), None)
         if desc is None:
             raise ValueError(f"role `{role}` missing from verified receipt")
+        if not desc.get("sha256") or type(desc.get("bytes")) is not int or desc["bytes"] <= 0:
+            raise HiramApiError(200, "bad_receipt", "incomplete artifact descriptor")
         _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/artifacts/{role}")
         digest = verify_bytes(raw, desc["sha256"], int(desc["bytes"]))
         return raw, digest

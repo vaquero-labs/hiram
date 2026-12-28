@@ -1,5 +1,5 @@
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-import { HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
 import type {
   ArtifactDescriptor,
   AsyncOperationResponse,
@@ -123,7 +123,10 @@ export class HiramClient {
 
   async getReceipt(key: string, expectedSha256?: string): Promise<Uint8Array> {
     const res = await this.tx.request("GET", `/v1/async/operations/${key}/receipt`);
-    verifyBytes(res.bytes, expectedSha256 ?? res.headers.get("x-hiram-receipt-sha256"));
+    const actual = verifyBytes(res.bytes, expectedSha256);
+    if (res.headers.get("x-hiram-receipt-sha256") !== actual) {
+      throw new HiramApiError(200, "digest_mismatch", "missing or incorrect receipt digest header");
+    }
     return res.bytes;
   }
 
@@ -132,6 +135,9 @@ export class HiramClient {
     const receipt = decodeJson<{ artifacts: ArtifactDescriptor[] }>(receiptBytes);
     const desc = receipt.artifacts.find((a) => a.role === role);
     if (!desc) throw new Error(`role ${role} missing from verified receipt`);
+    if (!desc.sha256 || !Number.isSafeInteger(desc.bytes) || desc.bytes <= 0) {
+      throw new HiramApiError(200, "bad_receipt", "incomplete artifact descriptor");
+    }
     const res = await this.tx.request("GET", `/v1/async/operations/${key}/artifacts/${role}`);
     const sha256 = verifyBytes(res.bytes, desc.sha256, desc.bytes);
     return { bytes: res.bytes, sha256 };

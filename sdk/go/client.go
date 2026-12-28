@@ -136,12 +136,12 @@ func (c *Client) GetReceipt(key, expectedSHA string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	want := expectedSHA
-	if want == "" {
-		want = hdrs.Get("X-Hiram-Receipt-Sha256")
-	}
-	if _, err := VerifyBytes(raw, want, 0); err != nil {
+	actual, err := VerifyBytes(raw, expectedSHA, 0)
+	if err != nil {
 		return nil, err
+	}
+	if hdrs.Get("X-Hiram-Receipt-Sha256") != actual {
+		return nil, &APIError{Status: 200, Code: "digest_mismatch", Message: "missing or incorrect receipt digest header"}
 	}
 	return raw, nil
 }
@@ -166,6 +166,9 @@ func (c *Client) GetArtifact(key, role string) ([]byte, string, error) {
 	}
 	if target == nil {
 		return nil, "", fmt.Errorf("role %q missing from receipt", role)
+	}
+	if target.SHA256 == "" || target.Bytes <= 0 {
+		return nil, "", &APIError{Status: 200, Code: "bad_receipt", Message: "incomplete artifact descriptor"}
 	}
 	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/artifacts/"+role, nil, nil)
 	if err != nil {

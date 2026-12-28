@@ -6,6 +6,8 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=native");
+    println!("cargo:rerun-if-env-changed=HIRAM_OCCT_STRICT_FP");
+    println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

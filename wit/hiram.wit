@@ -123,8 +123,8 @@ interface types {
     record capabilities {
         api-version: string,
         principal: string,
-        open-api-31-url: string,
-        open-api-32-url: string,
+        open-api-v31-url: string,
+        open-api-v32-url: string,
         profiles: list<profile-capability>,
         operations: list<advertised-operation>,
         unavailable-operations: list<unavailable-operation>,
@@ -280,6 +280,9 @@ interface jobs {
         /// `operations.events` (`GET /v1/async/operations/{key}/events`) — read-only SSE observer.
         watch-events: func(last-event-id: option<string>) -> result<event-stream, api-error>;
     }
+
+    /// The host supplies the configured endpoint and the caller's scoped credentials.
+    connect: func() -> result<client, api-error>;
 
     /// Host-mediated authenticated Hiram client. Dropping never cancels or ACKs jobs.
     resource client {

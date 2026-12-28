@@ -341,9 +341,7 @@ impl GatewayClient {
             return Err(format!("HTTP {}: {}", resp.status, String::from_utf8_lossy(&resp.body)));
         }
         let actual = sha256_hex(&resp.body);
-        if let Some(hdr) = resp.header("x-hiram-receipt-sha256")
-            && hdr != actual
-        {
+        if resp.header("x-hiram-receipt-sha256") != Some(actual.as_str()) {
             return Err("receipt digest mismatch against response header".into());
         }
         if let Some(exp) = expected_sha256

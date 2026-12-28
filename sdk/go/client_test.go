@@ -40,7 +40,7 @@ func TestCatalogAndByteVerification(t *testing.T) {
 func TestLiveReplayIfConfigured(t *testing.T) {
 	url := os.Getenv("HIRAM_TEST_API_URL")
 	if url == "" {
-		return
+		t.Skip("HIRAM_TEST_API_URL is unset")
 	}
 	client := NewClient(url, os.Getenv("HIRAM_TEST_API_TOKEN"))
 	key := os.Getenv("HIRAM_TEST_KEY")
@@ -56,6 +56,10 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	receipt, err := client.GetReceipt(key, expectedReceipt)
 	if err != nil || SHA256Hex(receipt) != expectedReceipt {
 		t.Fatalf("receipt mismatch: %v", err)
+	}
+	_, err = client.GetReceipt(key, SHA256Hex([]byte("wrong receipt")))
+	if apiErr, ok := err.(*APIError); !ok || apiErr.Code != "digest_mismatch" {
+		t.Fatalf("wrong digest was not rejected: %v", err)
 	}
 	metricsBytes, _, err := client.GetArtifact(key, "metrics")
 	if err != nil {

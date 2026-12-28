@@ -1,8 +1,8 @@
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 export const API_VERSION = "0.0.2-beta" as const;
-export const OPENAPI_31_SHA256 = "61f7a54060ae1a89d7222819bfc986793f5c705fe21959271c517d7eaa06a42d" as const;
-export const OPENAPI_32_SHA256 = "bb480c0141c1e4b16d765e8fdd584cfc14c8b0b89ae771c2c529025e46a0005d" as const;
-export const CATALOG_SHA256 = "bd50ac4806afacd978d6c441c58d87a03c0f241ce152c14f5ef3b895023e08e4" as const;
+export const OPENAPI_31_SHA256 = "9cdbca0e795430c1bf5a64815c8951cf47c6132da9dd94320637b14184f7dfad" as const;
+export const OPENAPI_32_SHA256 = "e9c5dfb82fd8aac9a0e2c436fae263ffbaf565002d4037c751aad3dcf4863969" as const;
+export const CATALOG_SHA256 = "26bc97ff984e89de4124184e893fd0ba3d4e00f336c36da01bdf2dadf5b5b506" as const;
 
 export interface CatalogOperation {
   readonly id: string;

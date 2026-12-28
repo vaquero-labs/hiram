@@ -84,7 +84,9 @@ For a standalone build, run `make build` in a checkout and copy only `target/rel
 | `make install` | Install OrcaSlicer for FDM tests. Use `IMAGE=/absolute/path/to/image` for a local copy. |
 | `make setup-cam` | Build the native CAM worker and print its pins. |
 | `make check-cam` | Check STEP geometry, repeated occurrences, the verifier and recovery. |
-| `make check` | Test the installer, Rust workspace and Go gateway. Requires Go 1.24+. |
+| `make check` | Test the installer, Rust workspace, ABI and Go gateway. Use Go 1.24+, Python 3 and Node 24+ for the client tests. |
+| `make check-sdk-live` | Regenerate and compare both API descriptions and all four SDKs, replay a real STEP receipt across a restart and check two NC verdicts. Uses isolated local workers. |
+| `make build-slim` | Build `target/slim/release/hiram` without an embedded slicer image. |
 | `make check-verify` | Test the Rust verifier without building OCCT or Orca. |
 | `make check-reports` | Check saved benchmark reports with Python. |
 | `make bench` | Run all three workloads with both workers. Save [JSON and SVG results](benchmarks/README.md#reproduce) in `benchmarks/`. |
@@ -116,6 +118,8 @@ Timing starts at upload and ends when the client acknowledges the verified resul
 
 All three profiles use the [v1 job protocol](spec/v1/README.md) over standard input and output or a Unix socket. Send a job to the worker that supports its type. Use its key to retrieve the result after a restart.
 
-Hiram does not export a C ABI. See the [v1 API and tested C example](https://hiram.sh/docs/abi). A C application can use the [message format](workers/orca/spec/v1/README.md) to communicate with any profile. The executable also recognizes the legacy command names `hiram-orca` and `hiram-cam`.
+**Source checkout.** Run `hiram serve` with `HIRAM_API_TOKEN` set to start the REST gateway on loopback. Start the required workers separately under the same `HIRAM_HOME`. Check `GET /v1/capabilities` with a bearer token for available profiles. The [OpenAPI 3.1 document](openapi/openapi-3.1.json) describes request and response operations. The [3.2 document](openapi/openapi-3.2.json) also describes event streams. File conversion currently exports a GLB preview from an approved STEP analysis.
+
+Build the out-of-process client with `cargo build --frozen -p hiram-abi` and include [hiram.h](sdk/c/hiram.h). The client talks to a gateway or a worker. The [published beta protocol and C example](https://hiram.sh/docs/abi) remain available for direct worker integration. The executable also recognizes the legacy names `hiram-orca` and `hiram-cam`.
 
 [AGPL-3.0-only](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt) · [OrcaWorker import](https://github.com/vaquero-labs/hiram/tree/c0d3c4d1efd1094d9c786a50187ad404262bf62c67b3fc607043f5a2a54e5642/workers/orca)

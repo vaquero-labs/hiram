@@ -258,6 +258,43 @@ fn default_principals() -> Vec<PrincipalPolicy> {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn standalone_schemas_resolve_locally_and_only_include_reachable_definitions() {
+    fn visit(root: &Value, node: &Value, seen: &mut BTreeSet<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    let name = reference.strip_prefix("#/$defs/").expect("local reference");
+                    if seen.insert(name.to_string()) {
+                        let target = root.pointer(&reference[1..]).expect("unresolved reference");
+                        visit(root, target, seen);
+                    }
+                }
+                for (k, v) in map {
+                    if k != "$defs" {
+                        visit(root, v, seen);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit(root, item, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, doc) in hiram_gateway::schema::emit_standalone_schemas() {
+        let mut seen = BTreeSet::new();
+        visit(&doc, &doc, &mut seen);
+        let count = doc
+            .get("$defs")
+            .and_then(Value::as_object)
+            .map_or(0, |defs| defs.len());
+        assert_eq!(count, seen.len(), "unreachable definitions in {name}");
+    }
+}
+
+#[test]
 fn schema_offline_regeneration_is_byte_identical_and_matches_committed_tree() {
     let v31 = emit_openapi(OpenApiDialect::V31);
     let v32 = emit_openapi(OpenApiDialect::V32);
@@ -281,7 +318,7 @@ fn schema_offline_regeneration_is_byte_identical_and_matches_committed_tree() {
         let b1 = fs::read(dir1.join(rel)).unwrap();
         let b2 = fs::read(dir2.join(rel)).unwrap();
         assert_eq!(b1, b2, "non-deterministic regeneration in {rel}");
-        let committed = fs::read(root.join(rel)).expect(&format!("missing committed {rel}"));
+        let committed = fs::read(root.join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
         assert_eq!(b1, committed, "committed drift detected in {rel}");
     }
     let _ = fs::remove_dir_all(dir1);
@@ -378,6 +415,107 @@ fn route_concurrent_volume_vs_area_race_yields_one_winner_and_409_conflict() {
 }
 
 #[test]
+fn existing_routes_enforce_current_scopes_and_preserve_the_latest_observation() {
+    let dir = temp_dir("observations");
+    let path = dir.join("router.db");
+    let mock = Arc::new(MockTransport::default());
+    let cam = make_cam_mock("cam-auth");
+    mock.register("mock://cam", cam.clone());
+    let svc = GatewayService::new(
+        RouteStore::open(&path).unwrap(),
+        mock,
+        GatewayConfig {
+            principals: default_principals(),
+            profile_endpoints: BTreeMap::from([("cam".into(), "mock://cam".into())]),
+            recovery_endpoints: BTreeMap::new(),
+        },
+    );
+    let alice = default_principals()[0].clone();
+    let key = "recorded";
+    let op = svc
+        .submit_file_volume(
+            &alice,
+            Some(key),
+            ftc09_step_bytes(),
+            "step",
+            Some("mm3"),
+            None,
+            Default::default(),
+        )
+        .unwrap()
+        .operation;
+    let hash = op.receipt_sha256.unwrap();
+    let mut revoked = alice.clone();
+    revoked.allowed_profiles.clear();
+    assert_eq!(svc.lookup_operation(&revoked, key).unwrap_err().status, 403);
+    assert_eq!(svc.cancel_operation(&revoked, key).unwrap_err().status, 403);
+    assert_eq!(svc.get_receipt(&revoked, key).unwrap_err().status, 403);
+    assert_eq!(
+        svc.get_artifact(&revoked, key, "metrics")
+            .unwrap_err()
+            .status,
+        403
+    );
+    assert_eq!(
+        svc.ack_operation(&revoked, key, &hash).unwrap_err().status,
+        403
+    );
+
+    // Both the convenience projection and raw download must reject changed bytes.
+    let replace_metrics = |data| {
+        cam.lock()
+            .unwrap()
+            .jobs
+            .get_mut(&op.worker_key)
+            .unwrap()
+            .artifacts
+            .insert("metrics".into(), data)
+            .unwrap()
+    };
+    let saved = replace_metrics(b"{}".to_vec());
+    assert_eq!(
+        svc.lookup_operation(&alice, key).unwrap_err().code,
+        "digest_mismatch"
+    );
+    assert_eq!(
+        svc.get_artifact(&alice, key, "metrics").unwrap_err().code,
+        "digest_mismatch"
+    );
+    replace_metrics(saved);
+
+    // A separate gateway connection receives an earlier poll after the ACK.
+    let store = RouteStore::open(&path).unwrap();
+    let read = || store.get_for_principal(&alice.name, key).unwrap();
+    let before = read();
+    let old: Value = serde_json::from_str(before.last_snapshot_json.as_ref().unwrap()).unwrap();
+    svc.ack_operation(&alice, key, &hash).unwrap();
+    let latest = read();
+    assert!(latest.last_revision > before.last_revision);
+    assert!(matches!(
+        store.record_observation(&before, &old),
+        Err(RouteError::StaleObservation)
+    ));
+    assert_eq!(read().last_snapshot_json, latest.last_snapshot_json);
+
+    let mut changed: Value =
+        serde_json::from_str(latest.last_snapshot_json.as_ref().unwrap()).unwrap();
+    changed["jobId"] = json!("replacement");
+    assert!(matches!(
+        store.record_observation(&before, &changed),
+        Err(RouteError::IntegrityHold(_))
+    ));
+    assert_eq!(
+        svc.lookup_operation(&alice, key).unwrap_err().code,
+        "integrity_hold"
+    );
+    assert!(matches!(
+        store.record_observation(&before, &old),
+        Err(RouteError::IntegrityHold(_))
+    ));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn route_retains_original_authority_across_rotation_and_enforces_integrity_hold() {
     let dir = temp_dir("rotation-hold");
     let db_path = dir.join("router.db");
@@ -464,6 +602,25 @@ fn route_retains_original_authority_across_rotation_and_enforces_integrity_hold(
     let pending = svc.lookup_operation(&alice, "pending-only").unwrap();
     assert_eq!(pending.status, "pending_admission");
     assert!(pending.worker_state.is_none());
+    let mut server = start_server(
+        svc.clone(),
+        HttpServerOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            sse_max_duration: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = GatewayClient::new(server.base_url(), &alice.token).unwrap();
+    let events = "/v1/async/operations/pending-only/events";
+    let first = client.request("GET", events, &[], None, &[]).unwrap();
+    assert!(first.body.starts_with(b"id: 0\n"));
+    let resumed = client
+        .request("GET", events, &[("Last-Event-ID", "0")], None, &[])
+        .unwrap();
+    assert_eq!(resumed.status, 200);
+    assert!(resumed.body.is_empty());
+    server.shutdown();
 
     // Duplicate reservation with different operation directly on RouteStore returns Conflict.
     let mut diff_op = pending_req.clone();
@@ -714,7 +871,16 @@ fn http_dropped_reply_restart_recovery_cross_principal_denial_convert_reuse_and_
 
     // Rust SDK (`hiram-client`) live replay
     let rust_status = Command::new("cargo")
-        .args(["test", "--frozen", "-p", "hiram-client", "--test", "sdk_test"])
+        .args([
+            "test",
+            "--frozen",
+            "-p",
+            "hiram-client",
+            "--test",
+            "sdk_test",
+            "--",
+            "--include-ignored",
+        ])
         .current_dir(repo_root())
         .env("HIRAM_TEST_API_URL", &base_url)
         .env("HIRAM_TEST_API_TOKEN", token)
@@ -1131,7 +1297,7 @@ fn lost_observation_trips_sticky_integrity_hold_on_cancel_receipt_and_ack() {
     assert_eq!(err_cancel.status, 409);
     assert_eq!(err_cancel.code, "integrity_hold");
     assert!(
-        cam.lock().unwrap().jobs.get(&c_op.worker_key).is_none(),
+        !cam.lock().unwrap().jobs.contains_key(&c_op.worker_key),
         "cancel must NOT fabricate a pre-admission tombstone when an observed key vanished"
     );
     assert_eq!(svc.lookup_operation(&alice, "vanish-cancel").unwrap_err().code, "integrity_hold");

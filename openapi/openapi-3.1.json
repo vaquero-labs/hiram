@@ -1276,7 +1276,21 @@
                 }
               }
             },
-            "description": "Exact verified raw artifact bytes for the requested role."
+            "description": "Exact verified raw artifact bytes for the requested role.",
+            "headers": {
+              "X-Hiram-Receipt-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              },
+              "X-Hiram-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1507,7 +1521,15 @@
                 }
               }
             },
-            "description": "Exact verified UTF-8 receipt JSON bytes."
+            "description": "Exact verified UTF-8 receipt JSON bytes.",
+            "headers": {
+              "X-Hiram-Receipt-Sha256": {
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Sha256Hex"
+                }
+              }
+            }
           },
           "400": {
             "content": {

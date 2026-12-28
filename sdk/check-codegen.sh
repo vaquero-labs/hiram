@@ -2,6 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
 TMP1=$(mktemp -d)
 TMP2=$(mktemp -d)
 trap 'rm -rf "$TMP1" "$TMP2"' EXIT
@@ -19,11 +20,15 @@ diff -ru "$TMP1/sdk" "$TMP2/sdk"
 echo "[4/5] Verifying zero drift against committed openapi/ and sdk/ trees..."
 diff -ru "$TMP1/openapi" "$ROOT/openapi"
 for lang in rust python go ts; do
-  diff -ru "$TMP1/sdk/$lang" "$ROOT/sdk/$lang"
+  diff -ru -x __pycache__ "$TMP1/sdk/$lang" "$ROOT/sdk/$lang"
 done
 
-echo "[5/5] Testing all 4 generated SDKs offline..."
-cargo test --frozen -p hiram-client
+echo "[5/5] Testing all 4 generated SDKs..."
+if [ -n "${HIRAM_TEST_API_URL:-}" ]; then
+  cargo test --frozen -p hiram-client -- --include-ignored
+else
+  cargo test --frozen -p hiram-client
+fi
 PYTHONPATH="$ROOT/sdk/python" python3 -B -m unittest discover -s "$ROOT/sdk/python/tests"
 go -C "$ROOT/sdk/go" test -count=1 ./...
 node --test "$ROOT/sdk/ts/test/client.test.mts"

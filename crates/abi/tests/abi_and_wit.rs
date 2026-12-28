@@ -95,6 +95,9 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         "resource receipt {",
         "resource operation {",
         "resource client {",
+        "connect: func() -> result<client, api-error>;",
+        "open-api-v31-url: string,",
+        "open-api-v32-url: string,",
         "world hiram-client {",
         "import types;",
         "import streams;",
@@ -179,12 +182,16 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
 // 2. Link-map inspection: ZERO OCCT, Orca, SQLite, or libarchive in libhiram_client
 // ---------------------------------------------------------------------------
 
-#[test]
-fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
-    let root = repo_root();
+fn build_client(root: &Path) -> PathBuf {
     let build = Command::new("cargo")
-        .args(["build", "--frozen", "-p", "hiram-abi"])
-        .current_dir(&root)
+        .args([
+            "build",
+            "--frozen",
+            "-p",
+            "hiram-abi",
+            "--message-format=json",
+        ])
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(
@@ -193,7 +200,25 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
         String::from_utf8_lossy(&build.stderr)
     );
 
-    let target_debug = root.join("target/debug");
+    // Cargo may use a custom target directory or a target triple subdirectory.
+    for line in String::from_utf8(build.stdout).unwrap().lines() {
+        let msg: Value = serde_json::from_str(line).unwrap();
+        if msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "hiram_client" {
+            for file in msg["filenames"].as_array().unwrap() {
+                let path = Path::new(file.as_str().unwrap());
+                if path.ends_with("libhiram_client.a") {
+                    return path.parent().unwrap().to_owned();
+                }
+            }
+        }
+    }
+    panic!("Cargo emitted no Hiram client archive");
+}
+
+#[test]
+fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
+    let root = repo_root();
+    let target_debug = build_client(&root);
     let static_lib = target_debug.join("libhiram_client.a");
     let shared_lib = if cfg!(target_os = "macos") {
         target_debug.join("libhiram_client.dylib")
@@ -346,12 +371,7 @@ fn make_abi_cam_mock(authority: &str) -> Arc<Mutex<MockWorkerState>> {
 #[test]
 fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
     let root = repo_root();
-    let build = Command::new("cargo")
-        .args(["build", "--frozen", "-p", "hiram-abi"])
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let target_debug = build_client(&root);
 
     let dir = temp_dir("c99-e2e");
     let mock = Arc::new(MockTransport::default());
@@ -382,7 +402,6 @@ fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
     .unwrap();
 
     let include_dir = root.join("sdk/c");
-    let target_debug = root.join("target/debug");
     let step_fixture = root.join("workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp");
 
     // Start a real v1 Unix socket worker via `hiram_runtime::service::serve` to test `hiram_client_new_uds` too!

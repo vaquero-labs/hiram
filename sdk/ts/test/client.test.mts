@@ -32,9 +32,9 @@ test("catalog metadata and byte verification", () => {
   assert.equal(events[0].event, "snapshot");
 });
 
-test("live gateway replay if configured", async () => {
+test("live gateway replay if configured", async (t) => {
   const url = process.env["HIRAM_TEST_API_URL"];
-  if (!url) return;
+  if (!url) return t.skip("HIRAM_TEST_API_URL is unset");
   const client = new HiramClient(url, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
   const key = process.env["HIRAM_TEST_KEY"] ?? "";
   const expectedReceipt = process.env["HIRAM_TEST_RECEIPT_SHA256"] ?? "";
@@ -44,6 +44,7 @@ test("live gateway replay if configured", async () => {
   assert.equal(op.receiptSha256, expectedReceipt);
   const receipt = await client.getReceipt(key, expectedReceipt);
   assert.equal(sha256Hex(receipt), expectedReceipt);
+  await assert.rejects(client.getReceipt(key, "0".repeat(64)), { code: "digest_mismatch" });
   const { bytes } = await client.getArtifact(key, "metrics");
   const metrics = JSON.parse(new TextDecoder().decode(bytes)) as {
     volumeMm3: number;

@@ -2369,7 +2369,7 @@ impl DexelStock {
                 }
                 // Fast Z-skip when cylinder bottom stays strictly above cell's possible top.
                 let z_gap = (min_z + z_off_lo) - z_hi;
-                if z_gap > 0.0 && z_gap > 1e-9 {
+                if z_gap > 1e-9 {
                     min_clr_lo = min_clr_lo.min(z_gap);
                     min_clr_hi = min_clr_hi.min(z_gap);
                     continue;
@@ -2463,7 +2463,7 @@ impl DexelStock {
                     continue;
                 }
                 let z_gap = (min_z + z_off_lo) - z_hi;
-                if z_gap > 0.0 && z_gap > 1e-9 {
+                if z_gap > 1e-9 {
                     min_clr_lo = min_clr_lo.min(z_gap);
                     min_clr_hi = min_clr_hi.min(z_gap);
                     continue;
@@ -2518,8 +2518,9 @@ impl DexelStock {
         flute_length_mm: f64,
     ) {
         let half_diag = 0.5 * std::f64::consts::SQRT_2 * self.pitch_mm;
-        let z_min = start_mm[2].min(end_mm[2]).max(self.bounds_mm.min[2]);
-        let z_max = start_mm[2].max(end_mm[2]).max(self.bounds_mm.min[2]);
+        let tip_min = start_mm[2].min(end_mm[2]);
+        let z_min = tip_min.max(self.bounds_mm.min[2]);
+        let z_max = start_mm[2].max(end_mm[2]);
         let (min_x, max_x, min_y, max_y) = if let Some(a) = arc {
             let ex = arc_machine_axis_bounds(a, start_mm, end_mm, &IDENTITY_4X4, 0);
             let ey = arc_machine_axis_bounds(a, start_mm, end_mm, &IDENTITY_4X4, 1);
@@ -2589,16 +2590,16 @@ impl DexelStock {
                             best_z = pair[0][2] + t * (pair[1][2] - pair[0][2]);
                         }
                     }
-                    (best_d2.sqrt(), (best_z + arc_z_step_guard).clamp(self.bounds_mm.min[2], z_max))
+                    (best_d2.sqrt(), best_z)
                 } else if vv > 0.0 {
                     let t = (((xc - start_mm[0]) * vx + (yc - start_mm[1]) * vy) / vv).clamp(0.0, 1.0);
                     let dx = xc - (start_mm[0] + t * vx);
                     let dy = yc - (start_mm[1] + t * vy);
-                    let z_t = (start_mm[2] + t * (end_mm[2] - start_mm[2])).max(self.bounds_mm.min[2]);
+                    let z_t = start_mm[2] + t * (end_mm[2] - start_mm[2]);
                     (dx.hypot(dy), z_t)
                 } else {
                     // Pure vertical plunge/retract: disk reaches z_min across its entire footprint.
-                    ((xc - start_mm[0]).hypot(yc - start_mm[1]), z_min)
+                    ((xc - start_mm[0]).hypot(yc - start_mm[1]), tip_min)
                 };
 
                 let idx = iy * self.nx + ix;
@@ -2607,17 +2608,19 @@ impl DexelStock {
                     self.z_top_lo[idx] = self.z_top_lo[idx].min(z_min);
                 }
                 // Definite cut C_lo: entire cell lies strictly inside swept flute disk AND
-                // flute top at `z_at_closest` reaches existing stock top (no uncut overhang).
+                // even the lowest plausible flute top reaches the existing stock top.
+                // Clamping the tip to the floor before this test invents cutting reach.
                 if d_center + half_diag + arc_chord_err <= radius
-                    && self.z_top_hi[idx] <= z_at_closest + flute_length_mm
+                    && self.z_top_hi[idx] <= z_at_closest - arc_z_step_guard + flute_length_mm
                 {
-                    self.z_top_hi[idx] = self.z_top_hi[idx].min(z_at_closest);
+                    let cut = (z_at_closest + arc_z_step_guard).max(self.bounds_mm.min[2]);
+                    self.z_top_hi[idx] = self.z_top_hi[idx].min(cut);
                 }
                 // Also apply exact endpoint disk cuts (handles steep ramps landing on floor).
                 for ep in [start_mm, end_mm] {
                     let d_ep = (xc - ep[0]).hypot(yc - ep[1]);
                     let z_ep = ep[2].max(self.bounds_mm.min[2]);
-                    if d_ep + half_diag <= radius && self.z_top_hi[idx] <= z_ep + flute_length_mm {
+                    if d_ep + half_diag <= radius && self.z_top_hi[idx] <= ep[2] + flute_length_mm {
                         self.z_top_hi[idx] = self.z_top_hi[idx].min(z_ep);
                     }
                 }
