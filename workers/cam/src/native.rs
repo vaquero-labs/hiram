@@ -17,6 +17,12 @@ use std::path::Path;
 unsafe extern "C" {
     fn hiram_step() -> i32;
     fn hiram_step_v2(input_path: *const c_char, output_path: *const c_char) -> i32;
+    fn hiram_step_v2_mesh(
+        input_path: *const c_char,
+        output_path: *const c_char,
+        lin_deflection: f64,
+        ang_deflection: f64,
+    ) -> i32;
     fn hiram_step_compiler_flags() -> *const c_char;
     fn hiram_step_occt_flags() -> *const c_char;
 }
@@ -2652,6 +2658,336 @@ pub fn analyze_v2_bytes(step_bytes: &[u8]) -> Result<AnalysisV2> {
         return Err("analysis_failed");
     }
     decode_v2_stream(&out_path, hash)
+}
+
+#[allow(dead_code)]
+pub struct MeshV2Artifacts {
+    pub glb: Vec<u8>,
+    pub face_map: Vec<u8>,
+    pub stl: Vec<u8>,
+    pub stl_triangles: u32,
+    pub watertight: bool,
+    pub signed_volume_mm3: f64,
+}
+
+#[allow(dead_code)]
+fn quantize_mm_10nm(p: [f64; 3]) -> [i64; 3] {
+    [(p[0] * 1e5).round() as i64, (p[1] * 1e5).round() as i64, (p[2] * 1e5).round() as i64]
+}
+
+#[allow(dead_code)]
+fn f32_canonical(v: f64) -> Result<f32> {
+    let f = v as f32;
+    if !f.is_finite() {
+        return Err("invalid_output");
+    }
+    Ok(if f == 0.0 { 0.0 } else { f })
+}
+
+/// Tessellate a closed STEP solid via XDE (`hiram_step_v2_mesh`) at certified chordal
+/// deflection `<= eps_chord_mm` and emit deterministic GLB, `face_map.json`, and
+/// binary little-endian STL (in mm) with watertightness & signed-volume verification.
+#[allow(dead_code)]
+pub fn analyze_v2_mesh_bytes(
+    step_bytes: &[u8],
+    eps_chord_mm: f64,
+    ang_deflection: f64,
+) -> Result<MeshV2Artifacts> {
+    if step_bytes.is_empty() || step_bytes.len() > INPUT {
+        return Err("bad_request");
+    }
+    if !eps_chord_mm.is_finite() || eps_chord_mm <= 0.0 || eps_chord_mm > 0.005 {
+        return Err("bad_policy");
+    }
+    let step_hash = sha256(step_bytes);
+    let scratch = hiram_runtime::platform::Scratch::new(&std::env::temp_dir())?;
+    let in_path = scratch.path().join("input.step");
+    let out_path = scratch.path().join("mesh_v2");
+    File::create_new(&in_path)
+        .and_then(|mut f| f.write_all(step_bytes))
+        .map_err(|_| "storage_pressure")?;
+    let in_c = CString::new(in_path.to_str().ok_or("bad_request")?).map_err(|_| "bad_request")?;
+    let out_c = CString::new(out_path.to_str().ok_or("bad_request")?).map_err(|_| "bad_request")?;
+    // SAFETY: valid null-terminated C paths inside private scratch; no C++ objects cross ABI.
+    let rc = unsafe { hiram_step_v2_mesh(in_c.as_ptr(), out_c.as_ptr(), eps_chord_mm, ang_deflection) };
+    if rc == 3 {
+        return Err("invalid_geometry");
+    }
+    if rc != 0 {
+        return Err("analysis_failed");
+    }
+
+    let mut g = Geometry(BufReader::new(File::open(&out_path).map_err(|_| "invalid_output")?));
+    if &g.bytes::<4>()? != b"HGM3" || g.word()? != 1 {
+        return Err("invalid_output");
+    }
+    let occ_n = g.word()? as usize;
+    if occ_n == 0 || occ_n > 10_000 {
+        return Err("invalid_output");
+    }
+
+    let mut mesh = Mesh::default();
+    let mut faces_json = Vec::new();
+    let mut stl_tris: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
+    let mut edge_balance: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+    let mut vol6 = 0.0f64;
+    let mut next_face_id = 0usize;
+
+    for _ in 0..occ_n {
+        let occ_id = g.word()?;
+        let face_n = g.word()? as usize;
+        if face_n > 250_000 {
+            return Err("invalid_output");
+        }
+        for _ in 0..face_n {
+            let base = (mesh.points.len() / 12) as u32;
+            let node_n = g.word()? as usize;
+            if node_n == 0 || node_n > 2_000_000 {
+                return Err("invalid_output");
+            }
+            let mut nodes = Vec::with_capacity(node_n);
+            for _ in 0..node_n {
+                let x = g.canonical_number()?;
+                let y = g.canonical_number()?;
+                let z = g.canonical_number()?;
+                nodes.push([x, y, z]);
+                for v in [x, z, -y] {
+                    let p = f32_canonical(v / 1000.0)?;
+                    mesh.points.extend(p.to_le_bytes());
+                }
+            }
+            let tri_n = g.word()? as usize;
+            if tri_n == 0 || stl_tris.len().saturating_add(tri_n) > 2_000_000 {
+                return Err("resource_limit");
+            }
+            let first = mesh.indices.len() / 12;
+            let mut kept_tris = 0u32;
+            for _ in 0..tri_n {
+                let i0 = g.word()?;
+                let i1 = g.word()?;
+                let i2 = g.word()?;
+                if (i0 as usize) >= node_n || (i1 as usize) >= node_n || (i2 as usize) >= node_n {
+                    return Err("invalid_output");
+                }
+                mesh.indices.extend((base + i0).to_le_bytes());
+                mesh.indices.extend((base + i1).to_le_bytes());
+                mesh.indices.extend((base + i2).to_le_bytes());
+                kept_tris += 1;
+
+                let p0 = nodes[i0 as usize];
+                let p1 = nodes[i1 as usize];
+                let p2 = nodes[i2 as usize];
+                let cr = cross3(sub3(p1, p0), sub3(p2, p0));
+                vol6 += dot3(p0, cr);
+                let k = [quantize_mm_10nm(p0), quantize_mm_10nm(p1), quantize_mm_10nm(p2)];
+                if k[0] != k[1] && k[1] != k[2] && k[2] != k[0] {
+                    for (u, v) in [(k[0], k[1]), (k[1], k[2]), (k[2], k[0])] {
+                        if u < v {
+                            *edge_balance.entry((u, v)).or_insert(0) += 1;
+                        } else {
+                            *edge_balance.entry((v, u)).or_insert(0) -= 1;
+                        }
+                    }
+                }
+                stl_tris.push((p0, p1, p2));
+            }
+            faces_json.push(json!({
+                "id": next_face_id,
+                "solid": occ_id,
+                "firstTriangle": first,
+                "triangles": kept_tris,
+            }));
+            next_face_id += 1;
+        }
+    }
+    if &g.bytes::<4>()? != b"END3" {
+        return Err("invalid_output");
+    }
+    g.expect_eof()?;
+
+    let stl_bytes_len = 84usize
+        .checked_add(stl_tris.len().checked_mul(50).ok_or("resource_limit")?)
+        .ok_or("resource_limit")?;
+    if stl_bytes_len > MAX_CHILD_FILE {
+        return Err("resource_limit");
+    }
+    let mut stl = Vec::with_capacity(stl_bytes_len);
+    let mut header = [0u8; 80];
+    let banner = format!("Hiram CAM certified binary STL (mm) epsChordMm<={eps_chord_mm:.6}");
+    let blen = banner.len().min(80);
+    header[..blen].copy_from_slice(&banner.as_bytes()[..blen]);
+    stl.extend_from_slice(&header);
+    stl.extend_from_slice(&(stl_tris.len() as u32).to_le_bytes());
+    for &(p0, p1, p2) in &stl_tris {
+        let cr = cross3(sub3(p1, p0), sub3(p2, p0));
+        let len = norm3(cr);
+        let n = if len > 1e-12 { scale3(cr, 1.0 / len) } else { [0.0, 0.0, 0.0] };
+        for c in n {
+            stl.extend_from_slice(&f32_canonical(c)?.to_le_bytes());
+        }
+        for p in [p0, p1, p2] {
+            for c in p {
+                stl.extend_from_slice(&f32_canonical(c)?.to_le_bytes());
+            }
+        }
+        stl.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let glb = mesh.encode()?;
+    let glb_sha = sha256(&glb);
+    let stl_sha = sha256(&stl);
+    let face_map_val = json!({
+        "stepSha256": step_hash,
+        "glbSha256": glb_sha,
+        "stlSha256": stl_sha,
+        "epsChordMm": eps_chord_mm,
+        "faces": faces_json,
+    });
+    let face_map = canonical_json_bytes(&face_map_val)?;
+    if face_map.len() > MAX_CHILD_FILE {
+        return Err("resource_limit");
+    }
+
+    let signed_volume_mm3 = canonical_f64(vol6 / 6.0)?;
+    let watertight = signed_volume_mm3 > 0.0 && edge_balance.values().all(|&bal| bal == 0);
+
+    Ok(MeshV2Artifacts {
+        glb,
+        face_map,
+        stl,
+        stl_triangles: stl_tris.len() as u32,
+        watertight,
+        signed_volume_mm3,
+    })
+}
+
+#[allow(dead_code)]
+pub struct AnalyzeV2Bundle {
+    pub report: Vec<u8>,
+    pub glb: Vec<u8>,
+    pub face_map: Vec<u8>,
+    pub stl: Vec<u8>,
+}
+
+/// Execute the full `analyze.v2` pipeline inside an isolated `__step_v2` child process:
+/// XDE analysis + exact first moments / mass properties + certified binary STL + GLB + `face_map`.
+#[allow(dead_code)]
+pub fn analyze_v2_bundle(
+    step_bytes: &[u8],
+    stl_chord_mm: f64,
+    require_closed_solid: bool,
+    density: Option<&DensitySpec>,
+) -> Result<AnalyzeV2Bundle> {
+    let analysis = match analyze_v2_bytes(step_bytes) {
+        Ok(a) => a,
+        Err("analysis_failed") => {
+            // Distinguish standalone open shells (`invalid_geometry`) from corrupt STEP (`analysis_failed`).
+            return match analyze_v2_mesh_bytes(step_bytes, stl_chord_mm, 0.25) {
+                Err("invalid_geometry") => Err("invalid_geometry"),
+                _ => Err("analysis_failed"),
+            };
+        }
+        Err(code) => return Err(code),
+    };
+
+    let open_shell_total = analysis
+        .summary
+        .open_shell_count
+        .saturating_add(analysis.summary.standalone_open_shells);
+    let solid_closed = analysis.summary.all_solids_valid && open_shell_total == 0;
+    if (require_closed_solid || density.is_some()) && !solid_closed {
+        return Err("invalid_geometry");
+    }
+
+    let mass_props = match density {
+        Some(spec) => Some(compute_mass_properties(&analysis, spec)?),
+        None => None,
+    };
+
+    let mesh_art = analyze_v2_mesh_bytes(step_bytes, stl_chord_mm, 0.25)?;
+    let glb_sha = sha256(&mesh_art.glb);
+    let face_map_sha = sha256(&mesh_art.face_map);
+    let stl_sha = sha256(&mesh_art.stl);
+
+    let mass_json = match &mass_props {
+        Some(mp) => json!({
+            "schemaVersion": mp.schema_version,
+            "kind": mp.kind,
+            "unitsMass": mp.units_mass,
+            "unitsLength": mp.units_length,
+            "volumeMm3": mp.total_volume_mm3,
+            "surfaceAreaMm2": analysis.summary.area_mm2,
+            "geometricCentroidMm": mp.geometric_centroid_mm,
+            "massGrams": mp.total_mass_g,
+            "centerOfMassMm": mp.center_of_mass_mm,
+            "densitySource": mp.density_source,
+            "weightingMode": mp.weighting_mode,
+            "coincidentPolicy": mp.coincident_policy,
+            "solidClosed": solid_closed,
+            "openShellCount": open_shell_total,
+            "occurrences": mp.occurrences,
+        }),
+        None => json!({
+            "schemaVersion": 1,
+            "kind": "mass-properties.v1",
+            "unitsMass": "g",
+            "unitsLength": "mm",
+            "volumeMm3": analysis.summary.volume_mm3,
+            "surfaceAreaMm2": analysis.summary.area_mm2,
+            "geometricCentroidMm": analysis.summary.centroid_mm,
+            "massGrams": Value::Null,
+            "centerOfMassMm": Value::Null,
+            "densitySource": Value::Null,
+            "weightingMode": Value::Null,
+            "coincidentPolicy": "occurrence_sum",
+            "solidClosed": solid_closed,
+            "openShellCount": open_shell_total,
+            "occurrences": Value::Null,
+        }),
+    };
+
+    let report_val = json!({
+        "schemaVersion": 2,
+        "kind": "analyze.v2",
+        "stepSha256": analysis.step_sha256,
+        "sourceUnit": analysis.source_unit,
+        "units": analysis.units,
+        "occtVersion": analysis.occt_version,
+        "summary": analysis.summary,
+        "prototypes": analysis.prototypes,
+        "assemblyNodes": analysis.assembly_nodes,
+        "occurrences": analysis.occurrences,
+        "massProperties": mass_json,
+        "features": {
+            "aag": analysis.aag,
+            "bores": analysis.bores,
+        },
+        "pmi": analysis.pmi,
+        "glbSha256": glb_sha,
+        "faceMapSha256": face_map_sha,
+        "stl": {
+            "sha256": stl_sha,
+            "bytes": mesh_art.stl.len(),
+            "triangles": mesh_art.stl_triangles,
+            "epsChordMm": stl_chord_mm,
+            "watertight": mesh_art.watertight,
+            "signedVolumeMm3": mesh_art.signed_volume_mm3,
+        },
+        "stlSha256": stl_sha,
+        "stlChordMm": stl_chord_mm,
+        "requiresReview": true,
+    });
+    let report = canonical_json_bytes(&report_val)?;
+    if report.len() > MAX_CHILD_FILE {
+        return Err("resource_limit");
+    }
+
+    Ok(AnalyzeV2Bundle {
+        report,
+        glb: mesh_art.glb,
+        face_map: mesh_art.face_map,
+        stl: mesh_art.stl,
+    })
 }
 
 // ===========================================================================

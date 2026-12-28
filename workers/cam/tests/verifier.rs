@@ -771,13 +771,13 @@ G0 Z25.0
 M5
 M30
 ";
-    let rep_pass = verify_cvm_with_model(finish_pass.as_bytes(), &ctx, &policy, Some(&mesh), None).unwrap();
+    let rep_pass = verify_cvm_with_model(finish_pass.as_bytes(), &ctx, &policy, Some(&mesh), None, None).unwrap();
     assert_eq!(rep_pass.verdict, VerifyVerdict::Pass, "{rep_pass:?}");
     assert!(rep_pass.model_checked);
 
     // 7. Seeded 0.060 mm gouge into FTC 09 top plate -> FAIL with independently rechecked witness!
     let gouge_top = finish_pass.replace("G1 Z0.000 F400.0", "G1 Z-0.060 F400.0");
-    let rep_fail = verify_cvm_with_model(gouge_top.as_bytes(), &ctx, &policy, Some(&mesh), None).unwrap();
+    let rep_fail = verify_cvm_with_model(gouge_top.as_bytes(), &ctx, &policy, Some(&mesh), None, None).unwrap();
     assert_eq!(rep_fail.verdict, VerifyVerdict::Fail, "{rep_fail:?}");
     let mg = rep_fail.checks.iter().find(|c| c.id == "material_gouge").unwrap();
     assert_eq!(mg.status, VerifyVerdict::Fail);
@@ -803,7 +803,7 @@ G0 Z25.0
 M5
 M30
 ";
-    let rep_bore = verify_cvm_with_model(bore_gouge.as_bytes(), &ctx, &policy, Some(&mesh), None).unwrap();
+    let rep_bore = verify_cvm_with_model(bore_gouge.as_bytes(), &ctx, &policy, Some(&mesh), None, None).unwrap();
     assert_eq!(rep_bore.verdict, VerifyVerdict::Fail, "{rep_bore:?}");
     let mg_bore = rep_bore.checks.iter().find(|c| c.id == "material_gouge").unwrap();
     assert_eq!(mg_bore.line_start, Some(6));
@@ -813,7 +813,7 @@ M30
 
     // 9. Straddling 0.052 mm gouge with eps_chord = 0.005 mm -> Unknown (never false pass!).
     let straddle = finish_pass.replace("G1 Z0.000 F400.0", "G1 Z-0.052 F400.0");
-    let rep_unk = verify_cvm_with_model(straddle.as_bytes(), &ctx, &policy, Some(&mesh), None).unwrap();
+    let rep_unk = verify_cvm_with_model(straddle.as_bytes(), &ctx, &policy, Some(&mesh), None, None).unwrap();
     assert_eq!(rep_unk.verdict, VerifyVerdict::Unknown, "{rep_unk:?}");
     let mg_unk = rep_unk.checks.iter().find(|c| c.id == "material_gouge").unwrap();
     assert_eq!(mg_unk.status, VerifyVerdict::Unknown);
@@ -825,13 +825,13 @@ M30
         make_ref(SurfaceFidelity::CertifiedMesh, 0.080),
     )
     .unwrap();
-    let rep_coarse = verify_cvm_with_model(finish_pass.as_bytes(), &ctx, &policy, Some(&coarse_mesh), None).unwrap();
+    let rep_coarse = verify_cvm_with_model(finish_pass.as_bytes(), &ctx, &policy, Some(&coarse_mesh), None, None).unwrap();
     assert_eq!(rep_coarse.verdict, VerifyVerdict::Unknown, "{rep_coarse:?}");
 
     // 11. Stale STEP lineage against frozen VerifyContext -> Unknown (`stale_geometry`).
     let mut stale_ctx = ctx.clone();
     stale_ctx.part.step_sha256 = "a".repeat(64);
-    let rep_stale = verify_cvm_with_model(finish_pass.as_bytes(), &stale_ctx, &policy, Some(&mesh), None).unwrap();
+    let rep_stale = verify_cvm_with_model(finish_pass.as_bytes(), &stale_ctx, &policy, Some(&mesh), None, None).unwrap();
     assert_eq!(rep_stale.verdict, VerifyVerdict::Unknown, "{rep_stale:?}");
     let mg_stale = rep_stale.checks.iter().find(|c| c.id == "material_gouge").unwrap();
     assert_eq!(mg_stale.status, VerifyVerdict::Unknown);
@@ -1136,6 +1136,7 @@ fn model_dynamic_dexel_deep_pocket_time_ordered_shank_and_holder_clearance() {
         &policy,
         Some(&part_mesh),
         Some(&mut stock_a),
+        None,
     )
     .unwrap();
     assert_eq!(rep_a.verdict, VerifyVerdict::Pass, "{rep_a:?}");
@@ -1163,6 +1164,7 @@ fn model_dynamic_dexel_deep_pocket_time_ordered_shank_and_holder_clearance() {
         &policy,
         Some(&part_mesh),
         Some(&mut stock_b),
+        None,
     )
     .unwrap();
     assert_eq!(rep_b.verdict, VerifyVerdict::Fail, "{rep_b:?}");
@@ -1182,6 +1184,7 @@ fn model_dynamic_dexel_deep_pocket_time_ordered_shank_and_holder_clearance() {
         &policy,
         Some(&part_mesh),
         Some(&mut stock_c),
+        None,
     )
     .unwrap();
     assert_eq!(rep_c.verdict, VerifyVerdict::Fail, "{rep_c:?}");
@@ -1214,6 +1217,7 @@ M30
         &policy,
         Some(&part_mesh),
         Some(&mut stock_d),
+        None,
     )
     .unwrap();
     let clr_d = rep_d.checks.iter().find(|c| c.id == "clearance").unwrap();
@@ -1254,7 +1258,7 @@ M5
 M30
 ";
 
-    let rep_linux = verify_cvm_with_model(prog.as_bytes(), &ctx, &ControllerPolicy::linuxcnc_default(), None, None).unwrap();
+    let rep_linux = verify_cvm_with_model(prog.as_bytes(), &ctx, &ControllerPolicy::linuxcnc_default(), None, None, None).unwrap();
     let clr_linux = rep_linux.checks.iter().find(|c| c.id == "clearance").unwrap();
     assert_eq!(clr_linux.status, VerifyVerdict::Pass, "LinuxCNC linear rapid should clear: {clr_linux:?}");
     assert_eq!(rep_linux.cvm.dog_leg_rapids, 0);
@@ -1263,7 +1267,7 @@ M30
         ("fanuc", ControllerPolicy::fanuc_0i_31i()),
         ("haas", ControllerPolicy::haas_ngc()),
     ] {
-        let rep = verify_cvm_with_model(prog.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep = verify_cvm_with_model(prog.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
         assert!(rep.cvm.dog_leg_rapids >= 1, "{label}");
         let clr = rep.checks.iter().find(|c| c.id == "clearance").unwrap();
@@ -1341,7 +1345,7 @@ fn dialect_canned_cycles_g81_g82_g83_g73_g98_vs_g99_clamp_crash() {
             assert!(((chip_retract.end_mm[2] - chip_retract.start_mm[2]) - 1.0).abs() < 1e-6);
         }
 
-        let rep_98 = verify_cvm_with_model(prog_g98.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep_98 = verify_cvm_with_model(prog_g98.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         let clr_98 = rep_98.checks.iter().find(|c| c.id == "clearance").unwrap();
         assert_eq!(clr_98.status, VerifyVerdict::Pass, "{name} G98 must clear clamp: {clr_98:?}");
 
@@ -1349,7 +1353,7 @@ fn dialect_canned_cycles_g81_g82_g83_g73_g98_vs_g99_clamp_crash() {
         let prog_g99 = prog_g98.replace("G98 ", "G99 ");
         let cvm_99 = lower_to_cvm(prog_g99.as_bytes(), &policy);
         assert!(cvm_99.ops.iter().any(|o| o.kind == CvmPrimitiveKind::CycleRetractRPlane), "{name}");
-        let rep_99 = verify_cvm_with_model(prog_g99.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep_99 = verify_cvm_with_model(prog_g99.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(rep_99.verdict, VerifyVerdict::Fail, "{name} G99 must fail: {rep_99:?}");
         let clr_99 = rep_99.checks.iter().find(|c| c.id == "clearance").unwrap();
         assert_eq!(clr_99.status, VerifyVerdict::Fail, "{name} G99: {clr_99:?}");
@@ -1365,7 +1369,7 @@ fn dialect_canned_cycles_g81_g82_g83_g73_g98_vs_g99_clamp_crash() {
         let prog = format!(
             "G21 G90 G17 G40 G94 G54\nT1 M6\nS4000 M3\nG0 X20.0 Y40.0 Z25.0\n{bad_line}\nG80\nM5\nM30\n"
         );
-        let rep = verify_cvm_with_model(prog.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep = verify_cvm_with_model(prog.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{bad_line}: {rep:?}");
     }
 
@@ -1380,7 +1384,7 @@ G80
 M5
 M30
 ";
-    let rep_l0 = verify_cvm_with_model(prog_l0.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_l0 = verify_cvm_with_model(prog_l0.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     assert_eq!(rep_l0.verdict, VerifyVerdict::Unknown, "L0 must fail closed to Unknown: {rep_l0:?}");
     assert_eq!(rep_l0.checks[0].status, VerifyVerdict::Unknown);
     assert!(rep_l0.checks[0].reason.contains("unsupported_cycle_repeat"));
@@ -1419,7 +1423,7 @@ G0 X50.0 Y10.0 Z25.0
 M5
 M30
 ";
-    let rep_ok = verify_cvm_with_model(prog_ok.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_ok = verify_cvm_with_model(prog_ok.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     for id in ["syntax_state", "motion_limits", "tool_identity", "clearance"] {
         let chk = rep_ok.checks.iter().find(|c| c.id == id).unwrap();
         assert_eq!(chk.status, VerifyVerdict::Pass, "{id}: {chk:?}");
@@ -1429,7 +1433,7 @@ M30
 
     // 2. G43 H2 (+60 mm) exceeds machine Z+ travel limit on line 5 -> FAIL motion_limits!
     let prog_h2_over = prog_ok.replace("G43 H1", "G43 H2");
-    let rep_h2 = verify_cvm_with_model(prog_h2_over.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_h2 = verify_cvm_with_model(prog_h2_over.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     let ml_h2 = rep_h2.checks.iter().find(|c| c.id == "motion_limits").unwrap();
     assert_eq!(ml_h2.status, VerifyVerdict::Fail, "{ml_h2:?}");
     assert_eq!(ml_h2.line_start, Some(5));
@@ -1437,13 +1441,13 @@ M30
 
     // 3. Unregistered G43 H99 holds fail-closed Unknown (never assumes 0.0)!
     let prog_h99 = prog_ok.replace("G43 H1", "G43 H99");
-    let rep_h99 = verify_cvm_with_model(prog_h99.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_h99 = verify_cvm_with_model(prog_h99.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     assert_eq!(rep_h99.verdict, VerifyVerdict::Unknown, "{rep_h99:?}");
     assert_eq!(rep_h99.checks[0].status, VerifyVerdict::Unknown);
 
     // 4. G43 without H fails deterministically, and G43/G49 on a G2/G3 arc block fails deterministically.
     let prog_no_h = prog_ok.replace("G43 H1", "G43");
-    let rep_no_h = verify_cvm_with_model(prog_no_h.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_no_h = verify_cvm_with_model(prog_no_h.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     assert_eq!(rep_no_h.verdict, VerifyVerdict::Fail, "{rep_no_h:?}");
 
     for (tag, arc_line) in [
@@ -1453,14 +1457,14 @@ M30
         let prog_arc_h = format!(
             "G21 G90 G17 G40 G94 G54\nT1 M6\nS6000 M3\nG0 X10.0 Y10.0 Z25.0\nG1 Z-1.0 F300.0\n{arc_line}\nM5\nM30\n"
         );
-        let rep_ah = verify_cvm_with_model(prog_arc_h.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep_ah = verify_cvm_with_model(prog_arc_h.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(rep_ah.verdict, VerifyVerdict::Fail, "{tag}: {rep_ah:?}");
         assert!(rep_ah.checks[0].reason.contains("g43_g49_with_arc"), "{tag}: {:?}", rep_ah.checks[0]);
     }
 
     // 5. G54.1 P12 (X origin = 420) moving to X=90 -> machine X=510 > 500 -> FAIL motion_limits on exact line!
     let prog_p12_over = prog_ok.replace("G0 X50.0 Y10.0 Z25.0\nG54.1 P48", "G0 X90.0 Y10.0 Z25.0\nG54.1 P48");
-    let rep_p12 = verify_cvm_with_model(prog_p12_over.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_p12 = verify_cvm_with_model(prog_p12_over.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     let ml_p12 = rep_p12.checks.iter().find(|c| c.id == "motion_limits").unwrap();
     assert_eq!(ml_p12.status, VerifyVerdict::Fail, "{ml_p12:?}");
     assert_eq!(ml_p12.line_start, Some(10));
@@ -1468,7 +1472,7 @@ M30
 
     // 6. Unregistered G54.1 P7 holds fail-closed Unknown (never defaults to G54 or identity)!
     let prog_p7 = prog_ok.replace("G54.1 P12", "G54.1 P7");
-    let rep_p7 = verify_cvm_with_model(prog_p7.as_bytes(), &ctx, &policy, None, None).unwrap();
+    let rep_p7 = verify_cvm_with_model(prog_p7.as_bytes(), &ctx, &policy, None, None, None).unwrap();
     assert_eq!(rep_p7.verdict, VerifyVerdict::Unknown, "{rep_p7:?}");
     let ml_p7 = rep_p7.checks.iter().find(|c| c.id == "motion_limits").unwrap();
     assert_eq!(ml_p7.status, VerifyVerdict::Unknown);
@@ -1476,7 +1480,7 @@ M30
     // 7. Out-of-range G54.1 P0 and G54.1 P49 -> Fail!
     for bad_wcs in ["G54.1 P0", "G54.1 P49"] {
         let prog_bad = prog_ok.replace("G54.1 P12", bad_wcs);
-        let rep_bad = verify_cvm_with_model(prog_bad.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep_bad = verify_cvm_with_model(prog_bad.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(rep_bad.verdict, VerifyVerdict::Fail, "{bad_wcs}: {rep_bad:?}");
     }
 
@@ -1498,7 +1502,7 @@ M30
         let prog_u = format!(
             "G21 G90 G17 G40 G94 G54\nT1 M6\nS6000 M3\nG0 X10.0 Y10.0 Z25.0\n{snippet}\nM5\nM30\n"
         );
-        let rep_u = verify_cvm_with_model(prog_u.as_bytes(), &ctx, &policy, None, None).unwrap();
+        let rep_u = verify_cvm_with_model(prog_u.as_bytes(), &ctx, &policy, None, None, None).unwrap();
         assert_eq!(
             rep_u.verdict,
             VerifyVerdict::Unknown,
@@ -1562,7 +1566,7 @@ M30
     // 1. 3D VerifiedMesh raised boss at equal-speed dog-leg elbow `(30, 30)`, clear of straight diagonal!
     let boss_elbow = mk_mesh([26.0, 28.0, -20.0], [34.0, 38.0, 30.0]);
     let rep_lin_elbow =
-        verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &ControllerPolicy::linuxcnc_default(), Some(&boss_elbow), None)
+        verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &ControllerPolicy::linuxcnc_default(), Some(&boss_elbow), None, None)
             .unwrap();
     assert_eq!(rep_lin_elbow.verdict, VerifyVerdict::Pass, "LinuxCNC straight rapid clears elbow boss: {rep_lin_elbow:?}");
 
@@ -1571,7 +1575,7 @@ M30
         ("fanuc-elbow", ControllerPolicy::fanuc_0i_31i()),
         ("haas-elbow", ControllerPolicy::haas_ngc()),
     ] {
-        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_elbow), None).unwrap();
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_elbow), None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
         let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
         assert_eq!(mg.status, VerifyVerdict::Fail, "{label}: {mg:?}");
@@ -1591,6 +1595,7 @@ M30
         &ControllerPolicy::linuxcnc_default(),
         Some(&boss_interior),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(rep_lin_int.verdict, VerifyVerdict::Pass, "LinuxCNC straight rapid clears interior boss: {rep_lin_int:?}");
@@ -1598,7 +1603,7 @@ M30
         ("fanuc-interior", ControllerPolicy::fanuc_0i_31i()),
         ("haas-interior", ControllerPolicy::haas_ngc()),
     ] {
-        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_interior), None).unwrap();
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_interior), None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
         let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
         assert_eq!(mg.status, VerifyVerdict::Fail, "{label}: {mg:?}");
@@ -1634,6 +1639,7 @@ M30
         &ControllerPolicy::linuxcnc_default(),
         None,
         Some(&mut d_lin),
+        None,
     )
     .unwrap();
     let clr_d_lin = rep_d_lin.checks.iter().find(|c| c.id == "clearance").unwrap();
@@ -1644,7 +1650,7 @@ M30
         ("haas-dexel", ControllerPolicy::haas_ngc()),
     ] {
         let mut d = make_island_dexel();
-        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, None, Some(&mut d)).unwrap();
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, None, Some(&mut d), None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
         let clr = rep.checks.iter().find(|c| c.id == "clearance").unwrap();
         assert_eq!(clr.status, VerifyVerdict::Fail, "{label}: {clr:?}");
@@ -1674,6 +1680,7 @@ M30
         &ControllerPolicy::linuxcnc_default(),
         Some(&boss_elbow),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(rep_c_lin.verdict, VerifyVerdict::Pass, "LinuxCNC G99 CycleRapidToXY clears elbow: {rep_c_lin:?}");
@@ -1682,7 +1689,7 @@ M30
         ("fanuc-cycle", ControllerPolicy::fanuc_0i_31i()),
         ("haas-cycle", ControllerPolicy::haas_ngc()),
     ] {
-        let rep = verify_cvm_with_model(prog_cyc.as_bytes(), &ctx_cyc, &policy, Some(&boss_elbow), None).unwrap();
+        let rep = verify_cvm_with_model(prog_cyc.as_bytes(), &ctx_cyc, &policy, Some(&boss_elbow), None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
         let clr = rep.checks.iter().find(|c| c.id == "clearance").unwrap();
         assert_eq!(clr.status, VerifyVerdict::Fail, "{label} clearance: {clr:?}");
@@ -1690,5 +1697,113 @@ M30
         let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
         assert_eq!(mg.status, VerifyVerdict::Fail, "{label} material_gouge: {mg:?}");
         assert_eq!(mg.line_start, Some(6), "{label} material_gouge must blame Hole 2 line 6");
+    }
+}
+
+#[test]
+fn broad_phase_accelerator_certifies_exclusions_and_rejects_forged_or_dropped_slots() {
+    use hiram_cam_contract::verifier::{
+        dialect::{ControllerPolicy, verify_cvm_with_model},
+        model::{
+            BroadPhaseAccelerator, BroadPhaseDecision, BroadPhaseOpQuery, ModelReference,
+            SurfaceFidelity, VerifiedMesh,
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockAccel {
+        mode: &'static str,
+        calls: AtomicUsize,
+    }
+    impl BroadPhaseAccelerator for MockAccel {
+        fn backend_name(&self) -> &str {
+            self.mode
+        }
+        fn screen_mesh_ops(
+            &self,
+            _mesh: &VerifiedMesh,
+            queries: &[BroadPhaseOpQuery],
+            _max_gouge_mm: f64,
+        ) -> hiram_runtime::Result<Vec<BroadPhaseDecision>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match self.mode {
+                "valid-z-sep" => Ok(queries
+                    .iter()
+                    .map(|_| BroadPhaseDecision::Excluded { separating_normal: [0.0, 0.0, 1.0] })
+                    .collect()),
+                "forge-normal" => Ok(queries
+                    .iter()
+                    .map(|_| BroadPhaseDecision::Excluded { separating_normal: [0.0, 0.0, 1.0] })
+                    .collect()),
+                "drop-slot" => Ok(queries
+                    .iter()
+                    .take(queries.len().saturating_sub(1))
+                    .map(|_| BroadPhaseDecision::Excluded { separating_normal: [0.0, 0.0, 1.0] })
+                    .collect()),
+                _ => Err("device_unavailable"),
+            }
+        }
+    }
+
+    let mut ctx = base_context();
+    ctx.fixtures.clear();
+    let (v, t, f) = mesh_box([0.0, 0.0, -20.0], [100.0, 80.0, -2.0]);
+    let mesh = VerifiedMesh::from_triangles(
+        &v,
+        &t,
+        &f,
+        ModelReference {
+            step_sha256: ctx.part.step_sha256.clone(),
+            step_bytes: ctx.part.step_bytes,
+            glb_sha256: None,
+            fidelity: SurfaceFidelity::CertifiedMesh,
+            eps_chord_mm: 0.005,
+            model_to_setup: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .unwrap();
+    let policy = ControllerPolicy::linuxcnc_default();
+
+    // Clear program strictly above Z = -2.0 (at Z = 5..25): valid separating normal certifies Pass.
+    let clear_prog = "\
+G21 G90 G17 G40 G94 G54
+T1 M6
+S6000 M3
+G0 X10.0 Y10.0 Z25.0
+G1 Z5.0 F400.0
+G1 X90.0 Y10.0 F800.0
+G0 Z25.0
+M5
+M30
+";
+    let valid_accel = MockAccel { mode: "valid-z-sep", calls: AtomicUsize::new(0) };
+    let rep_ok = verify_cvm_with_model(
+        clear_prog.as_bytes(),
+        &ctx,
+        &policy,
+        Some(&mesh),
+        None,
+        Some(&valid_accel),
+    )
+    .unwrap();
+    assert_eq!(rep_ok.verdict, VerifyVerdict::Pass);
+    assert_eq!(valid_accel.calls.load(Ordering::Relaxed), 1);
+
+    // Gouging program (Z = -2.100 into Z <= -2.0): forged separating normal AND dropped slot
+    // MUST both be caught by CPU f64 verification/fallback and return Fail!
+    let gouge_prog = clear_prog.replace("G1 Z5.0 F400.0", "G1 Z-2.100 F400.0");
+    for mode in ["forge-normal", "drop-slot", "device-error"] {
+        let accel = MockAccel { mode, calls: AtomicUsize::new(0) };
+        let rep = verify_cvm_with_model(
+            gouge_prog.as_bytes(),
+            &ctx,
+            &policy,
+            Some(&mesh),
+            None,
+            Some(&accel),
+        )
+        .unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Fail, "{mode} must never produce false Pass: {rep:?}");
+        assert_eq!(accel.calls.load(Ordering::Relaxed), 1);
     }
 }

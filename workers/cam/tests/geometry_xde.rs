@@ -1069,3 +1069,66 @@ fn correspond_v1_covers_all_seven_classes_and_enforces_fail_closed_confirmation(
     assert_eq!(add_rec.new_bore_ids, vec![unique_bore_id]);
     assert!(add_rec.requires_confirmation && !add_rec.auto_inherit_allowed);
 }
+
+#[test]
+fn analyze_v2_bundle_certified_stl_watertight_mirrored_and_open_shell_rejection() {
+    use hiram_cam_contract::verifier::model::{ModelReference, SurfaceFidelity, VerifiedMesh};
+
+    let box_bytes = include_bytes!("fixtures/box.step");
+    let bundle = native::analyze_v2_bundle(
+        box_bytes,
+        0.005,
+        true,
+        Some(&DensitySpec::Uniform {
+            density_g_per_mm3: 0.001,
+            source: "water-control".into(),
+        }),
+    )
+    .unwrap();
+    let rep: Value = serde_json::from_slice(&bundle.report).unwrap();
+    assert_eq!(rep["units"], "mm");
+    assert_eq!(rep["stl"]["watertight"], true);
+    approx(rep["stl"]["signedVolumeMm3"].as_f64().unwrap(), 144_000.0, 1e-2, "box stl vol");
+    approx(rep["massProperties"]["massGrams"].as_f64().unwrap(), 144.0, 1e-6, "box mass");
+    let mesh = VerifiedMesh::from_stl_bytes(
+        &bundle.stl,
+        ModelReference {
+            step_sha256: sha256(box_bytes),
+            step_bytes: box_bytes.len(),
+            glb_sha256: None,
+            fidelity: SurfaceFidelity::CertifiedMesh,
+            eps_chord_mm: 0.005,
+            model_to_setup: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .unwrap();
+    approx(mesh.signed_volume_mm3, 144_000.0, 1e-2, "round-trip verified stl vol");
+
+    // Mirrored pair.step must flip triangle winding so BOTH boxes have positive outward volume (12,000 mm^3).
+    let pair_src = include_str!("fixtures/pair.step");
+    let mirrored_step = pair_src.replace(
+        "#380 = ITEM_DEFINED_TRANSFORMATION('','',#11,#19);",
+        "#380 = CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#14,#391,#20,-1.,#13);\n\
+         #391 = DIRECTION('',(0.,1.,0.));",
+    );
+    let m_bundle = native::analyze_v2_bundle(mirrored_step.as_bytes(), 0.005, true, None).unwrap();
+    let m_rep: Value = serde_json::from_slice(&m_bundle.report).unwrap();
+    assert_eq!(m_rep["stl"]["watertight"], true);
+    approx(m_rep["stl"]["signedVolumeMm3"].as_f64().unwrap(), 12_000.0, 1e-2, "mirrored pair stl vol");
+
+    // Open-shell STEP must be rejected with `invalid_geometry`.
+    let box_text = include_str!("fixtures/box.step");
+    let open_shell = box_text.replace(
+        "#16 = CLOSED_SHELL('',(#17,#137,#237,#284,#331,#338));",
+        "#16 = CLOSED_SHELL('',(#17,#137,#237,#284,#331));",
+    );
+    assert_eq!(
+        native::analyze_v2_bundle(open_shell.as_bytes(), 0.005, true, None).err(),
+        Some("invalid_geometry")
+    );
+    // Chordal tolerance > 0.005 mm must be rejected with `bad_policy`.
+    assert_eq!(
+        native::analyze_v2_bundle(box_bytes, 0.01, true, None).err(),
+        Some("bad_policy")
+    );
+}

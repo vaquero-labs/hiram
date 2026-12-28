@@ -25,6 +25,160 @@ pub enum SurfaceFidelity {
     CertifiedMesh,
 }
 
+/// One transformed setup-space motion query passed to a `BroadPhaseAccelerator`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BroadPhaseOpQuery {
+    pub task_id: usize,
+    pub op_index: usize,
+    pub line: u32,
+    pub start_setup_mm: [f64; 3],
+    pub end_setup_mm: [f64; 3],
+    pub arc_setup: Option<ArcGeometry>,
+    pub is_dog_leg: bool,
+    pub is_cutting: bool,
+    pub tool_radius_mm: f64,
+    pub flute_length_mm: f64,
+    pub stickout_mm: f64,
+    pub holder_radius_mm: f64,
+    pub holder_length_mm: f64,
+}
+
+/// Exhaustive per-task broad-phase decision returned by a `BroadPhaseAccelerator`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BroadPhaseDecision {
+    /// Candidate requires exact CPU `f64` narrow-phase sweep (with optional triangle hints).
+    Candidate { hint_triangles: Vec<u32> },
+    /// Claimed separating normal `n` proving the full tool sweep is disjoint from `mesh`.
+    /// Rechecked on CPU in `f64`; invalid/forged normals fall back to exact CPU narrow-phase.
+    Excluded { separating_normal: [f64; 3] },
+    /// Split-trust CPU-verified safe proof (`interval_mm.hi <= max_gouge_mm`).
+    /// Non-finite or out-of-budget intervals automatically fall back to exact CPU narrow-phase.
+    VerifiedSafe { interval_mm: CertifiedInterval },
+    /// Accelerator hit overflow, ring pressure, or device error -> fall back to exact CPU sweep.
+    Fallback,
+}
+
+/// Zero-dependency broad-phase / split-trust acceleration hook for 3D mesh & stock verification.
+/// Wave 2B GPU backends (`crates/gpu-exec` + `verifier/gpu_proof.rs`) implement this trait
+/// without modifying `verifier/dialect.rs`.
+pub trait BroadPhaseAccelerator: Send + Sync {
+    /// Human-readable backend identifier (e.g. `"cpu-bvh"`, `"metal-tridexel-v1"`).
+    fn backend_name(&self) -> &str;
+
+    /// Screen a dense batch of setup-space motion queries (`task_id == index`) against `mesh`.
+    /// Must return `Ok(decisions)` with `decisions.len() == queries.len()` in `task_id` order,
+    /// or `Err(_)` to fall back cleanly to exact CPU narrow-phase verification.
+    fn screen_mesh_ops(
+        &self,
+        mesh: &VerifiedMesh,
+        queries: &[BroadPhaseOpQuery],
+        max_gouge_mm: f64,
+    ) -> Result<Vec<BroadPhaseDecision>>;
+
+    /// Optional batch stock-clearance pre-check hook for Wave 2B 64-bit atomic tri-dexel stock.
+    fn screen_stock_ops(
+        &self,
+        _stock_bounds: &BoundsMm,
+        _queries: &[BroadPhaseOpQuery],
+    ) -> Option<Result<Vec<BroadPhaseDecision>>> {
+        None
+    }
+}
+
+/// O(1) CPU `f64` separating-plane certificate verifier for a single broad-phase op query
+/// against `mesh.bounds_mm` (widened conservatively by `mesh.reference.eps_chord_mm`).
+/// Returns `true` ONLY when a rigorous dual separating plane proves the entire swept tool
+/// assembly (shaft + holder, including dog-leg box or analytic arc bounds) is strictly
+/// disjoint from `mesh`.
+pub fn verify_op_separating_plane(
+    query: &BroadPhaseOpQuery,
+    mesh: &VerifiedMesh,
+    raw_n: [f64; 3],
+) -> bool {
+    if !raw_n.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let len = norm3(raw_n);
+    if !len.is_finite() || len <= 1e-15 {
+        return false;
+    }
+    let n = scale3(raw_n, 1.0 / len);
+    let n_norm_hi = norm3(n) + 4.0 * f64::EPSILON;
+    let eps_c = mesh.reference.eps_chord_mm;
+    if !eps_c.is_finite() || eps_c < 0.0 {
+        return false;
+    }
+    let (p_min, p_max) = if let Some(a) = &query.arc_setup {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for axis in 0..3 {
+            let ext =
+                arc_machine_axis_bounds(a, query.start_setup_mm, query.end_setup_mm, &IDENTITY_4X4, axis);
+            lo[axis] = ext.min_mm.lo;
+            hi[axis] = ext.max_mm.hi;
+        }
+        (lo, hi)
+    } else {
+        (
+            [
+                query.start_setup_mm[0].min(query.end_setup_mm[0]),
+                query.start_setup_mm[1].min(query.end_setup_mm[1]),
+                query.start_setup_mm[2].min(query.end_setup_mm[2]),
+            ],
+            [
+                query.start_setup_mm[0].max(query.end_setup_mm[0]),
+                query.start_setup_mm[1].max(query.end_setup_mm[1]),
+                query.start_setup_mm[2].max(query.end_setup_mm[2]),
+            ],
+        )
+    };
+    let check_oriented = |dir: [f64; 3]| -> bool {
+        let s_mesh = [
+            if dir[0] >= 0.0 { mesh.bounds_mm.min[0] } else { mesh.bounds_mm.max[0] },
+            if dir[1] >= 0.0 { mesh.bounds_mm.min[1] } else { mesh.bounds_mm.max[1] },
+            if dir[2] >= 0.0 { mesh.bounds_mm.min[2] } else { mesh.bounds_mm.max[2] },
+        ];
+        let s_shaft = if query.is_dog_leg || query.arc_setup.is_some() {
+            support_box_cyl(p_min, p_max, query.tool_radius_mm, 0.0, query.stickout_mm, dir)
+        } else {
+            support_swept_cyl(
+                query.start_setup_mm,
+                query.end_setup_mm,
+                query.tool_radius_mm,
+                0.0,
+                query.stickout_mm,
+                dir,
+            )
+        };
+        let s_holder = if query.is_dog_leg || query.arc_setup.is_some() {
+            support_box_cyl(
+                p_min,
+                p_max,
+                query.holder_radius_mm,
+                query.stickout_mm,
+                query.stickout_mm + query.holder_length_mm,
+                dir,
+            )
+        } else {
+            support_swept_cyl(
+                query.start_setup_mm,
+                query.end_setup_mm,
+                query.holder_radius_mm,
+                query.stickout_mm,
+                query.stickout_mm + query.holder_length_mm,
+                dir,
+            )
+        };
+        let max_tool = dot3(dir, s_shaft).max(dot3(dir, s_holder));
+        let min_mesh = dot3(dir, s_mesh);
+        let scale = norm3(s_mesh).max(norm3(s_shaft)).max(norm3(s_holder)).max(1.0);
+        let arc_dr = query.arc_setup.as_ref().map_or(0.0, |a| a.radius_mismatch_mm);
+        let dual_lo = (min_mesh - max_tool) / n_norm_hi - eps_c - arc_dr - 64.0 * f64::EPSILON * scale;
+        dual_lo > 0.0
+    };
+    check_oriented(n) || check_oriented([-n[0], -n[1], -n[2]])
+}
+
 /// Immutable lineage and error-budget descriptor for a verification target solid.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -383,6 +537,56 @@ impl VerifiedMesh {
             }
         }
 
+        Self::from_triangles(&vertices, &triangles, &face_ids, reference)
+    }
+
+    /// Decode a binary little-endian STL payload (80-byte header + u32 triangle count +
+    /// 50 bytes/triangle in millimetres) and validate closed-manifold orientation & watertightness.
+    pub fn from_stl_bytes(stl_bytes: &[u8], reference: ModelReference) -> Result<Self> {
+        if let Some(expected) = reference.glb_sha256.as_deref()
+            && expected != sha256(stl_bytes)
+        {
+            return Err("stale_geometry");
+        }
+        if stl_bytes.len() < 84 {
+            return Err("invalid_mesh");
+        }
+        let tri_count = u32::from_le_bytes(stl_bytes[80..84].try_into().unwrap()) as usize;
+        let expected_len = 84usize.checked_add(tri_count.checked_mul(50).ok_or("invalid_mesh")?).ok_or("invalid_mesh")?;
+        if tri_count == 0 || tri_count > MAX_MODEL_TRIANGLES || stl_bytes.len() != expected_len {
+            return Err("invalid_mesh");
+        }
+        let mut vertices = Vec::with_capacity(tri_count * 3);
+        let mut triangles = Vec::with_capacity(tri_count);
+        let mut face_ids = vec![0u32; tri_count];
+        let mut vert_map: BTreeMap<[i64; 3], u32> = BTreeMap::new();
+        for (i, face_slot) in face_ids.iter_mut().enumerate() {
+            let rec = &stl_bytes[84 + i * 50..84 + (i + 1) * 50];
+            let mut idx = [0u32; 3];
+            for (k, slot) in idx.iter_mut().enumerate() {
+                let off = 12 + k * 12;
+                let x = f32::from_le_bytes(rec[off..off + 4].try_into().unwrap()) as f64;
+                let y = f32::from_le_bytes(rec[off + 4..off + 8].try_into().unwrap()) as f64;
+                let z = f32::from_le_bytes(rec[off + 8..off + 12].try_into().unwrap()) as f64;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("invalid_mesh");
+                }
+                let p = [x, y, z];
+                let qk = quantize_vertex_key(p);
+                let vid = match vert_map.get(&qk) {
+                    Some(&v) => v,
+                    None => {
+                        let v = vertices.len() as u32;
+                        vertices.push(p);
+                        vert_map.insert(qk, v);
+                        v
+                    }
+                };
+                *slot = vid;
+            }
+            triangles.push(idx);
+            *face_slot = u16::from_le_bytes(rec[48..50].try_into().unwrap()) as u32;
+        }
         Self::from_triangles(&vertices, &triangles, &face_ids, reference)
     }
 
