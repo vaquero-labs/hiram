@@ -1,0 +1,34 @@
+[Unit]
+Description=Hiram CAM independent NC program verifier worker
+After=local-fs.target
+
+[Service]
+ExecStart=%h/.hiram/bin/hiram-cam verify serve
+Environment=HIRAM_HOME=%h/.hiram
+Environment=TZ=UTC
+Environment=LC_ALL=C
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Delegate=yes
+PrivateNetwork=yes
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ReadWritePaths=%h/.hiram/cam-verify/data %h/.hiram/cam-verify/run
+InaccessiblePaths=-%h/.hiram/orca -%h/.hiram/orca-verify -%h/.hiram/cam -%h/.hiram/cam-v2
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target

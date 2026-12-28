@@ -40,8 +40,12 @@ fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
 impl Engine {
     pub fn load(home: &Path) -> Result<Self> {
         let (engine, launcher_sha256) = Self::read_installed_with_digest(home)?;
-        platform::check_launcher_cached(home, &engine.launcher, &launcher_sha256)?;
+        let _ = platform::check_launcher_cached_with_stats(home, &engine.launcher, &launcher_sha256)?;
         Ok(engine)
+    }
+
+    pub fn trust_diagnostics(&self) -> Option<platform::TrustDiagnostics> {
+        platform::last_trust_diagnostics()
     }
 
     // Verify the pinned bytes again on every job. Platform trust checks run
@@ -85,6 +89,15 @@ impl Engine {
         if !valid || pack.version != "2.5.3" || bin.to_string_lossy().contains(';') ||
             launcher_digest != pack.launcher_sha256 {
             return Err("invalid_pack");
+        }
+        // When a Linux `pack-manifest.v2.json` is present alongside `orca.json`, verify
+        // the complete extracted AppDir tree (usr/bin/orca-slicer, .so libs, bundled Python).
+        let manifest_v2_path = folder.join("pack-manifest.v2.json");
+        if manifest_v2_path.is_file() {
+            let v2_bytes = fs::read(&manifest_v2_path).map_err(|_| "invalid_pack")?;
+            let v2: platform::pin_fs::PackManifestV2 =
+                serde_json::from_slice(&v2_bytes).map_err(|_| "invalid_pack")?;
+            platform::pin_fs::verify_pack_manifest_v2(&folder, &v2)?;
         }
         let bytes = fs::read(folder.join("profiles.json")).map_err(|_| "profile_unapproved")?;
         let list: [Profile; 3] = serde_json::from_slice(&bytes).map_err(|_| "profile_unapproved")?;
