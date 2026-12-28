@@ -573,3 +573,1006 @@ fn verify_package_checks_gcode_provenance_and_defects_inside_3mf() {
     assert_eq!(bad_report.verdict, Verdict::Fail);
     assert_eq!(bad_report.checks[&CheckId::VolumetricFlow], Verdict::Fail);
 }
+
+// =========================================================================
+// Frozen Corpus (`spec/v1/verify-fdm/`), Live `verify {doctor|serve}`,
+// Package Provenance Tamper, Worker Restart Recovery, and ZIP Child Dispatch
+// =========================================================================
+
+mod live_plate {
+    use hiram_orca::{
+        archive::SubprocessBoundary,
+        inspect,
+        project::{self, BASELINE},
+        protocol::{MAX_HEADER, Reply},
+        sha256,
+        verify::{self, CheckId, ReferenceField, Verdict, VerifyFdmFindings, VerifyPolicy, VerifyReport},
+        verify_service::{self, VERIFY_FDM, VerifyFdmManifest},
+    };
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            // Keep Unix socket path well below macOS's 104-byte `sun_path` limit.
+            let base = if Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = base.join(format!(
+                "hv-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn new(child: Child) -> Self {
+            Self(Some(child))
+        }
+        fn kill_and_wait(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            }
+        }
+        !crc
+    }
+
+    fn md5_hex_test(data: &[u8]) -> String {
+        // Compute RFC 1321 MD5 for test `.gcode.3mf` fixtures matching OrcaSlicer's sidecar.
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        ];
+        let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut process = |chunk: &[u8; 64]| {
+            let mut m = [0u32; 16];
+            for i in 0..16 {
+                m[i] = u32::from_le_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
+            }
+            let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+            for i in 0..64 {
+                let (f, g) = match i {
+                    0..=15 => ((b & c) | ((!b) & d), i),
+                    16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                    32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | (!d)), (7 * i) % 16),
+                };
+                let tmp = d;
+                d = c;
+                c = b;
+                b = b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i]));
+                a = tmp;
+            }
+            a0 = a0.wrapping_add(a);
+            b0 = b0.wrapping_add(b);
+            c0 = c0.wrapping_add(c);
+            d0 = d0.wrapping_add(d);
+        };
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            process(chunk);
+        }
+        let mut pad = [0u8; 128];
+        pad[..rem.len()].copy_from_slice(rem);
+        pad[rem.len()] = 0x80;
+        let total_pad = if rem.len() < 56 { 64 } else { 128 };
+        pad[total_pad - 8..total_pad].copy_from_slice(&bit_len.to_le_bytes());
+        process(pad[..64].try_into().unwrap());
+        if total_pad == 128 {
+            process(pad[64..128].try_into().unwrap());
+        }
+        let mut out = String::with_capacity(32);
+        for w in [a0, b0, c0, d0] {
+            for b in w.to_le_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+        }
+        out
+    }
+
+    fn pack_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            out.extend(b"PK\x03\x04");
+            out.extend([20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
+            out.extend(crc.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend([0; 2]);
+            out.extend(name.as_bytes());
+            out.extend(data);
+
+            cd.extend(b"PK\x01\x02\x14\x03");
+            cd.extend([20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
+            cd.extend(crc.to_le_bytes());
+            cd.extend((data.len() as u32).to_le_bytes());
+            cd.extend((data.len() as u32).to_le_bytes());
+            cd.extend((name.len() as u16).to_le_bytes());
+            cd.extend([0; 8]);
+            cd.extend((0o100644u32 << 16).to_le_bytes());
+            cd.extend(offset.to_le_bytes());
+            cd.extend(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend(&cd);
+        out.extend(b"PK\x05\x06");
+        out.extend([0; 4]);
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((cd.len() as u32).to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend([0; 2]);
+        out
+    }
+
+    fn parse_verdict(s: &str) -> Verdict {
+        match s {
+            "pass" => Verdict::Pass,
+            "fail" => Verdict::Fail,
+            "unknown" => Verdict::Unknown,
+            other => panic!("unexpected verdict '{other}'"),
+        }
+    }
+
+    fn parse_check_id(s: &str) -> CheckId {
+        serde_json::from_value(json!(s)).unwrap()
+    }
+
+    fn stdio_rpc(
+        stdin: &mut impl Write,
+        stdout: &mut impl Read,
+        id: &str,
+        authority: Option<&str>,
+        op: &str,
+        body: Value,
+        payload: &[u8],
+    ) -> Reply {
+        let req = json!({
+            "v": 1,
+            "id": id,
+            "authority": authority,
+            "op": op,
+            "body": body,
+        });
+        let hdr = serde_json::to_vec(&req).unwrap();
+        assert!(hdr.len() <= MAX_HEADER);
+        stdin.write_all(&(hdr.len() as u32).to_be_bytes()).unwrap();
+        stdin.write_all(&hdr).unwrap();
+        stdin.write_all(payload).unwrap();
+        stdin.flush().unwrap();
+
+        let mut prefix = [0u8; 4];
+        stdout.read_exact(&mut prefix).unwrap();
+        let size = u32::from_be_bytes(prefix) as usize;
+        assert!((1..=MAX_HEADER).contains(&size));
+        let mut rbuf = vec![0u8; size];
+        stdout.read_exact(&mut rbuf).unwrap();
+        let frame: Value = serde_json::from_slice(&rbuf).unwrap();
+        assert_eq!(frame["id"], id);
+        let mut data = Vec::new();
+        if op == "get" && frame["ok"] == true {
+            let n = frame["body"]["bytes"].as_u64().unwrap() as usize;
+            data.resize(n, 0);
+            stdout.read_exact(&mut data).unwrap();
+        }
+        Reply(frame, data)
+    }
+
+    #[test]
+    fn frozen_spec_v1_verify_fdm_corpus_matches_oracle_and_sha256sums() {
+        let root = repo_root();
+        let corpus = root.join("spec/v1/verify-fdm");
+        let sums = fs::read_to_string(corpus.join("SHA256SUMS")).unwrap();
+        let mut count = 0usize;
+        for line in sums.lines().filter(|l| !l.trim().is_empty()) {
+            let (expected_hash, rel_path) = line.split_once("  ").unwrap();
+            let bytes = fs::read(root.join(rel_path)).unwrap();
+            assert_eq!(sha256(&bytes), expected_hash, "SHA256SUMS drift on {rel_path}");
+            count += 1;
+        }
+        assert!(count >= 20, "expected >=20 frozen verify-fdm vectors, found {count}");
+
+        // Frozen manifest vector must parse cleanly with strict VerifyFdmManifest rules.
+        let manifest_bytes = fs::read(corpus.join("manifest_gcode.json")).unwrap();
+        let parsed_manifest = VerifyFdmManifest::parse(&manifest_bytes).unwrap();
+        assert_eq!(parsed_manifest.kind, "verify-fdm.v1");
+
+        let oracle: Value =
+            serde_json::from_slice(&fs::read(corpus.join("oracle.json")).unwrap()).unwrap();
+        let ref_gcode = fs::read_to_string(corpus.join(oracle["referenceGcode"].as_str().unwrap())).unwrap();
+        let base_policy =
+            VerifyPolicy::parse(&fs::read(corpus.join("policy_a1_mini_annulus.json")).unwrap())
+                .unwrap();
+        let ref_field = ReferenceField::from_gcode(&ref_gcode, &base_policy).unwrap();
+
+        let mut g6_classes_failed = std::collections::BTreeSet::new();
+        let mut clean_total = 0usize;
+        let mut clean_fp = 0usize;
+        let mut unknown_seen = 0usize;
+
+        for case in oracle["cases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let category = case["category"].as_str().unwrap();
+            let gcode = fs::read_to_string(corpus.join(case["gcode"].as_str().unwrap())).unwrap();
+            let policy =
+                VerifyPolicy::parse(&fs::read(corpus.join(case["policy"].as_str().unwrap())).unwrap())
+                    .unwrap();
+            let reference = if case["useReference"].as_bool().unwrap() {
+                Some(&ref_field)
+            } else {
+                None
+            };
+            let report = verify::verify_gcode(&gcode, &policy, reference);
+            let expected = parse_verdict(case["expectedVerdict"].as_str().unwrap());
+            assert_eq!(report.verdict, expected, "case {id}: {:#?}", report.findings);
+            assert!(!report.authorizes_production, "case {id} must never authorize production");
+            assert!(!report.summary.measured_temperature_known);
+            assert!(!report.summary.physical_deposition_known);
+            // Canonical determinism check
+            assert_eq!(
+                report.to_canonical_json().unwrap(),
+                verify::verify_gcode(&gcode, &policy, reference)
+                    .to_canonical_json()
+                    .unwrap(),
+                "non-deterministic canonical report on {id}"
+            );
+
+            if let Some(check_name) = case["expectedCheck"].as_str() {
+                let check_id = parse_check_id(check_name);
+                assert_eq!(
+                    report.checks[&check_id], expected,
+                    "case {id} expected check {check_name}={expected:?}"
+                );
+            }
+            match category {
+                "clean_control" => {
+                    clean_total += 1;
+                    if report.verdict != Verdict::Pass {
+                        clean_fp += 1;
+                    }
+                }
+                "g6_mutation" => {
+                    assert_eq!(report.verdict, Verdict::Fail);
+                    g6_classes_failed.insert(case["g6Class"].as_u64().unwrap());
+                }
+                "unknown_control" => {
+                    assert_eq!(report.verdict, Verdict::Unknown);
+                    unknown_seen += 1;
+                }
+                other => panic!("unknown category '{other}'"),
+            }
+        }
+        assert_eq!(clean_fp, 0, "expected 0% clean-control false positives");
+        assert!(clean_total >= 5);
+        assert_eq!(
+            g6_classes_failed.len(),
+            10,
+            "expected 100% Fail recall across all 10 G6 mutation classes, got {g6_classes_failed:?}"
+        );
+        assert!(unknown_seen >= 1);
+    }
+
+    #[test]
+    fn live_verify_doctor_and_serve_stdio_works_without_orcaslicer_across_frozen_corpus() {
+        let exe = env!("CARGO_BIN_EXE_hiram-orca");
+        let home = TempHome::new("stdio");
+
+        // 1. Live `hiram-orca verify doctor` works with ZERO OrcaSlicer installed and empty HIRAM_HOME!
+        let doc_out = Command::new(exe)
+            .env_clear()
+            .env("HIRAM_HOME", &home.0)
+            .args(["verify", "doctor"])
+            .output()
+            .unwrap();
+        assert!(
+            doc_out.status.success(),
+            "verify doctor failed: {} {}",
+            String::from_utf8_lossy(&doc_out.stdout),
+            String::from_utf8_lossy(&doc_out.stderr)
+        );
+        let doctor: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+        assert_eq!(doctor["profile"], "orca-verify");
+        assert_eq!(doctor["jobKinds"], json!(["verify-fdm.v1"]));
+        assert_eq!(doctor["dialects"], json!(["marlin", "klipper"]));
+        assert_eq!(doctor["independentOfOrcaSlicer"], true);
+        assert!(!home.0.join("orca").exists(), "orca-verify must not touch $HIRAM_HOME/orca");
+
+        // 2. Pin-drift check: mismatched env pin blocks readiness cleanly without crashing.
+        let mut drift_proc = Command::new(exe)
+            .env_clear()
+            .env("HIRAM_HOME", &home.0)
+            .env("HIRAM_ORCA_VERIFY_RULES_SHA256", "0".repeat(64))
+            .args(["verify", "serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut din = drift_proc.stdin.take().unwrap();
+            let mut dout = BufReader::new(drift_proc.stdout.take().unwrap());
+            let caps = stdio_rpc(&mut din, &mut dout, "c-drift", None, "capabilities", json!({}), &[]);
+            assert_eq!(caps.0["ok"], true);
+            assert_eq!(caps.0["body"]["ready"], false);
+            assert_eq!(caps.0["body"]["blocked"], "pin_mismatch");
+        }
+        assert!(drift_proc.wait().unwrap().success());
+
+        // 3. Live `hiram-orca verify serve --stdio` across the ENTIRE frozen oracle corpus!
+        let mut child = Command::new(exe)
+            .env_clear()
+            .env("HIRAM_HOME", &home.0)
+            .args(["verify", "serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut guard = ChildGuard::new(child);
+
+        let caps = stdio_rpc(&mut stdin, &mut stdout, "c0", None, "capabilities", json!({}), &[]);
+        assert_eq!(caps.0["ok"], true);
+        let body = &caps.0["body"];
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["profile"], "orca-verify");
+        assert_eq!(body["jobKinds"], json!(["verify-fdm.v1"]));
+        assert_eq!(body["pins"], doctor["pins"]);
+        let authority = body["authority"].as_str().unwrap().to_owned();
+        let pins = body["pins"].clone();
+
+        let root = repo_root();
+        let corpus = root.join("spec/v1/verify-fdm");
+        let oracle: Value =
+            serde_json::from_slice(&fs::read(corpus.join("oracle.json")).unwrap()).unwrap();
+        let ref_bytes = fs::read(corpus.join(oracle["referenceGcode"].as_str().unwrap())).unwrap();
+        let ref_sha = sha256(&ref_bytes);
+
+        // Stage reference once (deduplicated across cases)
+        let put_ref = stdio_rpc(
+            &mut stdin,
+            &mut stdout,
+            "put-ref",
+            Some(&authority),
+            "put",
+            json!({"kind": "reference", "sha256": ref_sha, "bytes": ref_bytes.len()}),
+            &ref_bytes,
+        );
+        assert_eq!(put_ref.0["ok"], true);
+
+        let mut g6_failed = std::collections::BTreeSet::new();
+        let mut clean_ok = 0usize;
+        let mut unknown_ok = 0usize;
+
+        for (idx, case) in oracle["cases"].as_array().unwrap().iter().enumerate() {
+            let id = case["id"].as_str().unwrap();
+            let gcode_bytes = fs::read(corpus.join(case["gcode"].as_str().unwrap())).unwrap();
+            let policy_bytes = fs::read(corpus.join(case["policy"].as_str().unwrap())).unwrap();
+            let use_ref = case["useReference"].as_bool().unwrap();
+            let gsha = sha256(&gcode_bytes);
+            let psha = sha256(&policy_bytes);
+
+            let r_g = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("pg-{idx}"),
+                Some(&authority),
+                "put",
+                json!({"kind": "gcode", "sha256": gsha, "bytes": gcode_bytes.len()}),
+                &gcode_bytes,
+            );
+            assert_eq!(r_g.0["ok"], true, "put gcode failed for {id}: {}", r_g.0);
+
+            let r_p = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("pp-{idx}"),
+                Some(&authority),
+                "put",
+                json!({"kind": "policy", "sha256": psha, "bytes": policy_bytes.len()}),
+                &policy_bytes,
+            );
+            assert_eq!(r_p.0["ok"], true, "put policy failed for {id}: {}", r_p.0);
+
+            let mut mval = json!({
+                "kind": "verify-fdm.v1",
+                "pins": pins,
+                "gcode": {"sha256": gsha, "bytes": gcode_bytes.len()},
+                "policy": {"sha256": psha, "bytes": policy_bytes.len()},
+            });
+            if use_ref {
+                mval["reference"] = json!({"sha256": ref_sha, "bytes": ref_bytes.len()});
+            }
+            let manifest_bytes = serde_json::to_vec(&mval).unwrap();
+            let mh = sha256(&manifest_bytes);
+            let r_m = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("pm-{idx}"),
+                Some(&authority),
+                "put",
+                json!({"kind": "manifest", "sha256": mh, "bytes": manifest_bytes.len()}),
+                &manifest_bytes,
+            );
+            assert_eq!(r_m.0["ok"], true, "put manifest failed for {id}: {}", r_m.0);
+
+            let key = format!("stdio-{id}");
+            let r_s = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("sub-{idx}"),
+                Some(&authority),
+                "submit",
+                json!({"key": key, "manifestSha256": mh}),
+                &[],
+            );
+            assert_eq!(r_s.0["ok"], true, "submit failed for {id}: {}", r_s.0);
+
+            // Poll lookup until terminal
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let snap = loop {
+                let r_l = stdio_rpc(
+                    &mut stdin,
+                    &mut stdout,
+                    &format!("lu-{idx}"),
+                    Some(&authority),
+                    "lookup",
+                    json!({"key": key}),
+                    &[],
+                );
+                assert_eq!(r_l.0["ok"], true);
+                let state = r_l.0["body"]["state"].as_str().unwrap();
+                if matches!(state, "succeeded" | "failed" | "cancelled") {
+                    break r_l.0["body"].clone();
+                }
+                assert!(Instant::now() < deadline, "timeout waiting for {id}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(snap["state"], "succeeded", "case {id} failed execution: {snap}");
+            let rhash = snap["receiptSha256"].as_str().unwrap();
+
+            let r_rec = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("gr-{idx}"),
+                Some(&authority),
+                "get",
+                json!({"key": key, "receiptSha256": rhash, "role": "receipt"}),
+                &[],
+            );
+            assert_eq!(r_rec.0["ok"], true);
+            assert_eq!(sha256(&r_rec.1), rhash);
+            VerifyFdmManifest::parse(&manifest_bytes)
+                .unwrap()
+                .verify_terminal(&r_rec.1, &snap)
+                .unwrap();
+
+            let r_fin = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("gf-{idx}"),
+                Some(&authority),
+                "get",
+                json!({"key": key, "receiptSha256": rhash, "role": "findings"}),
+                &[],
+            );
+            assert_eq!(r_fin.0["ok"], true);
+            let findings: VerifyFdmFindings = serde_json::from_slice(&r_fin.1).unwrap();
+
+            let r_rep = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("gp-{idx}"),
+                Some(&authority),
+                "get",
+                json!({"key": key, "receiptSha256": rhash, "role": "report"}),
+                &[],
+            );
+            assert_eq!(r_rep.0["ok"], true);
+            let report: VerifyReport = serde_json::from_slice(&r_rep.1).unwrap();
+
+            let expected = parse_verdict(case["expectedVerdict"].as_str().unwrap());
+            assert_eq!(findings.verdict, expected, "live stdio verdict mismatch for {id}");
+            assert_eq!(report.verdict, expected);
+            assert!(!findings.authorizes_production);
+            assert!(!report.authorizes_production);
+            assert_eq!(findings.gcode_sha256, gsha);
+            assert_eq!(findings.policy_sha256, psha);
+            if let Some(check_name) = case["expectedCheck"].as_str() {
+                let cid = parse_check_id(check_name);
+                assert_eq!(findings.checks[&cid], expected);
+            }
+            match case["category"].as_str().unwrap() {
+                "clean_control" => clean_ok += 1,
+                "g6_mutation" => {
+                    g6_failed.insert(case["g6Class"].as_u64().unwrap());
+                }
+                "unknown_control" => unknown_ok += 1,
+                _ => unreachable!(),
+            }
+
+            let r_ack = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("ack-{idx}"),
+                Some(&authority),
+                "ack",
+                json!({"key": key, "receiptSha256": rhash}),
+                &[],
+            );
+            assert_eq!(r_ack.0["ok"], true);
+            assert_eq!(r_ack.0["body"]["availability"], "acknowledged");
+        }
+
+        assert_eq!(g6_failed.len(), 10, "live stdio must fail all 10 G6 mutation classes");
+        assert!(clean_ok >= 5);
+        assert_eq!(unknown_ok, 1);
+
+        // Close stdin -> worker must exit cleanly with exit code 0 and zero trailing stdout bytes.
+        drop(stdin);
+        let mut trailing = Vec::new();
+        stdout.read_to_end(&mut trailing).unwrap();
+        assert!(trailing.is_empty(), "unexpected trailing stdout on stdio close");
+        let status = guard.0.take().unwrap().wait().unwrap();
+        assert!(status.success(), "verify serve --stdio exited with {status}");
+    }
+
+    fn wait_for_uds_capabilities(verify_home: &Path, server: &mut ChildGuard) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(child) = server.0.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                let mut err_buf = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut err_buf);
+                }
+                panic!(
+                    "orca-verify server exited early with {status}; stderr: {err_buf:?}"
+                );
+            }
+            let last_err = match verify_service::call_verify(
+                verify_home,
+                None,
+                "capabilities",
+                json!({}),
+                vec![],
+            ) {
+                Ok(Reply(frame, _)) if frame["ok"] == true => return frame["body"].clone(),
+                Ok(Reply(frame, _)) => panic!("unexpected capabilities frame: {frame}"),
+                Err(e) => e,
+            };
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for orca-verify UDS socket (last_err={last_err}, sock_exists={})",
+                verify_home.join("run/worker.sock").exists()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn poll_uds_terminal(verify_home: &Path, authority: &str, key: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let reply = verify_service::call_verify(
+                verify_home,
+                Some(authority),
+                "lookup",
+                json!({"key": key}),
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(reply.0["ok"], true, "lookup failed: {}", reply.0);
+            let state = reply.0["body"]["state"].as_str().unwrap();
+            if matches!(state, "succeeded" | "failed" | "cancelled") {
+                return reply.0["body"].clone();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {key}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn live_verify_serve_uds_package_provenance_tamper_and_restart_recovery() {
+        let exe = env!("CARGO_BIN_EXE_hiram-orca");
+        let home = TempHome::new("uds");
+        let verify_home = home.0.join("orca-verify");
+
+        let spawn_server = || {
+            ChildGuard::new(
+                Command::new(exe)
+                    .env_clear()
+                    .env("HIRAM_HOME", &home.0)
+                    .args(["verify", "serve"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+
+        let mut server = spawn_server();
+        let caps = wait_for_uds_capabilities(&verify_home, &mut server);
+        assert_eq!(caps["ready"], true);
+        assert_eq!(caps["profile"], "orca-verify");
+        assert_eq!(caps["jobKinds"], json!(["verify-fdm.v1"]));
+        let authority = caps["authority"].as_str().unwrap().to_owned();
+        let pins = caps["pins"].clone();
+        assert!(!home.0.join("orca").exists(), "orca-verify UDS must stay independent of orca/");
+
+        let corpus = repo_root().join("spec/v1/verify-fdm");
+        let clean_gcode = fs::read(corpus.join("clean_annulus.gcode")).unwrap();
+        let clean_gcode_sha = sha256(&clean_gcode);
+        let clean_md5 = md5_hex_test(&clean_gcode);
+        let settings_bytes = br#"{"printer_model":"Bambu Lab A1 mini","layer_height":"0.2"}"#;
+        let settings_sha = sha256(settings_bytes);
+        let slice_receipt_sha = "7".repeat(64);
+
+        let valid_pkg = pack_zip(&[
+            ("Metadata/plate_1.gcode", &clean_gcode),
+            ("Metadata/plate_1.gcode.md5", clean_md5.as_bytes()),
+            ("Metadata/project_settings.config", settings_bytes),
+        ]);
+
+        let mut pinned_policy = VerifyPolicy::a1_mini_pla_annulus_fixture();
+        pinned_policy.slice_receipt_sha256 = Some(slice_receipt_sha.clone());
+        pinned_policy.expected_gcode_sha256 = Some(clean_gcode_sha.clone());
+        pinned_policy.expected_effective_settings_sha256 = Some(settings_sha.clone());
+        let policy_bytes = serde_json::to_vec(&pinned_policy).unwrap();
+        let policy_sha = sha256(&policy_bytes);
+
+        let submit_pkg = |key: &str, pkg: &[u8], pol: &[u8]| -> (Value, Vec<u8>) {
+            let pkg_sha = sha256(pkg);
+            let pol_sha = sha256(pol);
+            let r1 = verify_service::call_verify(
+                &verify_home,
+                Some(&authority),
+                "put",
+                json!({"kind": "package", "sha256": pkg_sha, "bytes": pkg.len()}),
+                pkg.to_vec(),
+            )
+            .unwrap();
+            assert_eq!(r1.0["ok"], true, "put package failed: {}", r1.0);
+            let r2 = verify_service::call_verify(
+                &verify_home,
+                Some(&authority),
+                "put",
+                json!({"kind": "policy", "sha256": pol_sha, "bytes": pol.len()}),
+                pol.to_vec(),
+            )
+            .unwrap();
+            assert_eq!(r2.0["ok"], true, "put policy failed: {}", r2.0);
+            let manifest = serde_json::to_vec(&json!({
+                "kind": "verify-fdm.v1",
+                "pins": pins,
+                "package": {"sha256": pkg_sha, "bytes": pkg.len()},
+                "policy": {"sha256": pol_sha, "bytes": pol.len()},
+            }))
+            .unwrap();
+            let mh = sha256(&manifest);
+            let r3 = verify_service::call_verify(
+                &verify_home,
+                Some(&authority),
+                "put",
+                json!({"kind": "manifest", "sha256": mh, "bytes": manifest.len()}),
+                manifest.clone(),
+            )
+            .unwrap();
+            assert_eq!(r3.0["ok"], true);
+            let r4 = verify_service::call_verify(
+                &verify_home,
+                Some(&authority),
+                "submit",
+                json!({"key": key, "manifestSha256": mh}),
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(r4.0["ok"], true, "submit failed: {}", r4.0);
+            (poll_uds_terminal(&verify_home, &authority, key), manifest)
+        };
+
+        // A. Valid .gcode.3mf passes provenance cross-check and independent verification.
+        let (snap_ok, manifest_ok) = submit_pkg("pkg-clean", &valid_pkg, &policy_bytes);
+        assert_eq!(snap_ok["state"], "succeeded");
+        let rhash_ok = snap_ok["receiptSha256"].as_str().unwrap().to_owned();
+        let rec_ok = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-clean", "receiptSha256": rhash_ok, "role": "receipt"}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(sha256(&rec_ok.1), rhash_ok);
+        VerifyFdmManifest::parse(&manifest_ok)
+            .unwrap()
+            .verify_terminal(&rec_ok.1, &snap_ok)
+            .unwrap();
+
+        let fin_ok = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-clean", "receiptSha256": rhash_ok, "role": "findings"}),
+            vec![],
+        )
+        .unwrap();
+        let findings_ok: VerifyFdmFindings = serde_json::from_slice(&fin_ok.1).unwrap();
+        assert_eq!(findings_ok.verdict, Verdict::Pass);
+        assert!(!findings_ok.authorizes_production);
+        assert_eq!(findings_ok.input_kind, "package");
+        assert_eq!(findings_ok.gcode_sha256, clean_gcode_sha);
+        assert_eq!(findings_ok.policy_sha256, policy_sha);
+        assert_eq!(findings_ok.effective_settings_sha256.as_deref(), Some(settings_sha.as_str()));
+        assert_eq!(findings_ok.slice_receipt_sha256.as_deref(), Some(slice_receipt_sha.as_str()));
+
+        // B. Tampered `Metadata/plate_1.gcode` inside `.gcode.3mf` (even with updated MD5!) -> `digest_mismatch`
+        let mut tampered_gcode = clean_gcode.clone();
+        tampered_gcode.extend_from_slice(b"; tampered\n");
+        let tampered_md5 = md5_hex_test(&tampered_gcode);
+        let tampered_gcode_pkg = pack_zip(&[
+            ("Metadata/plate_1.gcode", &tampered_gcode),
+            ("Metadata/plate_1.gcode.md5", tampered_md5.as_bytes()),
+            ("Metadata/project_settings.config", settings_bytes),
+        ]);
+        let (snap_tamper_g, manifest_tamper_g) =
+            submit_pkg("pkg-tamper-gcode", &tampered_gcode_pkg, &policy_bytes);
+        assert_eq!(snap_tamper_g["state"], "failed");
+        assert_eq!(snap_tamper_g["code"], "digest_mismatch");
+        let rh_tg = snap_tamper_g["receiptSha256"].as_str().unwrap();
+        let rec_tg = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-tamper-gcode", "receiptSha256": rh_tg, "role": "receipt"}),
+            vec![],
+        )
+        .unwrap();
+        VerifyFdmManifest::parse(&manifest_tamper_g)
+            .unwrap()
+            .verify_terminal(&rec_tg.1, &snap_tamper_g)
+            .unwrap();
+        let rec_tg_json: Value = serde_json::from_slice(&rec_tg.1).unwrap();
+        assert_eq!(rec_tg_json["artifacts"], json!([]));
+
+        // C. Tampered `Metadata/project_settings.config` inside `.gcode.3mf` -> `digest_mismatch`
+        let tampered_settings = br#"{"printer_model":"Bambu Lab A1 mini","layer_height":"0.28"}"#;
+        let tampered_settings_pkg = pack_zip(&[
+            ("Metadata/plate_1.gcode", &clean_gcode),
+            ("Metadata/plate_1.gcode.md5", clean_md5.as_bytes()),
+            ("Metadata/project_settings.config", tampered_settings),
+        ]);
+        let (snap_tamper_s, _) =
+            submit_pkg("pkg-tamper-settings", &tampered_settings_pkg, &policy_bytes);
+        assert_eq!(snap_tamper_s["state"], "failed");
+        assert_eq!(snap_tamper_s["code"], "digest_mismatch");
+
+        // D. Corrupt non-ZIP archive -> isolated child returns `invalid_archive`, supervisor stays healthy
+        let (snap_bad_zip, _) = submit_pkg("pkg-corrupt-zip", b"NOT_A_ZIP_ARCHIVE", &policy_bytes);
+        assert_eq!(snap_bad_zip["state"], "failed");
+        assert_eq!(snap_bad_zip["code"], "invalid_archive");
+
+        // E. Abrupt worker SIGKILL + restart recovery preserves authority, receipts, artifacts & admits new work
+        server.kill_and_wait();
+        let mut server2 = spawn_server();
+        let caps2 = wait_for_uds_capabilities(&verify_home, &mut server2);
+        assert_eq!(caps2["ready"], true);
+        assert_eq!(caps2["authority"], authority, "authority must survive worker restart");
+
+        // Prior un-ACKed receipt and findings remain byte-identical after restart
+        let rec_after = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-clean", "receiptSha256": rhash_ok, "role": "receipt"}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(rec_after.1, rec_ok.1);
+        let fin_after = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-clean", "receiptSha256": rhash_ok, "role": "findings"}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(fin_after.1, fin_ok.1);
+
+        // Explicit ACK succeeds post-restart
+        let ack = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "ack",
+            json!({"key": "pkg-clean", "receiptSha256": rhash_ok}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(ack.0["ok"], true);
+        assert_eq!(ack.0["body"]["availability"], "acknowledged");
+
+        // Fresh post-restart job (flow ceiling violation) executes cleanly to Fail
+        let bad_gcode = fs::read(corpus.join("mut04_flow_ceiling.gcode")).unwrap();
+        let plain_policy = fs::read(corpus.join("policy_a1_mini_annulus.json")).unwrap();
+        let bad_pkg = pack_zip(&[("Metadata/plate_1.gcode", &bad_gcode)]);
+        let (snap_post, _) = submit_pkg("pkg-post-restart-fail", &bad_pkg, &plain_policy);
+        assert_eq!(snap_post["state"], "succeeded");
+        let rh_post = snap_post["receiptSha256"].as_str().unwrap();
+        let fin_post = verify_service::call_verify(
+            &verify_home,
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-post-restart-fail", "receiptSha256": rh_post, "role": "findings"}),
+            vec![],
+        )
+        .unwrap();
+        let parsed_post: VerifyFdmFindings = serde_json::from_slice(&fin_post.1).unwrap();
+        assert_eq!(parsed_post.verdict, Verdict::Fail);
+        assert_eq!(parsed_post.checks[&CheckId::VolumetricFlow], Verdict::Fail);
+        assert!(!parsed_post.authorizes_production);
+
+        server2.kill_and_wait();
+        let _ = VERIFY_FDM;
+    }
+
+    #[test]
+    fn zip_hidden_child_dispatch_validate_project_and_inspect_package() {
+        let exe = env!("CARGO_BIN_EXE_hiram-orca");
+
+        // 1. `__validate-project` dispatches cleanly with env_clear() (zero HIRAM_HOME/locks)
+        let validate_boundary =
+            SubprocessBoundary::new(exe, vec!["__validate-project".to_owned()]);
+        assert_eq!(
+            project::validate_custom_project_via_subprocess(BASELINE, &validate_boundary),
+            Ok(())
+        );
+        assert_eq!(
+            project::validate_custom_project_via_subprocess(b"not-a-3mf", &validate_boundary),
+            Err("bad_project")
+        );
+
+        // 2. `__inspect-package` dispatches cleanly with env_clear() (zero HIRAM_HOME/locks)
+        let gcode = b"; synthetic clean\nG90\nM83\nM109 S210\nG1 Z0.2 F6000\nG1 X80 Y90\nG1 X95 Y90 E0.5\n";
+        let stats = json!({
+            "version": 1,
+            "generator": "OrcaSlicer 2.5.3",
+            "units": {"time": "s", "weight": "g"},
+            "summary": {"layer_count": 30, "time": 744.684, "weight": 2.1968}
+        })
+        .to_string()
+        .into_bytes();
+        let settings = json!({
+            "inherits_group": [
+                "0.20mm Standard @BBL A1M",
+                "Generic PLA @BBL A1M",
+                "Bambu Lab A1 mini 0.4 nozzle"
+            ],
+            "printer_settings_id": "Orca Worker machine",
+            "print_settings_id": "Orca Worker process",
+            "filament_settings_id": ["Orca Worker filament"],
+            "printer_model": "Bambu Lab A1 mini",
+            "gcode_flavor": "marlin",
+            "post_process": [],
+            "filament_type": ["PLA"],
+            "sparse_infill_density": "15%",
+            "nozzle_diameter": ["0.4"],
+            "layer_height": "0.2"
+        })
+        .to_string()
+        .into_bytes();
+        let model = br#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<resources><object id="3" type="model"><components>
+<component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+</components></object></resources>
+<build><item objectid="3" transform="1 0 0 0 1 0 0 0 1 90 90 3" printable="1"/></build>
+</model>"#;
+        let model_settings = br#"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+<object id="3"><part id="1" subtype="normal_part"/></object>
+<plate><model_instance/></plate>
+</config>"#;
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>"#;
+        let rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>"#;
+        let pkg = pack_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", rels),
+            ("3D/3dmodel.model", model),
+            ("Metadata/plate_1.gcode", gcode),
+            ("Metadata/plate_1.statistics.json", &stats),
+            ("Metadata/project_settings.config", &settings),
+            ("Metadata/model_settings.config", model_settings),
+        ]);
+
+        let inspect_boundary =
+            SubprocessBoundary::new(exe, vec!["__inspect-package".to_owned()]);
+        let report_bytes =
+            inspect::report_via_subprocess(&pkg, gcode, BASELINE, 42, &inspect_boundary).unwrap();
+        let report: Value = serde_json::from_slice(&report_bytes).unwrap();
+        assert_eq!(report["v"], 1);
+        assert_eq!(report["gcodeSha256"], sha256(gcode));
+        assert_eq!(report["validation"]["strict"], true);
+
+        // Sidecar mismatch rejected cleanly across subprocess boundary
+        assert_eq!(
+            inspect::report_via_subprocess(&pkg, b"; altered\n", BASELINE, 42, &inspect_boundary),
+            Err("invalid_output")
+        );
+    }
+}

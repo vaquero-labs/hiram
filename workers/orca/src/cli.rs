@@ -1,4 +1,7 @@
-use crate::{Result, client::call, orca::{Config, Engine}, protocol::*, service, sha256, tools};
+use crate::{
+    Result, client::call, orca::{Config, Engine}, protocol::*, service, sha256, tools,
+    verify_service,
+};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,6 +15,7 @@ const HELP: &str = "Hiram Orca • headless slicing for manufacturing automation
   demo [--out NEW_DIR]       Slice the bundled test part into result/ or NEW_DIR
   slice --project FILE --out NEW_DIR
   doctor | serve [--stdio] | capabilities
+  verify doctor | verify serve [--stdio]
   manifest --project FILE
   run --project FILE --out NEW_DIR < MANIFEST
   submit --key KEY --project FILE [--labels FILE] < MANIFEST
@@ -39,27 +43,30 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn home_dir() -> Result<PathBuf> {
+fn hiram_root() -> Result<PathBuf> {
     use std::env;
     let absolute = |path| {
         let p = PathBuf::from(path);
         if !p.is_absolute() { return Err("bad_config"); }
         Ok(p)
     };
-    let root = if let Some(home) = env::var_os("HIRAM_HOME") {
-        absolute(home)?
+    if let Some(home) = env::var_os("HIRAM_HOME") {
+        absolute(home)
     } else if let Some(source) = env::var_os("HIRAM_ORCA_SOURCE_ROOT") {
-        absolute(source)?.join(".hiram")
+        Ok(absolute(source)?.join(".hiram"))
     } else {
         let exe = env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "bad_config")?;
         let bin = exe.parent().ok_or("bad_config")?;
         if bin.ends_with("bin") && bin.join("hiram").is_file() && bin.join("hiram-orca").is_file() {
-            bin.parent().unwrap().to_owned()
+            Ok(bin.parent().unwrap().to_owned())
         } else {
-            env::home_dir().filter(|p| p.is_absolute()).ok_or("bad_config")?.join(".hiram")
+            Ok(env::home_dir().filter(|p| p.is_absolute()).ok_or("bad_config")?.join(".hiram"))
         }
-    };
-    Ok(root.join("orca"))
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    Ok(hiram_root()?.join("orca"))
 }
 
 fn one_shot(home: &Path, input: &[u8], output: &Path, timeout: u64, supplied: bool) -> Result<Value> {
@@ -165,6 +172,26 @@ fn run(home: &Path, args: &[String]) -> Result<Value> {
 }
 
 pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
+    // Hidden isolated child modes: zero home_dir/config/supervisor lock access and pure stdio.
+    match args.as_slice() {
+        [mode] if mode == "__validate-project" => {
+            return match crate::project::run_project_validator_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        [mode] if mode == "__inspect-package" => {
+            return match crate::inspect::run_inspect_validator_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        [mode, pin] if mode == "__verify_fdm" => {
+            return verify_service::child_entry(pin);
+        }
+        _ => {}
+    }
+
     if args == ["--version"] || args == ["-V"] {
         println!("hiram-orca {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -173,22 +200,33 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
         println!("{HELP}\n\nLocal tools\n{}", tools::HELP);
         return ExitCode::SUCCESS;
     }
-    let result = match home_dir() {
-        Ok(home) => {
-            if let Some(result) = tools::command(&home, &args, layout) {
-                return match result {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(error) => {
-                        eprintln!("hiram-orca {} failed ({error})", args[0]);
-                        ExitCode::FAILURE
-                    }
-                };
+    if args[0] == "verify" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        println!("Hiram Orca Verify • independent FDM G-code verifier (verify-fdm.v1)\n\n  verify doctor\n  verify serve [--stdio]");
+        return ExitCode::SUCCESS;
+    }
+
+    let stdio_mode = args == ["serve", "--stdio"] || args == ["verify", "serve", "--stdio"];
+    let result = if args[0] == "verify" {
+        hiram_root().and_then(|root| verify_service::run_verify_cli(&root, &args[1..]))
+    } else {
+        match home_dir() {
+            Ok(home) => {
+                if let Some(result) = tools::command(&home, &args, layout) {
+                    return match result {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(error) => {
+                            eprintln!("hiram-orca {} failed ({error})", args[0]);
+                            ExitCode::FAILURE
+                        }
+                    };
+                }
+                run(&home, &args)
             }
-            run(&home, &args)
+            Err(code) => Err(code),
         }
-        Err(code) => Err(code),
-    }.unwrap_or_else(|code| response("local", Err(code)).0);
-    if args == ["serve", "--stdio"] {
+    }
+    .unwrap_or_else(|code| response("local", Err(code)).0);
+    if stdio_mode {
         if !result.is_null() { eprintln!("{result}"); }
     } else {
         println!("{result}");
@@ -196,11 +234,12 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
     let code = match result["error"]["code"].as_str() {
         None => 0,
         Some("key_conflict" | "receipt_mismatch") => 3,
-        Some("engine_failed" | "deadline" | "invalid_output" | "profile_mismatch" |
-             "modifier_mismatch" | "placement_mismatch" | "resource_limit") => 5,
-        Some("bad_project" | "bad_manifest" | "bad_arguments" | "bad_request" |
-             "bad_frame" | "bad_size" | "bad_config" | "digest_mismatch" |
-             "authority_required" | "unknown_key") => 2,
+        Some("engine_failed" | "deadline" | "invalid_output" | "invalid_archive"
+             | "profile_mismatch" | "modifier_mismatch" | "placement_mismatch"
+             | "resource_limit" | "verification_failed") => 5,
+        Some("bad_project" | "bad_manifest" | "bad_policy" | "bad_arguments" | "bad_request"
+             | "bad_frame" | "bad_size" | "bad_config" | "digest_mismatch"
+             | "authority_required" | "unknown_key") => 2,
         _ => 4,
     };
     ExitCode::from(code)
