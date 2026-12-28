@@ -1,13 +1,19 @@
-.PHONY: build offline install package check check-web prove prove-stdio perf bench examples prepare
+.PHONY: build build-embedded build-slim offline install package check check-web prove prove-stdio perf bench examples prepare
 export HIRAM_ORCA_SOURCE_ROOT ?= $(abspath ../..)
 WORKER := ../../target/release/hiram-orca
+SLIM_WORKER := ../../target/slim/release/hiram-orca
 JOBS ?= 100
 WORKERS ?= 1
 
-build:
-	$(MAKE) -C ../.. build IMAGE="$(if $(IMAGE),$(abspath $(IMAGE)))"
+build: build-embedded
 
-offline: build
+build-embedded:
+	$(MAKE) -C ../.. build-embedded IMAGE="$(if $(IMAGE),$(abspath $(IMAGE)))"
+
+build-slim:
+	$(MAKE) -C ../.. build-slim-orca
+
+offline: build-embedded
 	mkdir -p ../../target/offline/release
 	cp ../../target/release/hiram ../../target/offline/release/hiram
 

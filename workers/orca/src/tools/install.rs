@@ -1,17 +1,19 @@
 //! Stage on the destination volume, verify the pack, then atomically publish the worker.
-use super::{NOTICES, Result, Scratch, checksums, installed_digest, new_dir, save};
+use super::{Result, Scratch, checksums, installed_digest, new_dir, render_notices, save};
 use crate::journal::private_dir;
 use crate::orca::{
     Config, Engine,
     pack::{PROFILES, managed_asset},
 };
 use crate::{platform, sqlite::Db};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::env;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+include!("../../embed_policy.rs");
 
 const PACK: &str = "orca-2.5.3";
 const RELEASE: &str = "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.3";
@@ -20,6 +22,40 @@ const RELEASE: &str = "https://github.com/OrcaSlicer/OrcaSlicer/releases/downloa
 static IMAGE: Option<&[u8]> = Some(include_bytes!(env!("HIRAM_ORCA_EMBED_PATH")));
 #[cfg(not(embedded_engine))]
 static IMAGE: Option<&[u8]> = None;
+
+pub fn build_flavor() -> &'static str {
+    env!("HIRAM_ORCA_BUILD_FLAVOR")
+}
+
+pub fn embedded_image_info() -> Option<(&'static str, &'static str, usize)> {
+    #[cfg(embedded_engine)]
+    {
+        IMAGE.map(|bytes| (env!("HIRAM_ORCA_EMBED_NAME"), env!("HIRAM_ORCA_EMBED_SHA256"), bytes.len()))
+    }
+    #[cfg(not(embedded_engine))]
+    {
+        None
+    }
+}
+
+pub fn content_inventory(layout: super::Layout) -> Value {
+    let embedded = embedded_image_info().map(|(name, sha, bytes)| {
+        json!({"name": name, "sha256": sha, "bytes": bytes})
+    });
+    json!({
+        "artifact": if layout == super::Layout::Unified { "hiram" } else { "hiram-orca" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "license": "AGPL-3.0-only",
+        "flavor": build_flavor(),
+        "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        "linksOcct": layout == super::Layout::Unified,
+        "embedsNistFtc09": layout == super::Layout::Unified,
+        "linksLibarchive": false,
+        "embedsOrcaImage": embedded.is_some(),
+        "embeddedImage": embedded,
+        "embeddedFixtures": ["baseline.3mf", "reinforced.3mf", "box.3mf", "lid.stl"]
+    })
+}
 
 struct Local {
     cli: PathBuf,
@@ -126,7 +162,7 @@ fn presets(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn managed(stage: &Path, source: Option<&Path>) -> Result<(PathBuf, &'static str)> {
+fn managed(stage: &Path, source: Option<&Path>, offline: bool) -> Result<(PathBuf, &'static str)> {
     let (name, expected) =
         managed_asset().map_err(|_| "No managed image for this host. Supply a pinned local CLI")?;
     let asset = stage.join(name);
@@ -143,6 +179,12 @@ fn managed(stage: &Path, source: Option<&Path>) -> Result<(PathBuf, &'static str
                 return Ok((extract(&asset, stage)?, expected));
             }
             fs::remove_file(&asset)?;
+        }
+        if offline {
+            return Err(
+                "Slim build has no embedded OrcaSlicer image; supply --from-file IMAGE or HIRAM_ORCA_CLI"
+                    .into(),
+            );
         }
         checked(
             Command::new("/usr/bin/curl")
@@ -169,7 +211,7 @@ fn managed(stage: &Path, source: Option<&Path>) -> Result<(PathBuf, &'static str
     Ok((extract(&asset, stage)?, expected))
 }
 
-fn stage_pack(stage: &Path, local: Option<&Local>, source: Option<&Path>) -> Result<()> {
+fn stage_pack(stage: &Path, local: Option<&Local>, source: Option<&Path>, offline: bool) -> Result<()> {
     let pack = stage.join(PACK);
     let (launcher, expected) = if let Some(local) = local {
         let profiles = pack.join("profiles");
@@ -179,7 +221,7 @@ fn stage_pack(stage: &Path, local: Option<&Local>, source: Option<&Path>) -> Res
         }
         (local.cli.clone(), local.digest.as_str())
     } else {
-        managed(stage, source)?
+        managed(stage, source, offline)?
     };
     let mut manifest = json!({"version":"2.5.3", "launcher":launcher,
                               "launcherSha256":installed_digest(&pack.join(&launcher))?});
@@ -258,16 +300,22 @@ fn publish_worker(home: &Path, stage: &Path, binary: &Path, expected: &str) -> R
 
 pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Result<()> {
     let mut source = None;
-    let (mut link, mut engine_only) = (false, false);
+    let (mut link, mut engine_only, mut offline) = (false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--from-file" if source.is_none() => {
                 source = Some(Path::new(args.next().ok_or("Missing image")?))
             }
+            "--offline" if !offline => offline = true,
             "--link" if !link && !engine_only => link = true,
             "--engine-only" if !engine_only && !link => engine_only = true,
-            _ => return Err("Usage: install [--from-file IMAGE] [--link | --engine-only]".into()),
+            _ => {
+                return Err(
+                    "Usage: install [--from-file IMAGE] [--offline] [--link | --engine-only]"
+                        .into(),
+                );
+            }
         }
     }
     let local = local_cli()?;
@@ -315,7 +363,7 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
     let pack = home.join(PACK);
     let fresh = !pack.try_exists()?;
     let base = if fresh {
-        stage_pack(stage.path(), local.as_ref(), source)?;
+        stage_pack(stage.path(), local.as_ref(), source, offline)?;
         stage.path()
     } else {
         &home
@@ -348,7 +396,20 @@ pub(super) fn run(default: &Path, args: &[String], layout: super::Layout) -> Res
             if !path.is_symlink() { symlink(target, path)?; }
         }
     }
-    println!("{}", json!({"home":root,"orca":home,"pins":checked.pins,"links":links,"engineOnly":engine_only}));
+    let embedded = embedded_image_info()
+        .map(|(name, sha, bytes)| json!({"name": name, "sha256": sha, "bytes": bytes}));
+    println!(
+        "{}",
+        json!({
+            "home": root,
+            "orca": home,
+            "flavor": build_flavor(),
+            "embeddedImage": embedded,
+            "pins": checked.pins,
+            "links": links,
+            "engineOnly": engine_only
+        })
+    );
     Ok(())
 }
 
@@ -429,7 +490,10 @@ pub(super) fn publish(home: &Path, stage: &Path, layout: super::Layout) -> Resul
 
 pub(super) fn package(args: &[String], layout: super::Layout) -> Result<()> {
     if IMAGE.is_none() {
-        return Err("Run make build to embed the reviewed OrcaSlicer image before packaging".into());
+        return Err(
+            "Slim build has no embedded OrcaSlicer image. Run make build-embedded (or set HIRAM_ORCA_EMBED_IMAGE=vendored) before packaging"
+                .into(),
+        );
     }
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err("The release preview currently supports Apple silicon".into());
@@ -454,7 +518,7 @@ pub(super) fn package(args: &[String], layout: super::Layout) -> Result<()> {
         .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
     save(&dir.join("install.sh"), script)?;
     fs::set_permissions(dir.join("install.sh"), Permissions::from_mode(0o755))?;
-    save(&dir.join("NOTICES.txt"), NOTICES)?;
+    save(&dir.join("NOTICES.txt"), render_notices(layout))?;
     checksums(dir)?;
     println!("Staged v{} for Darwin arm64 in {}", env!("CARGO_PKG_VERSION"), dir.display());
     Ok(())

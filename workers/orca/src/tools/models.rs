@@ -1,7 +1,7 @@
 //! Deterministic, single-body 3MF models with headless preview images.
 mod encoding;
 
-use super::{NOTICES, Result, new_dir, save};
+use super::{Result, model_notices, new_dir, save};
 use crate::{archive, project, protocol::MAX_PROJECT, sha256};
 use encoding::{WIDTH, png, zip};
 use serde_json::json;
@@ -254,7 +254,7 @@ pub(super) fn prepare(args: &[String]) -> Result<()> {
     for (name, data) in models {
         save(&dir.join(format!("{name}.3mf")), data)?;
     }
-    save(&dir.join("NOTICES.txt"), NOTICES)?;
+    save(&dir.join("NOTICES.txt"), model_notices())?;
     let config = json!({"approvedProjects":approved});
     save(&dir.join("worker.json"), format!("{config:#}\n"))?;
     println!("{config}");
