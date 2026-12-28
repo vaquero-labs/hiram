@@ -1,0 +1,24 @@
+[workspace] # removed at M2B merge
+
+[package]
+name = "hiram-gpu-exec"
+version = "0.0.2-beta"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "hiram_gpu_exec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hiram-gpu-exec"
+path = "src/main.rs"
+
+[dependencies]
+
+[features]
+default = []
+# Opt-in Linux Vulkan compute backend (zero external crates: uses dynamic libvulkan.so.1 C-ABI
+# loader with VK_KHR_shader_atomic_int64 fail-closed check and CPU/virtual adapter rejection).
+vulkan = []

@@ -1,0 +1,801 @@
+//! Comprehensive tests for `hiram-gpu-exec` (`DEVICE` — `G9`):
+//! - Linux cgroup `dmem.{max,current}` parsing & VRAM clamping
+//! - NVIDIA MIG acceptance vs forbidden CUDA MPS fail-closed rejection
+//! - `<=250 ms` command-buffer batch slicing
+//! - Software Vulkan ICD (`lvp_icd.json`) & `VK_PHYSICAL_DEVICE_TYPE_CPU` / `VIRTUAL_GPU` fail-closed rejection
+//! - `VK_KHR_shader_atomic_int64` fail-closed requirement (under `--features vulkan`)
+//! - `MTLBinaryArchive` cache key pinning `(registryID, osVersion, mslSourceSha256)` & live/sandbox Metal probe
+//! - Sparse 64x64 Tri-Dexel 64-bit `((z_10nm << 32) | seg_id)` forward == reverse bit-exactness
+//! - FDM stadium-capsule + CAD SDF diff `0.1 pL` `u32` atomic accuracy & forward == reverse bit-exactness
+//! - All 4 `G9` fault-injection hooks + `InfiniteLoopTimeout`
+//! - Supervised headless binary `hiram-gpu-exec` length-framed stdio IPC round-trip
+
+use hiram_gpu_exec::cpu_ref::{cpu_fdm_bead, cpu_screen_tasks, cpu_stock_cut};
+use hiram_gpu_exec::fault::FaultInjection;
+use hiram_gpu_exec::ipc::{
+    CERT_FLAG_RING_OVERFLOW, FdmBeadRequest, GpuCutSegment, GpuFdmBead, GpuFdmParams,
+    GpuMeshBounds, GpuStockGridParams, GpuTaskInput, GpuTileCoord, OP_FDM_BEAD, OP_PROBE_DEVICE,
+    OP_SCREEN_TASKS, OP_STOCK_CUT, SLOT_CANDIDATE, SLOT_EXCLUDED, SLOT_UNSET,
+    STATUS_DEVICE_UNAVAILABLE, STATUS_OK, STATUS_SOFTWARE_ADAPTER_REJECTED,
+    STATUS_TIMEOUT_OR_GPU_ERROR, ScreenTasksRequest, StockCutRequest, decode_fdm_response,
+    decode_screen_response, decode_stock_response, encode_fdm_request, encode_screen_request,
+    encode_stock_request, encode_z_hi_10nm, pack_stock_cell, read_frame, unpack_stock_cell,
+    write_frame,
+};
+use hiram_gpu_exec::limits::{
+    DEFAULT_DMEM_MARGIN_BYTES, DEFAULT_VRAM_CAP_BYTES, ExecutionMode, GpuIsolationMode, LimitError,
+    MAX_COMMAND_BUFFER_MS, PhysicalDeviceType, REQUIRED_VK_LOADER_DRIVERS_DISABLE,
+    clamp_vram_budget, detect_multi_tenant_isolation_from_env, loader_disables_lavapipe,
+    read_cgroup_dmem_from_dir, slice_batches_for_deadline, validate_vulkan_adapter,
+    validate_vulkan_icd_env,
+};
+use hiram_gpu_exec::metal::{
+    binary_archive_cache_path, msl_bundle_sha256, probe_device, warmup_binary_archive,
+};
+use hiram_gpu_exec::sha256::sha256_hex;
+use hiram_gpu_exec::{ExecutorConfig, GpuExecutor};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "hiram_gpu_exec_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn sha256_matches_fips_test_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(msl_bundle_sha256().len(), 64);
+}
+
+#[test]
+fn cgroup_dmem_max_and_current_clamp_vram_budget() {
+    let dir = unique_temp_dir("dmem");
+    fs::write(
+        dir.join("dmem.max"),
+        "drm/card0 region=vram 2147483648\ndrm/card1 region=vram max\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dmem.current"),
+        "drm/card0 region=vram 268435456\n",
+    )
+    .unwrap();
+
+    let lim = read_cgroup_dmem_from_dir(&dir, Some("drm/card0")).unwrap();
+    assert_eq!(lim.max_bytes, Some(2 * 1024 * 1024 * 1024));
+    assert_eq!(lim.current_bytes, 256 * 1024 * 1024);
+
+    // Heap budget is 8 GiB, hard cap is 4 GiB, dmem.max is 2 GiB, current is 256 MiB, margin is 256 MiB
+    // => effective budget MUST clamp to 2 GiB - 256 MiB - 256 MiB = 1.5 GiB!
+    let eff = clamp_vram_budget(
+        8 * 1024 * 1024 * 1024,
+        Some(&lim),
+        DEFAULT_DMEM_MARGIN_BYTES,
+        DEFAULT_VRAM_CAP_BYTES,
+    );
+    assert_eq!(eff, 1536 * 1024 * 1024);
+
+    // Unbounded `max` entry clamps to min(heap_budget, hard_cap).
+    let lim_max = read_cgroup_dmem_from_dir(&dir, Some("drm/card1")).unwrap();
+    assert_eq!(lim_max.max_bytes, None);
+    let eff_max = clamp_vram_budget(
+        8 * 1024 * 1024 * 1024,
+        Some(&lim_max),
+        DEFAULT_DMEM_MARGIN_BYTES,
+        DEFAULT_VRAM_CAP_BYTES,
+    );
+    assert_eq!(eff_max, DEFAULT_VRAM_CAP_BYTES);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mig_allowed_and_cuda_mps_rejected_fail_closed() {
+    assert_eq!(
+        detect_multi_tenant_isolation_from_env([], None).unwrap(),
+        GpuIsolationMode::Dedicated
+    );
+
+    let mig = detect_multi_tenant_isolation_from_env(
+        [("CUDA_VISIBLE_DEVICES", "MIG-4f2b8a10-0001-0002-0003-abcdef012345")],
+        None,
+    )
+    .unwrap();
+    assert!(matches!(mig, GpuIsolationMode::NvidiaMig(_)));
+
+    let err_env = detect_multi_tenant_isolation_from_env(
+        [("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps")],
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err_env, LimitError::ForbiddenMpsActive { .. }));
+
+    let err_proc = detect_multi_tenant_isolation_from_env(
+        [],
+        Some("101 root nvidia-cuda-mps-control -d\n"),
+    )
+    .unwrap_err();
+    assert!(matches!(err_proc, LimitError::ForbiddenMpsActive { .. }));
+}
+
+#[test]
+fn command_buffer_batch_slicer_enforces_250ms_ceiling() {
+    // Reject >250 ms or 0 ms budgets fail-closed.
+    assert!(matches!(
+        slice_batches_for_deadline(1000, 100, 251, 1024),
+        Err(LimitError::InvalidCommandBufferBudget { requested_ms: 251 })
+    ));
+    assert!(matches!(
+        slice_batches_for_deadline(1000, 100, 0, 1024),
+        Err(LimitError::InvalidCommandBufferBudget { requested_ms: 0 })
+    ));
+
+    // 10,000 items at 100 us/item = 1,000 ms total -> must split into >= 4 slices each <= 250 ms.
+    let slices = slice_batches_for_deadline(10_000, 100, MAX_COMMAND_BUFFER_MS, 100_000).unwrap();
+    assert_eq!(slices.len(), 4);
+    let mut covered = 0usize;
+    for s in &slices {
+        assert_eq!(s.start, covered);
+        assert!(s.estimated_ms <= MAX_COMMAND_BUFFER_MS);
+        covered += s.len;
+    }
+    assert_eq!(covered, 10_000);
+}
+
+#[test]
+fn software_vulkan_icd_and_cpu_or_virtual_adapters_rejected_fail_closed() {
+    // 1. VK_DRIVER_FILES pointing to Lavapipe lvp_icd.json -> MUST reject fail-closed!
+    for (var, val) in [
+        ("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"),
+        ("VK_ICD_FILENAMES", "/etc/vulkan/icd.d/lavapipe_icd.json"),
+        ("VK_DRIVER_FILES", "/opt/swiftshader/vk_swiftshader_icd.json"),
+    ] {
+        let err = validate_vulkan_icd_env([(var, val)]).unwrap_err();
+        assert!(
+            matches!(err, LimitError::SoftwareIcdRejected { .. }),
+            "{var}={val} must be rejected: {err}"
+        );
+    }
+
+    assert!(loader_disables_lavapipe(REQUIRED_VK_LOADER_DRIVERS_DISABLE));
+    assert!(!loader_disables_lavapipe(""));
+
+    // 2. VK_PHYSICAL_DEVICE_TYPE_CPU and VIRTUAL_GPU -> MUST reject fail-closed!
+    for (ty, name) in [
+        (PhysicalDeviceType::Cpu, "llvmpipe (LLVM 18.1.3, 256 bits)"),
+        (PhysicalDeviceType::VirtualGpu, "VirtIO-GPU Venus"),
+        (PhysicalDeviceType::Other, "Unknown Software Device"),
+        (PhysicalDeviceType::DiscreteGpu, "Lavapipe Fake Discrete"),
+    ] {
+        let err = validate_vulkan_adapter(ty, name, None, true).unwrap_err();
+        assert!(
+            matches!(err, LimitError::SoftwareOrVirtualAdapterRejected { .. }),
+            "{name} must be rejected: {err}"
+        );
+    }
+
+    // 3. Hardware GPU missing VK_KHR_shader_atomic_int64 -> MUST reject fail-closed!
+    let err_a64 = validate_vulkan_adapter(
+        PhysicalDeviceType::DiscreteGpu,
+        "NVIDIA RTX PRO 6000 Blackwell",
+        Some("NVIDIA"),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(err_a64, LimitError::MissingAtomicInt64Support { .. }));
+
+    // 4. Hardware discrete GPU WITH shaderBufferInt64Atomics -> ACCEPTED.
+    assert!(
+        validate_vulkan_adapter(
+            PhysicalDeviceType::DiscreteGpu,
+            "NVIDIA RTX PRO 6000 Blackwell",
+            Some("NVIDIA"),
+            true,
+        )
+        .is_ok()
+    );
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_feature_selector_enforces_atomic64_and_rejects_lavapipe() {
+    use hiram_gpu_exec::limits::DmemLimits;
+    use hiram_gpu_exec::vulkan::{
+        VulkanAdapterCandidate, VulkanError, plan_vulkan_command_buffers,
+        select_qualified_vulkan_adapter,
+    };
+
+    let lvp = VulkanAdapterCandidate {
+        vendor_id: 0x10005,
+        device_id: 0,
+        api_version: (1 << 22) | (3 << 12),
+        device_type: PhysicalDeviceType::Cpu,
+        device_name: "llvmpipe (LLVM 18.1, 256 bits)".to_owned(),
+        driver_name: Some("llvmpipe".to_owned()),
+        shader_buffer_int64_atomics: true,
+        shader_float64: true,
+        device_local_heap_bytes: 8 * 1024 * 1024 * 1024,
+        compute_queue_family: Some(0),
+    };
+    let no_a64 = VulkanAdapterCandidate {
+        vendor_id: 0x10DE,
+        device_id: 0x2684,
+        api_version: (1 << 22) | (3 << 12),
+        device_type: PhysicalDeviceType::DiscreteGpu,
+        device_name: "Legacy Discrete GPU".to_owned(),
+        driver_name: Some("nvidia".to_owned()),
+        shader_buffer_int64_atomics: false,
+        shader_float64: true,
+        device_local_heap_bytes: 8 * 1024 * 1024 * 1024,
+        compute_queue_family: Some(0),
+    };
+    let good_gpu = VulkanAdapterCandidate {
+        vendor_id: 0x10DE,
+        device_id: 0x2BB1,
+        api_version: (1 << 22) | (3 << 12),
+        device_type: PhysicalDeviceType::DiscreteGpu,
+        device_name: "NVIDIA RTX PRO 6000 Blackwell".to_owned(),
+        driver_name: Some("NVIDIA".to_owned()),
+        shader_buffer_int64_atomics: true,
+        shader_float64: true,
+        device_local_heap_bytes: 16 * 1024 * 1024 * 1024,
+        compute_queue_family: Some(0),
+    };
+
+    // Only Lavapipe available -> rejected fail-closed.
+    let err = select_qualified_vulkan_adapter(
+        [("VK_LOADER_DRIVERS_DISABLE", REQUIRED_VK_LOADER_DRIVERS_DISABLE)],
+        std::slice::from_ref(&lvp),
+        None,
+        DEFAULT_VRAM_CAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        VulkanError::PolicyRejected(LimitError::SoftwareOrVirtualAdapterRejected { .. })
+    ));
+
+    // Only GPU lacking atomic int64 -> rejected fail-closed.
+    let err2 = select_qualified_vulkan_adapter(
+        [("VK_LOADER_DRIVERS_DISABLE", REQUIRED_VK_LOADER_DRIVERS_DISABLE)],
+        std::slice::from_ref(&no_a64),
+        None,
+        DEFAULT_VRAM_CAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err2,
+        VulkanError::PolicyRejected(LimitError::MissingAtomicInt64Support { .. })
+    ));
+
+    // VK_DRIVER_FILES=lvp_icd.json -> rejected even if good GPU is present.
+    let err3 = select_qualified_vulkan_adapter(
+        [
+            ("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.json"),
+            ("VK_LOADER_DRIVERS_DISABLE", REQUIRED_VK_LOADER_DRIVERS_DISABLE),
+        ],
+        std::slice::from_ref(&good_gpu),
+        None,
+        DEFAULT_VRAM_CAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err3,
+        VulkanError::PolicyRejected(LimitError::SoftwareIcdRejected { .. })
+    ));
+
+    // Mixed list picks qualified hardware GPU and clamps VRAM to dmem.max - margin.
+    let dmem = DmemLimits {
+        cgroup_dir: PathBuf::from("/sys/fs/cgroup/hiram"),
+        device_key: "drm/card0 region=vram".to_owned(),
+        max_bytes: Some(2 * 1024 * 1024 * 1024),
+        current_bytes: 0,
+    };
+    let chosen = select_qualified_vulkan_adapter(
+        [("VK_LOADER_DRIVERS_DISABLE", REQUIRED_VK_LOADER_DRIVERS_DISABLE)],
+        &[lvp, no_a64, good_gpu],
+        Some(&dmem),
+        DEFAULT_VRAM_CAP_BYTES,
+    )
+    .unwrap();
+    assert_eq!(chosen.adapter.device_name, "NVIDIA RTX PRO 6000 Blackwell");
+    assert_eq!(
+        chosen.effective_vram_budget_bytes,
+        2 * 1024 * 1024 * 1024 - DEFAULT_DMEM_MARGIN_BYTES
+    );
+
+    let cbs = plan_vulkan_command_buffers(50_000, 10, 250, 100_000).unwrap();
+    assert!(cbs.len() >= 2);
+    assert!(cbs.iter().all(|s| s.estimated_ms <= 250));
+}
+
+#[test]
+fn metal_probe_and_binary_archive_key_handle_live_or_sandbox_honestly() {
+    let dir = unique_temp_dir("metal_cache");
+    let sha = msl_bundle_sha256();
+    let p1 = binary_archive_cache_path(&dir, 0x1000_0001, "Version 27.2.1", &sha);
+    let p2 = binary_archive_cache_path(&dir, 0x1000_0002, "Version 27.2.1", &sha);
+    let p3 = binary_archive_cache_path(&dir, 0x1000_0001, "Version 27.3.0", &sha);
+    let p4 = binary_archive_cache_path(&dir, 0x1000_0001, "Version 27.2.1", "0000000000000000");
+    assert_ne!(p1, p2, "cache key must pin registryID");
+    assert_ne!(p1, p3, "cache key must pin osVersion");
+    assert_ne!(p1, p4, "cache key must pin mslSourceSha256");
+
+    let info = probe_device();
+    if info.available && info.supports_atomic_ulong {
+        // Live Metal GPU visible! Test cold build -> serialized archive -> warm load with
+        // MTLPipelineOptionFailOnBinaryArchiveMiss (must hit!).
+        let (_, path, cold_hit) = warmup_binary_archive(&dir, false).unwrap();
+        assert!(!cold_hit, "first archive build must be cold");
+        assert!(path.is_file(), "MTLBinaryArchive file must be persisted");
+        let (_, _, warm_hit) = warmup_binary_archive(&dir, true).unwrap();
+        assert!(warm_hit, "warm load must hit serialized MTLBinaryArchive");
+    } else {
+        // Sandboxed / headless host (MTLCopyAllDevices() == 0): MUST fail closed with
+        // explicit device_unavailable — NEVER silent fake Pass!
+        let err = warmup_binary_archive(&dir, false).unwrap_err();
+        assert!(
+            err.to_string().contains("device_unavailable"),
+            "expected explicit device_unavailable, got {err}"
+        );
+        let exec = GpuExecutor::new(ExecutorConfig {
+            default_mode: ExecutionMode::AutoGpu,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        let resp = exec.execute_screen_tasks(&ScreenTasksRequest {
+            mode: ExecutionMode::MetalOnly,
+            fault: FaultInjection::None,
+            max_cb_ms: 250,
+            ring_capacity: 64,
+            vram_budget_bytes: 64 * 1024 * 1024,
+            bounds: GpuMeshBounds::default(),
+            tasks: vec![GpuTaskInput::default()],
+        });
+        assert_eq!(resp.status, STATUS_DEVICE_UNAVAILABLE);
+        assert!(resp.certs.is_empty());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tridexel_64bit_packed_stock_cut_is_tear_free_and_order_invariant() {
+    let params = GpuStockGridParams {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_z: -20.0,
+        pitch_mm: 0.5,
+        max_z_mm: 0.0,
+        nx: 64,
+        ny: 64,
+        tile_nx: 1,
+        tile_ny: 1,
+        active_tile_count: 1,
+        seg_count: 3,
+        init_z_10nm: encode_z_hi_10nm(0.0, -20.0),
+    };
+    let tiles = vec![GpuTileCoord { tile_x: 0, tile_y: 0 }];
+    let segs_fwd = vec![
+        GpuCutSegment {
+            seg_id: 1,
+            flags: 1,
+            ax: 4.0,
+            ay: 16.0,
+            az: -4.0,
+            bx: 28.0,
+            by: 16.0,
+            bz: -4.0,
+            radius_mm: 4.0,
+            flute_length_mm: 15.0,
+            z_floor_mm: -20.0,
+            chord_err_mm: 0.0,
+        },
+        GpuCutSegment {
+            seg_id: 2,
+            flags: 1,
+            ax: 4.0,
+            ay: 16.0,
+            az: -6.0,
+            bx: 28.0,
+            by: 16.0,
+            bz: -6.0,
+            radius_mm: 4.0,
+            flute_length_mm: 15.0,
+            z_floor_mm: -20.0,
+            chord_err_mm: 0.0,
+        },
+        GpuCutSegment {
+            seg_id: 5,
+            flags: 1,
+            ax: 4.0,
+            ay: 16.0,
+            az: -6.0,
+            bx: 28.0,
+            by: 16.0,
+            bz: -6.0,
+            radius_mm: 4.0,
+            flute_length_mm: 15.0,
+            z_floor_mm: -20.0,
+            chord_err_mm: 0.0,
+        },
+    ];
+    let mut segs_rev = segs_fwd.clone();
+    segs_rev.reverse();
+
+    let (lo_fwd, hi_fwd, _) = cpu_stock_cut(&params, &tiles, &segs_fwd, 250, 64 << 20);
+    let (lo_rev, hi_rev, _) = cpu_stock_cut(&params, &tiles, &segs_rev, 250, 64 << 20);
+    assert_eq!(lo_fwd, lo_rev, "S_lo must be bit-identical under segment reversal");
+    assert_eq!(hi_fwd, hi_rev, "S_hi must be bit-identical under segment reversal");
+
+    // Center cell (gx=32 -> x=16.25, gy=32 -> y=16.25) is strictly inside the Z=-6.0 cut.
+    // Earliest causal seg_id reaching Z=-6.0 is seg_id=2 (NOT 5!).
+    let center = 32 * 64 + 32;
+    let (z_hi_q, seg_hi) = unpack_stock_cell(hi_fwd[center]);
+    let (z_lo_q, seg_lo) = unpack_stock_cell(lo_fwd[center]);
+    assert!(z_lo_q <= z_hi_q, "dual-bound invariant S_lo <= S_hi");
+    assert_eq!(z_hi_q, encode_z_hi_10nm(-6.0, -20.0));
+    assert_eq!(seg_hi, 2, "must record earliest causal seg_id on tie");
+    assert_eq!(seg_lo, 2);
+
+    // If live Metal is visible, assert Metal GPU output is 100% BIT-IDENTICAL to CPU fixed-point!
+    if probe_device().available {
+        let dir = unique_temp_dir("metal_stock");
+        let exec = GpuExecutor::new(ExecutorConfig {
+            default_mode: ExecutionMode::MetalOnly,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        let resp = exec.execute_stock_cut(&StockCutRequest {
+            mode: ExecutionMode::MetalOnly,
+            fault: FaultInjection::None,
+            max_cb_ms: 250,
+            vram_budget_bytes: 64 << 20,
+            params,
+            active_tiles: tiles,
+            segments: segs_fwd,
+        });
+        assert_eq!(resp.status, STATUS_OK, "{}", resp.error);
+        assert_eq!(resp.packed_lo, lo_fwd);
+        assert_eq!(resp.packed_hi, hi_fwd);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn fdm_bead_stadium_capsule_is_commutative_and_detects_bore_intrusion() {
+    let nx = 64u32;
+    let ny = 64u32;
+    let pitch = 0.25f32; // 16 mm x 16 mm grid
+    let params = GpuFdmParams {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_z: 0.0,
+        pitch_xy_mm: pitch,
+        layer_height_mm: 0.2,
+        intrusion_tol_mm: 0.01,
+        nx,
+        ny,
+        bead_count: 2,
+        sdf_nx: nx,
+        sdf_ny: ny,
+        sdf_nz: 2,
+    };
+
+    // Build CAD SDF with a forbidden circular bore centered at (8.0, 8.0) radius 2.0 mm on layer 1.
+    let mut sdf = vec![10.0f32; (nx * ny * 2) as usize];
+    for gy in 0..ny {
+        let y = (gy as f32 + 0.5) * pitch;
+        for gx in 0..nx {
+            let x = (gx as f32 + 0.5) * pitch;
+            let d_bore = ((x - 8.0).hypot(y - 8.0)) - 2.0; // negative inside bore!
+            let idx_l1 = ((ny + gy) * nx + gx) as usize;
+            sdf[idx_l1] = d_bore;
+        }
+    }
+
+    let beads_fwd = vec![
+        GpuFdmBead {
+            seg_id: 10,
+            layer_idx: 0,
+            ax: 2.0,
+            ay: 3.0,
+            az: 0.2,
+            bx: 14.0,
+            by: 3.0,
+            bz: 0.2,
+            width_mm: 0.45,
+            height_mm: 0.20,
+            extrusion_mm3: 1.0,
+            pad0: 0.0,
+        },
+        GpuFdmBead {
+            seg_id: 50,
+            layer_idx: 1,
+            ax: 2.0,
+            ay: 8.0,
+            az: 0.4,
+            bx: 14.0,
+            by: 8.0,
+            bz: 0.4,
+            width_mm: 0.45,
+            height_mm: 0.20,
+            extrusion_mm3: 1.0,
+            pad0: 0.0,
+        },
+    ];
+    let mut beads_rev = beads_fwd.clone();
+    beads_rev.reverse();
+
+    let (r_fwd, _) = cpu_fdm_bead(&params, &beads_fwd, &sdf, 250, 64 << 20);
+    let (r_rev, _) = cpu_fdm_bead(&params, &beads_rev, &sdf, 250, 64 << 20);
+    assert_eq!(r_fwd.total_volume_0_1_pl, r_rev.total_volume_0_1_pl);
+    assert_eq!(r_fwd.intrusion_voxels, r_rev.intrusion_voxels);
+    assert_eq!(r_fwd.max_intrusion_10nm, r_rev.max_intrusion_10nm);
+    assert_eq!(r_fwd.worst_intrusion_packed, r_rev.worst_intrusion_packed);
+    assert!(r_fwd.total_volume_0_1_pl > 0);
+    assert!(r_fwd.intrusion_voxels > 0, "must catch layer-1 bore intrusion");
+    assert_eq!((r_fwd.worst_intrusion_packed & 0xFFFF_FFFF) as u32, 50);
+
+    if probe_device().available {
+        let dir = unique_temp_dir("metal_fdm");
+        let exec = GpuExecutor::new(ExecutorConfig {
+            default_mode: ExecutionMode::MetalOnly,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        let resp = exec.execute_fdm_bead(&FdmBeadRequest {
+            mode: ExecutionMode::MetalOnly,
+            fault: FaultInjection::None,
+            max_cb_ms: 250,
+            vram_budget_bytes: 64 << 20,
+            params,
+            beads: beads_fwd,
+            sdf_grid: sdf,
+        });
+        assert_eq!(resp.status, STATUS_OK, "{}", resp.error);
+        assert_eq!(resp.result.total_volume_0_1_pl, r_fwd.total_volume_0_1_pl);
+        assert_eq!(resp.result.intrusion_voxels, r_fwd.intrusion_voxels);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn fault_injection_hooks_and_subprocess_ipc_work_deterministically() {
+    let bin = env!("CARGO_BIN_EXE_hiram-gpu-exec");
+
+    // 1. Subprocess `doctor` returns valid JSON capability payload.
+    let doc = Command::new(bin).args(["doctor", "--cpu-only"]).output().unwrap();
+    assert!(doc.status.success());
+    let doc_str = String::from_utf8(doc.stdout).unwrap();
+    assert!(doc_str.contains("\"kind\":\"gpu-exec.doctor.v1\""));
+    assert!(doc_str.contains("\"mode\":\"cpu-only\""));
+
+    // 2. Subprocess length-framed IPC round-trip with --cpu-only AND all 4 G9 faults + timeout.
+    let bounds = GpuMeshBounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        min_z: -20.0,
+        eps_chord_mm: 0.005,
+        max_x: 100.0,
+        max_y: 80.0,
+        max_z: -2.0,
+        max_gouge_mm: 0.05,
+    };
+    let tasks = vec![
+        // Task 0: strictly above Z=-2 -> EXCLUDED
+        GpuTaskInput {
+            task_id: 0,
+            min_x: 5.0,
+            min_y: 5.0,
+            min_z: 5.0,
+            max_x: 15.0,
+            max_y: 15.0,
+            max_z: 35.0,
+            ..Default::default()
+        },
+        // Task 1: intersects mesh -> CANDIDATE
+        GpuTaskInput {
+            task_id: 1,
+            min_x: 10.0,
+            min_y: 10.0,
+            min_z: -5.0,
+            max_x: 20.0,
+            max_y: 20.0,
+            max_z: 25.0,
+            ..Default::default()
+        },
+    ];
+
+    let run_ipc = |extra_args: &[&str], op: u8, payload: &[u8]| -> Vec<u8> {
+        let mut child = Command::new(bin)
+            .arg("exec")
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write_frame(&mut stdin, op, payload).unwrap();
+        }
+        let mut stdout = child.stdout.take().unwrap();
+        let (rep_op, rep_payload) = read_frame(&mut stdout).unwrap().unwrap();
+        assert_eq!(rep_op, op);
+        assert!(child.wait().unwrap().success());
+        rep_payload
+    };
+
+    // Clean --cpu-only screen
+    let clean_req = ScreenTasksRequest {
+        mode: ExecutionMode::CpuOnly,
+        fault: FaultInjection::None,
+        max_cb_ms: 250,
+        ring_capacity: 16,
+        vram_budget_bytes: 64 << 20,
+        bounds,
+        tasks: tasks.clone(),
+    };
+    let clean_bytes = run_ipc(&["--cpu-only"], OP_SCREEN_TASKS, &encode_screen_request(&clean_req));
+    let clean_resp = decode_screen_response(&clean_bytes).unwrap();
+    assert_eq!(clean_resp.status, STATUS_OK);
+    assert_eq!(clean_resp.certs.len(), 2);
+    assert_eq!(clean_resp.certs[0].tag, SLOT_EXCLUDED);
+    assert_eq!(clean_resp.certs[1].tag, SLOT_CANDIDATE);
+
+    // Fault 1: DropSlot(1) -> cert[1].tag == SLOT_UNSET
+    let drop_bytes = run_ipc(
+        &["--cpu-only", "--fault=drop-slot:1"],
+        OP_SCREEN_TASKS,
+        &encode_screen_request(&clean_req),
+    );
+    let drop_resp = decode_screen_response(&drop_bytes).unwrap();
+    assert_eq!(drop_resp.certs[1].tag, SLOT_UNSET);
+
+    // Fault 2: ForgeExclusionNormal(1) -> cert[1].tag == SLOT_EXCLUDED with forged normal
+    let forge_bytes = run_ipc(
+        &["--cpu-only", "--fault=forge-normal:1,0,0,1"],
+        OP_SCREEN_TASKS,
+        &encode_screen_request(&clean_req),
+    );
+    let forge_resp = decode_screen_response(&forge_bytes).unwrap();
+    assert_eq!(forge_resp.certs[1].tag, SLOT_EXCLUDED);
+    assert_eq!(forge_resp.certs[1].n_sep_z, 1.0);
+
+    // Fault 3: OverflowCandidateRing(0) -> ring_overflow == true & CERT_FLAG_RING_OVERFLOW set
+    let ovf_bytes = run_ipc(
+        &["--cpu-only", "--fault=overflow-ring:0"],
+        OP_SCREEN_TASKS,
+        &encode_screen_request(&clean_req),
+    );
+    let ovf_resp = decode_screen_response(&ovf_bytes).unwrap();
+    assert!(ovf_resp.telemetry.ring_overflow);
+    assert_ne!(ovf_resp.certs[1].flags & CERT_FLAG_RING_OVERFLOW, 0);
+
+    // Fault 4: ForgeStockCut via IPC
+    let stock_req = StockCutRequest {
+        mode: ExecutionMode::CpuOnly,
+        fault: FaultInjection::ForgeStockCut {
+            cell_index: 5,
+            forged_z_hi_10nm: 0,
+            forged_seg_id: 999,
+        },
+        max_cb_ms: 250,
+        vram_budget_bytes: 64 << 20,
+        params: GpuStockGridParams {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            origin_z: -20.0,
+            pitch_mm: 1.0,
+            max_z_mm: 0.0,
+            nx: 64,
+            ny: 64,
+            tile_nx: 1,
+            tile_ny: 1,
+            active_tile_count: 1,
+            seg_count: 0,
+            init_z_10nm: encode_z_hi_10nm(0.0, -20.0),
+        },
+        active_tiles: vec![GpuTileCoord { tile_x: 0, tile_y: 0 }],
+        segments: Vec::new(),
+    };
+    let stock_bytes = run_ipc(&["--cpu-only"], OP_STOCK_CUT, &encode_stock_request(&stock_req));
+    let stock_resp = decode_stock_response(&stock_bytes).unwrap();
+    assert_eq!(stock_resp.status, STATUS_OK);
+    assert_eq!(stock_resp.packed_hi[5], pack_stock_cell(0, 999));
+
+    // Fault 5: InfiniteLoopTimeout -> returns STATUS_TIMEOUT_OR_GPU_ERROR
+    let mut timeout_req = clean_req.clone();
+    timeout_req.fault = FaultInjection::InfiniteLoopTimeout { sleep_ms: 10 };
+    let to_bytes = run_ipc(&["--cpu-only"], OP_SCREEN_TASKS, &encode_screen_request(&timeout_req));
+    let to_resp = decode_screen_response(&to_bytes).unwrap();
+    assert_eq!(to_resp.status, STATUS_TIMEOUT_OR_GPU_ERROR);
+
+    // Subprocess software Vulkan ICD env injection -> STATUS_SOFTWARE_ADAPTER_REJECTED!
+    let mut lvp_child = Command::new(bin)
+        .arg("exec")
+        .env("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = lvp_child.stdin.take().unwrap();
+        let mut gpu_req = clean_req.clone();
+        gpu_req.mode = ExecutionMode::AutoGpu;
+        write_frame(&mut stdin, OP_SCREEN_TASKS, &encode_screen_request(&gpu_req)).unwrap();
+    }
+    let mut lvp_out = lvp_child.stdout.take().unwrap();
+    let (_, lvp_payload) = read_frame(&mut lvp_out).unwrap().unwrap();
+    assert!(lvp_child.wait().unwrap().success());
+    let lvp_resp = decode_screen_response(&lvp_payload).unwrap();
+    assert_eq!(lvp_resp.status, STATUS_SOFTWARE_ADAPTER_REJECTED);
+
+    // Probe op & FDM op IPC sanity
+    let probe_bytes = run_ipc(&["--cpu-only"], OP_PROBE_DEVICE, &[]);
+    assert!(String::from_utf8(probe_bytes).unwrap().contains("gpu-exec.doctor.v1"));
+
+    let fdm_req = FdmBeadRequest {
+        mode: ExecutionMode::CpuOnly,
+        fault: FaultInjection::None,
+        max_cb_ms: 250,
+        vram_budget_bytes: 64 << 20,
+        params: GpuFdmParams {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            origin_z: 0.0,
+            pitch_xy_mm: 0.25,
+            layer_height_mm: 0.2,
+            intrusion_tol_mm: 0.01,
+            nx: 32,
+            ny: 32,
+            bead_count: 1,
+            sdf_nx: 0,
+            sdf_ny: 0,
+            sdf_nz: 0,
+        },
+        beads: vec![GpuFdmBead {
+            seg_id: 0,
+            layer_idx: 0,
+            ax: 1.0,
+            ay: 4.0,
+            az: 0.2,
+            bx: 7.0,
+            by: 4.0,
+            bz: 0.2,
+            width_mm: 0.5,
+            height_mm: 0.2,
+            extrusion_mm3: 0.5,
+            pad0: 0.0,
+        }],
+        sdf_grid: Vec::new(),
+    };
+    let fdm_bytes = run_ipc(&["--cpu-only"], OP_FDM_BEAD, &encode_fdm_request(&fdm_req));
+    let fdm_resp = decode_fdm_response(&fdm_bytes).unwrap();
+    assert_eq!(fdm_resp.status, STATUS_OK);
+    assert!(fdm_resp.result.total_volume_0_1_pl > 0);
+    // Double-check cpu_screen_tasks direct call matches IPC output bit-for-bit.
+    let (direct_certs, direct_ring, _) =
+        cpu_screen_tasks(&bounds, &tasks, 250, 16, 64 << 20);
+    assert_eq!(direct_certs, clean_resp.certs);
+    assert_eq!(direct_ring, clean_resp.candidate_ring);
+}
