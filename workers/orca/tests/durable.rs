@@ -505,7 +505,7 @@ fn cleanup_keeps_live_inputs_across_v1_upgrade_and_expires_only_acknowledged_out
         let sql = Db::open(&path).unwrap();
         sql.run("DROP INDEX pending_jobs", &[]).unwrap();
         sql.run("UPDATE uploads SET staged=0", &[]).unwrap();
-        sql.run("INSERT INTO uploads VALUES('manifest','orphan',x'00',0)", &[]).unwrap();
+        sql.run("INSERT INTO uploads(kind,hash,data,staged) VALUES('manifest','orphan',x'00',0)", &[]).unwrap();
     }
     let db = dir.open();
     assert_eq!(db.authority, authority);

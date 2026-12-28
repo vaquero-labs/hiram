@@ -1,27 +1,36 @@
-//! Single writer. Small uploads and outputs live inside SQLite so publication
-//! and recovery require no coordination with a second object store.
+//! Single writer. Small uploads and outputs live inside SQLite while CAS-enabled
+//! profiles spill payloads `>= CAS_THRESHOLD` (128 KiB) into immutable `0o400`
+//! content-addressed files synchronized before SQLite metadata commit.
 //!
 //! Authority rotation procedure: drain all queued and running work on the old
 //! profile, archive its journal and authority file read-only so prior keys
 //! remain retrievable via lookup/get, then initialize a fresh home directory
 //! which mints a distinct authority and empty key space.
+use crate::cas::{CAS_THRESHOLD, CasStore, CrashPoint};
+use crate::cas_os::SyncMode;
 use crate::platform::{available_bytes, random_id};
 use crate::protocol::*;
 use crate::sqlite::{
-    Db,
-    Param::{Blob, Text},
+    Db, DbOptions,
+    Param::{Blob, Int, Text},
 };
+use crate::sqlite_pool::{ReadPool, ReadPoolConfig};
 use crate::{Result, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const JOURNAL_VERSION: u32 = 2;
+pub const JOURNAL_VERSION: u32 = 3;
+/// SQLite `PRAGMA application_id` identifying a Hiram worker journal (`"HRMJ"`).
+pub const JOURNAL_APPLICATION_ID: u32 = 0x4852_4D4A;
+
+const INCREMENTAL_VACUUM_PAGES: u32 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounting {
@@ -120,6 +129,13 @@ pub trait Adapter: Default {
     const MAX_ARTIFACT_FILE: usize = Self::WIRE.output;
     /// Maximum aggregate in-flight payload bytes reserved before allocation.
     const IN_FLIGHT_MEMORY: usize = Self::STAGING;
+    /// Byte threshold above which CAS-enabled adapters store blobs in `CasStore`.
+    const CAS_THRESHOLD: usize = CAS_THRESHOLD;
+    /// Opt-in flag enabling automatic CAS storage for payloads `>= CAS_THRESHOLD`.
+    /// Defaults to `false` so v1 inline adapters (`hiram-cam`, `hiram-orca`) preserve
+    /// exact inline SQLite `uploads.data` and adapter output tables unchanged.
+    const CAS_ENABLED: bool = false;
+
     fn parse(data: &[u8]) -> Result<Self::Manifest>;
     fn validate(&self, put: &Put, data: &[u8]) -> Result<()>;
     fn inputs(m: &Self::Manifest) -> Vec<(&str, &str, usize)>;
@@ -131,7 +147,52 @@ pub trait Adapter: Default {
     }
     fn store(db: &Db, key: &str, output: &Self::Outputs) -> Result<()>;
     fn fetch(db: &Db, key: &str, role: &str) -> Result<Vec<u8>>;
-    /// Sum of persisted artifact bytes owned by this adapter.
+    /// CAS-aware output persistence (defaults to `Self::store` when `CAS_ENABLED == false`).
+    fn store_cas(db: &Db, cas: &CasStore, key: &str, output: &Self::Outputs) -> Result<()> {
+        if !Self::CAS_ENABLED {
+            return Self::store(db, key, output);
+        }
+        for (role, data) in Self::artifacts(output) {
+            let staged = cas.stage_bytes(data, None)?;
+            let bytes = i64::try_from(staged.bytes).map_err(|_| "storage_pressure")?;
+            db.run(
+                "INSERT OR IGNORE INTO cas_objects(sha256, bytes) VALUES(?, ?)",
+                &[Text(&staged.sha256), Int(bytes)],
+            )?;
+            db.run(
+                "INSERT OR IGNORE INTO cas_artifacts(key, role, sha256, bytes) VALUES(?, ?, ?, ?)",
+                &[Text(key), Text(role), Text(&staged.sha256), Int(bytes)],
+            )?;
+        }
+        Ok(())
+    }
+    /// CAS-aware artifact retrieval (checks `cas_artifacts` first, then falls back to `Self::fetch`).
+    fn fetch_cas(db: &Db, cas: &CasStore, key: &str, role: &str) -> Result<Vec<u8>> {
+        if let Some(row) = db
+            .run(
+                "SELECT sha256, bytes FROM cas_artifacts WHERE key=? AND role=?",
+                &[Text(key), Text(role)],
+            )?
+            .first()
+        {
+            let sha = row.text(0)?;
+            let bytes = row.parse_u64(1)?;
+            return cas.read_bytes(sha, bytes);
+        }
+        Self::fetch(db, key, role)
+    }
+    /// CAS-aware expiry reclaiming both `cas_artifacts` rows and legacy inline adapter rows.
+    fn expire_cas(db: &Db, key: &str) -> Result<usize> {
+        let cas_row =
+            db.one("SELECT coalesce(sum(bytes), 0) FROM cas_artifacts WHERE key=?", &[Text(key)])?;
+        let cas_reclaimed = parse_usize(&cas_row, 0)?;
+        if cas_reclaimed > 0 {
+            db.run("DELETE FROM cas_artifacts WHERE key=?", &[Text(key)])?;
+        }
+        let inline_reclaimed = Self::expire(db, key)?;
+        Ok(cas_reclaimed.saturating_add(inline_reclaimed))
+    }
+    /// Sum of persisted inline artifact bytes owned by this adapter.
     fn retained_bytes(_db: &Db) -> Result<usize> {
         Ok(0)
     }
@@ -207,6 +268,7 @@ impl Drop for SupervisorLock {
 
 pub struct Journal<A: Adapter> {
     db: Db,
+    cas: CasStore,
     data_dir: PathBuf,
     pub authority: String,
     /// Exclusive supervisor-only journal lock (`data/worker.lock`, kept FD_CLOEXEC).
@@ -233,7 +295,101 @@ fn parse_usize(row: &crate::sqlite::Row, col: usize) -> Result<usize> {
     row.text(col)?.parse::<usize>().map_err(|_| "journal_error")
 }
 
+/// Split SQL DDL scripts cleanly across top-level semicolons while preserving
+/// semicolons nested inside `CREATE TRIGGER ... BEGIN ...; END;` blocks and
+/// single-quoted literals or `--` line comments.
+fn strip_leading_comments(mut stmt: &str) -> &str {
+    loop {
+        stmt = stmt.trim_start();
+        if let Some(rest) = stmt.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => stmt = &rest[idx + 1..],
+                None => return "",
+            }
+        } else {
+            return stmt.trim_end();
+        }
+    }
+}
+
+fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single_quote = false;
+    let mut block_depth = 0usize;
+
+    while i < bytes.len() {
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let word_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[word_start..i];
+            if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("CASE") {
+                block_depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                block_depth = block_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if bytes[i] == b';' && block_depth == 0 {
+            let stmt = strip_leading_comments(&sql[start..i]);
+            if !stmt.is_empty() {
+                out.push(stmt);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = strip_leading_comments(&sql[start..]);
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn verify_cas_refcounts(db: &Db) -> Result<()> {
+    let bad = db.one(
+        "SELECT count(*) FROM cas_objects o
+         WHERE o.refcount != (
+             (SELECT count(*) FROM uploads u WHERE u.storage = 'cas' AND u.cas_sha256 = o.sha256)
+             + (SELECT count(*) FROM cas_artifacts a WHERE a.sha256 = o.sha256)
+         )",
+        &[],
+    )?;
+    if parse_usize(&bad, 0)? != 0 {
+        return Err("integrity_lost");
+    }
+    Ok(())
+}
+
 fn recount_db<A: Adapter>(db: &Db) -> Result<Accounting> {
+    verify_cas_refcounts(db)?;
     let jobs = db.one(
         "SELECT count(*) FILTER (WHERE receipt IS NULL),
                 coalesce(sum(length(CAST(snapshot AS BLOB)) + coalesce(length(receipt), 0)), 0)
@@ -246,10 +402,14 @@ fn recount_db<A: Adapter>(db: &Db) -> Result<Accounting> {
          FROM events",
         &[],
     )?;
-    let uploads = db.one("SELECT coalesce(sum(length(data)), 0) FROM uploads", &[])?;
+    let uploads = db.one(
+        "SELECT coalesce(sum(CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END), 0) FROM uploads",
+        &[],
+    )?;
+    let cas_artifacts = db.one("SELECT coalesce(sum(bytes), 0) FROM cas_artifacts", &[])?;
     Ok(Accounting {
         unfinished_jobs: parse_usize(&jobs, 0)?,
-        retained_bytes: A::retained_bytes(db)?,
+        retained_bytes: A::retained_bytes(db)?.saturating_add(parse_usize(&cas_artifacts, 0)?),
         history_bytes: parse_usize(&jobs, 1)? + parse_usize(&events, 0)?,
         staging_bytes: parse_usize(&uploads, 0)?,
     })
@@ -316,6 +476,10 @@ fn apply_delta(cur: usize, delta: isize) -> Result<usize> {
 
 impl<A: Adapter> Journal<A> {
     pub fn open(data: &Path, limit: usize) -> Result<Self> {
+        Self::open_with_options(data, limit, DbOptions::default())
+    }
+
+    pub fn open_with_options(data: &Path, limit: usize, db_options: DbOptions) -> Result<Self> {
         private_dir(data)?;
         let data = data.canonicalize().map_err(|_| "bad_spool")?;
         let worker_lock = SupervisorLock::open(&data.join("worker.lock"))?;
@@ -335,6 +499,11 @@ impl<A: Adapter> Journal<A> {
             .any(|name| data.join(name).symlink_metadata().is_ok())
         {
             return Err("journal_missing");
+        }
+        // Verify schema application_id & user_version strictly READ-ONLY before opening RW
+        // or touching WAL/SHM, so future schema versions are rejected with 0 bytes mutated.
+        if existing {
+            Db::preflight_schema_readonly(&path, JOURNAL_APPLICATION_ID, JOURNAL_VERSION)?;
         }
         // Verify no live trusted process monitor or surviving descendant still holds
         // LOCK_SH on `active.lock` before opening recovery or deleting `data/active/*`.
@@ -363,7 +532,7 @@ impl<A: Adapter> Journal<A> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&active_lock_path)
             .map_err(|_| "bad_spool")?;
-        let db = Db::open(&path)?;
+        let db = Db::open_with_options(&path, db_options)?;
         let authority = db.transaction(|| {
             if existing {
                 // Verify journal schema version BEFORE applying any DDL or mutation so
@@ -376,7 +545,7 @@ impl<A: Adapter> Journal<A> {
                 }
                 let row = db.one("SELECT authority,version FROM identity WHERE singleton=1", &[])?;
                 let ver = row.text(1)?;
-                if ver != "1" && ver != "2" {
+                if ver != "1" && ver != "2" && ver != "3" {
                     return Err("unsupported_journal");
                 }
                 if ver == "1" {
@@ -402,21 +571,65 @@ impl<A: Adapter> Journal<A> {
                     db.run("DROP INDEX IF EXISTS queue", &[])?;
                     db.run("DROP INDEX IF EXISTS retention", &[])?;
                 }
+                if ver == "1" || ver == "2" {
+                    // Upgrade v1/v2 -> v3 without losing existing inline upload rows.
+                    // Create `cas_objects` before adding the foreign-key column `uploads.cas_sha256`.
+                    db.run(
+                        "CREATE TABLE IF NOT EXISTS cas_objects(
+                            sha256 TEXT PRIMARY KEY,
+                            bytes INTEGER NOT NULL CHECK(bytes > 0),
+                            refcount INTEGER NOT NULL DEFAULT 0 CHECK(refcount >= 0),
+                            created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                        )",
+                        &[],
+                    )?;
+                    let has_uploads = !db
+                        .run("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='uploads'", &[])?
+                        .is_empty();
+                    if has_uploads {
+                        if !table_has_column(&db, "uploads", "storage")? {
+                            db.run(
+                                "ALTER TABLE uploads ADD COLUMN storage TEXT NOT NULL DEFAULT 'inline' CHECK(storage IN ('inline','cas'))",
+                                &[],
+                            )?;
+                        }
+                        if !table_has_column(&db, "uploads", "cas_sha256")? {
+                            db.run(
+                                "ALTER TABLE uploads ADD COLUMN cas_sha256 TEXT REFERENCES cas_objects(sha256)",
+                                &[],
+                            )?;
+                        }
+                        if !table_has_column(&db, "uploads", "bytes")? {
+                            db.run(
+                                "ALTER TABLE uploads ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0",
+                                &[],
+                            )?;
+                        }
+                        db.run(
+                            "UPDATE uploads SET bytes = length(data) WHERE storage = 'inline' AND bytes = 0",
+                            &[],
+                        )?;
+                    }
+                }
             }
             for schema in [include_str!("schema.sql"), A::SCHEMA] {
-                for sql in schema.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                for sql in split_sql_statements(schema) {
                     db.run(sql, &[])?;
                 }
             }
+            let ver = JOURNAL_VERSION.to_string();
             if !existing {
-                let ver = JOURNAL_VERSION.to_string();
                 db.run("INSERT INTO identity VALUES(1,?,?)", &[Text(&random_id()?), Text(&ver)])?;
             } else {
-                let ver = JOURNAL_VERSION.to_string();
-                db.run("UPDATE identity SET version=? WHERE singleton=1 AND version='1'", &[Text(&ver)])?;
+                db.run(
+                    "UPDATE identity SET version=? WHERE singleton=1 AND version IN (1, 2)",
+                    &[Text(&ver)],
+                )?;
             }
+            db.run(&format!("PRAGMA application_id={JOURNAL_APPLICATION_ID}"), &[])?;
+            db.run(&format!("PRAGMA user_version={JOURNAL_VERSION}"), &[])?;
             let row = db.one("SELECT authority,version FROM identity WHERE singleton=1", &[])?;
-            if row.text(1)? != "2" {
+            if row.text(1)? != ver {
                 return Err("unsupported_journal");
             }
             let authority = row.text(0)?;
@@ -428,7 +641,7 @@ impl<A: Adapter> Journal<A> {
             {
                 return Err("authority_mismatch");
             }
-            // Backfill and reconcile transactional counters under the spool lock.
+            // Backfill and reconcile transactional counters + verify CAS refcount conservation.
             let reconciled = recount_db::<A>(&db)?;
             write_accounting(&db, reconciled)?;
             Ok(authority.to_owned())
@@ -459,10 +672,43 @@ impl<A: Adapter> Journal<A> {
             }
             fs::remove_dir_all(entry.path()).map_err(|_| "bad_spool")?;
         }
-        let journal =
-            Self { db, data_dir: data, authority, worker_lock, lock, limit, adapter: A::default() };
+
+        let sync_mode = if db_options.fullfsync { SyncMode::FullFsync } else { SyncMode::Fsync };
+        let cas = CasStore::new(&data, sync_mode);
+        // Under exclusive worker.lock: sweep cas/tmp and unreferenced cas/sha256 orphans,
+        // verify all committed cas_objects on disk, and reclaim any refcount=0 unleased rows.
+        cas.sweep_orphans(&db, &[])?;
+        cas.gc_unreferenced(&db, 1024)?;
+
+        let journal = Self {
+            db,
+            cas,
+            data_dir: data,
+            authority,
+            worker_lock,
+            lock,
+            limit,
+            adapter: A::default(),
+        };
         journal.recover()?;
         Ok(journal)
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("journal.sqlite3")
+    }
+
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    /// Open a bounded `PRAGMA query_only=ON` read pool pointing at this journal's SQLite DB.
+    pub fn open_read_pool(&self, config: ReadPoolConfig) -> Result<ReadPool> {
+        ReadPool::open(&self.db_path(), config)
     }
 
     /// Open a fresh read-only descriptor to `data/active.lock` so each monitored
@@ -477,6 +723,14 @@ impl<A: Adapter> Journal<A> {
 
     pub fn checkpoint_truncate(&self) {
         self.db.checkpoint_truncate();
+    }
+
+    pub fn incremental_vacuum(&self, pages: u32) -> Result<()> {
+        self.db.incremental_vacuum(pages)
+    }
+
+    pub fn gc_cas(&self, limit: usize) -> Result<usize> {
+        self.cas.gc_unreferenced(&self.db, limit)
     }
 
     pub fn accounting(&self) -> Result<Accounting> {
@@ -554,9 +808,22 @@ impl<A: Adapter> Journal<A> {
     }
 
     fn upload(&self, kind: &str, digest: &str) -> Result<Vec<u8>> {
-        let mut rows =
-            self.db.run("SELECT data FROM uploads WHERE kind=? AND hash=?", &[Text(kind), Text(digest)])?;
-        let data = rows.pop().ok_or("missing_input")?.into_blob()?;
+        let mut rows = self.db.run(
+            "SELECT storage, coalesce(cas_sha256, ''), bytes, data
+             FROM uploads WHERE kind=? AND hash=?",
+            &[Text(kind), Text(digest)],
+        )?;
+        let row = rows.pop().ok_or("missing_input")?;
+        let storage = row.text(0)?;
+        if storage == "cas" {
+            let cas_sha = row.text(1)?;
+            let bytes = row.parse_u64(2)?;
+            if cas_sha != digest {
+                return Err("integrity_lost");
+            }
+            return self.cas.read_bytes(cas_sha, bytes);
+        }
+        let data = row.bytes(3).to_vec();
         if sha256(&data) != digest {
             return Err("integrity_lost");
         }
@@ -565,14 +832,15 @@ impl<A: Adapter> Journal<A> {
 
     /// Parse the manifest (<= MAX_HEADER) and verify every referenced upload exists
     /// with the declared byte length via metadata-only SQLite queries, avoiding
-    /// reading/hashing large BLOB payloads outside `MemoryBudget` on `Submit`.
+    /// reading/hashing large BLOB/CAS payloads outside `MemoryBudget` on `Submit`.
     /// `put()` already verified SHA-256 on insert and `claim_bounded()` re-verifies
     /// SHA-256 under `MemoryBudget` before execution.
     fn manifest_and_check_inputs(&self, hash: &str) -> Result<A::Manifest> {
         let m = A::parse(&self.upload("manifest", hash)?)?;
         for (kind, input_hash, size) in A::inputs(&m) {
             let rows = self.db.run(
-                "SELECT length(data) FROM uploads WHERE kind=? AND hash=?",
+                "SELECT CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END
+                 FROM uploads WHERE kind=? AND hash=?",
                 &[Text(kind), Text(input_hash)],
             )?;
             let row = rows.first().ok_or("missing_input")?;
@@ -581,6 +849,58 @@ impl<A: Adapter> Journal<A> {
             }
         }
         Ok(m)
+    }
+
+    /// Evict consumed LRU uploads inside an active transaction until `needed` bytes are freed.
+    /// Returns `(evicted_bytes, evicted_count)`.
+    fn evict_lru_uploads_tx(&self, needed: usize) -> Result<(usize, usize)> {
+        let candidates = self.db.run(
+            "SELECT uu.kind, uu.hash, CASE WHEN u.storage = 'cas' THEN u.bytes ELSE length(u.data) END
+             FROM upload_usage uu
+             JOIN uploads u ON u.kind = uu.kind AND u.hash = uu.hash
+             WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE hash = u.hash)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs
+                   WHERE receipt IS NULL
+                     AND (project = u.hash OR json_extract(snapshot, '$.manifestSha256') = u.hash)
+               )
+             ORDER BY uu.used_at ASC, uu.seq ASC, uu.kind ASC, uu.hash ASC",
+            &[],
+        )?;
+        let mut victims: Vec<(String, String, usize)> = Vec::new();
+        let mut planned = 0usize;
+        for row in candidates {
+            let k = row.text(0)?.to_owned();
+            let h = row.text(1)?.to_owned();
+            let sz = parse_usize(&row, 2)?;
+            victims.push((k, h, sz));
+            planned = planned.saturating_add(sz);
+            if planned >= needed {
+                break;
+            }
+        }
+        if planned < needed {
+            return Err("storage_pressure");
+        }
+        let mut evicted_bytes = 0usize;
+        let evicted_count = victims.len();
+        for (k, h, expected_sz) in victims {
+            let deleted = self.db.run(
+                "DELETE FROM uploads WHERE kind=? AND hash=?
+                 RETURNING CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END",
+                &[Text(&k), Text(&h)],
+            )?;
+            let actual_sz = deleted
+                .first()
+                .map(|r| parse_usize(r, 0))
+                .transpose()?
+                .ok_or("integrity_lost")?;
+            if actual_sz != expected_sz {
+                return Err("integrity_lost");
+            }
+            evicted_bytes = evicted_bytes.checked_add(actual_sz).ok_or("journal_error")?;
+        }
+        Ok((evicted_bytes, evicted_count))
     }
 
     fn put(&self, put: Put, data: Vec<u8>) -> Result<Reply> {
@@ -595,9 +915,17 @@ impl<A: Adapter> Journal<A> {
         if data.len() > A::STAGING {
             return Err("storage_pressure");
         }
-        self.db.transaction(|| {
+        let use_cas = A::CAS_ENABLED && put.kind != "manifest" && data.len() >= A::CAS_THRESHOLD;
+        if use_cas {
+            return self.put_cas_staged(put, Some(&data), None);
+        }
+        let (reply, evicted_count) = self.db.transaction(|| {
             let args = [Text(&put.kind), Text(&put.sha256)];
-            let existing = self.db.run("SELECT length(data) FROM uploads WHERE kind=? AND hash=?", &args)?;
+            let existing = self.db.run(
+                "SELECT CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END
+                 FROM uploads WHERE kind=? AND hash=?",
+                &args,
+            )?;
             if let Some(row) = existing.first() {
                 if parse_usize(row, 0)? != data.len() {
                     return Err("integrity_lost");
@@ -611,67 +939,220 @@ impl<A: Adapter> Journal<A> {
                     &args,
                 )?;
                 self.db.run("DELETE FROM upload_usage WHERE kind=? AND hash=?", &args)?;
-                return Ok(json!(put).into());
+                return Ok((json!(put).into(), 0usize));
             }
 
             let acc = read_accounting(&self.db)?;
             let projected = acc.staging_bytes.checked_add(data.len()).ok_or("storage_pressure")?;
-            let mut evicted_bytes = 0usize;
-            if projected > A::STAGING {
-                let needed = projected - A::STAGING;
-                let candidates = self.db.run(
-                    "SELECT uu.kind, uu.hash, length(u.data)
-                     FROM upload_usage uu
-                     JOIN uploads u ON u.kind = uu.kind AND u.hash = uu.hash
-                     WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE hash = u.hash)
-                       AND NOT EXISTS (
-                           SELECT 1 FROM jobs
-                           WHERE receipt IS NULL
-                             AND (project = u.hash OR json_extract(snapshot, '$.manifestSha256') = u.hash)
-                       )
-                     ORDER BY uu.used_at ASC, uu.seq ASC, uu.kind ASC, uu.hash ASC",
-                    &[],
-                )?;
-                let mut victims: Vec<(String, String, usize)> = Vec::new();
-                let mut planned = 0usize;
-                for row in candidates {
-                    let k = row.text(0)?.to_owned();
-                    let h = row.text(1)?.to_owned();
-                    let sz = parse_usize(&row, 2)?;
-                    victims.push((k, h, sz));
-                    planned = planned.saturating_add(sz);
-                    if planned >= needed {
-                        break;
-                    }
-                }
-                if planned < needed {
-                    return Err("storage_pressure");
-                }
-                for (k, h, expected_sz) in victims {
-                    let deleted = self.db.run(
-                        "DELETE FROM uploads WHERE kind=? AND hash=? RETURNING length(data)",
-                        &[Text(&k), Text(&h)],
-                    )?;
-                    let actual_sz = deleted
-                        .first()
-                        .map(|r| parse_usize(r, 0))
-                        .transpose()?
-                        .ok_or("integrity_lost")?;
-                    if actual_sz != expected_sz {
-                        return Err("integrity_lost");
-                    }
-                    evicted_bytes = evicted_bytes.checked_add(actual_sz).ok_or("journal_error")?;
-                }
-            }
+            let (evicted_bytes, evicted_count) = if projected > A::STAGING {
+                self.evict_lru_uploads_tx(projected - A::STAGING)?
+            } else {
+                (0, 0)
+            };
 
+            let len_i64 = i64::try_from(data.len()).map_err(|_| "storage_pressure")?;
             self.db.run(
-                "INSERT INTO uploads(kind,hash,data) VALUES(?,?,?)",
-                &[Text(&put.kind), Text(&put.sha256), Blob(&data)],
+                "INSERT OR IGNORE INTO uploads(kind,hash,data,storage,cas_sha256,bytes)
+                 VALUES(?,?,?,'inline',NULL,?)",
+                &[Text(&put.kind), Text(&put.sha256), Blob(&data), Int(len_i64)],
             )?;
             let staging_delta = data.len() as isize - evicted_bytes as isize;
             self.adjust_accounting(0, 0, 0, staging_delta)?;
-            Ok(json!(put).into())
-        })
+            Ok((json!(put).into(), evicted_count))
+        })?;
+        if evicted_count > 0 {
+            let _ = self.cas.gc_unreferenced(&self.db, evicted_count.clamp(1, 256));
+        }
+        Ok(reply)
+    }
+
+    /// Stage and record an upload explicitly in CAS (streaming directly to disk in 256 KiB chunks
+    /// with bounded RSS, independent of `A::CAS_ENABLED`).
+    pub fn put_cas_stream(&self, put: Put, reader: &mut impl Read) -> Result<Reply> {
+        self.put_cas_stream_with_fault(put, reader, None)
+    }
+
+    /// Streaming CAS upload with optional deterministic crash injection for crash-recovery testing.
+    pub fn put_cas_stream_with_fault(
+        &self,
+        put: Put,
+        reader: &mut impl Read,
+        fault: Option<CrashPoint>,
+    ) -> Result<Reply> {
+        if put.kind == "manifest" || put.bytes == 0 || !digest(&put.sha256) {
+            return Err("bad_request");
+        }
+        if put.bytes > A::STAGING {
+            return Err("storage_pressure");
+        }
+        let staged = self.cas.stage_reader_with_fault(
+            reader,
+            put.bytes as u64,
+            Some(&put.sha256),
+            fault,
+        )?;
+        debug_assert_eq!(staged.sha256, put.sha256);
+        self.commit_cas_upload(put)
+    }
+
+    /// Stage and record an in-memory payload explicitly in CAS with optional crash injection.
+    pub fn put_cas_bytes_with_fault(
+        &self,
+        put: Put,
+        data: &[u8],
+        fault: Option<CrashPoint>,
+    ) -> Result<Reply> {
+        if put.kind == "manifest" || data.len() != put.bytes || sha256(data) != put.sha256 {
+            return Err("digest_mismatch");
+        }
+        self.adapter.validate(&put, data)?;
+        if data.len() > A::STAGING {
+            return Err("storage_pressure");
+        }
+        self.put_cas_staged(put, Some(data), fault)
+    }
+
+    fn put_cas_staged(&self, put: Put, data: Option<&[u8]>, fault: Option<CrashPoint>) -> Result<Reply> {
+        // Stage immutable 0o400 bytes + fsync + atomic rename + dir sync BEFORE SQLite transaction
+        // so WAL commit holds minimal lock time and never references unsynced bytes.
+        if let Some(bytes) = data {
+            let need_stage = fault.is_some()
+                || self
+                    .cas
+                    .object_path(&put.sha256)
+                    .and_then(|p| crate::cas_os::verify_immutable_file(&p, bytes.len() as u64))
+                    .is_err();
+            if need_stage {
+                self.cas.stage_bytes_with_fault(bytes, Some(&put.sha256), fault)?;
+            }
+        }
+        self.commit_cas_upload(put)
+    }
+
+    fn commit_cas_upload(&self, put: Put) -> Result<Reply> {
+        let len_i64 = i64::try_from(put.bytes).map_err(|_| "storage_pressure")?;
+        let (reply, evicted_count) = self.db.transaction(|| {
+            let args = [Text(&put.kind), Text(&put.sha256)];
+            let existing = self.db.run(
+                "SELECT CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END
+                 FROM uploads WHERE kind=? AND hash=?",
+                &args,
+            )?;
+            if let Some(row) = existing.first() {
+                if parse_usize(row, 0)? != put.bytes {
+                    return Err("integrity_lost");
+                }
+                self.db.run(
+                    "UPDATE uploads SET staged=unixepoch()
+                     WHERE kind=? AND hash=? AND staged <= unixepoch() - 300",
+                    &args,
+                )?;
+                self.db.run("DELETE FROM upload_usage WHERE kind=? AND hash=?", &args)?;
+                return Ok((json!(put).into(), 0usize));
+            }
+
+            let acc = read_accounting(&self.db)?;
+            let projected = acc.staging_bytes.checked_add(put.bytes).ok_or("storage_pressure")?;
+            let (evicted_bytes, evicted_count) = if projected > A::STAGING {
+                self.evict_lru_uploads_tx(projected - A::STAGING)?
+            } else {
+                (0, 0)
+            };
+
+            // Strictly use INSERT OR IGNORE (NEVER INSERT OR REPLACE) so atomic AFTER INSERT
+            // trigger increments cas_objects.refcount once and only once per unique (kind, hash).
+            self.db.run(
+                "INSERT OR IGNORE INTO cas_objects(sha256, bytes) VALUES(?, ?)",
+                &[Text(&put.sha256), Int(len_i64)],
+            )?;
+            self.db.run(
+                "INSERT OR IGNORE INTO uploads(kind,hash,data,storage,cas_sha256,bytes)
+                 VALUES(?,?,?,'cas',?,?)",
+                &[Text(&put.kind), Text(&put.sha256), Blob(&[]), Text(&put.sha256), Int(len_i64)],
+            )?;
+            if self.db.changes() == 1 {
+                let staging_delta = put.bytes as isize - evicted_bytes as isize;
+                self.adjust_accounting(0, 0, 0, staging_delta)?;
+            }
+            Ok((json!(put).into(), evicted_count))
+        })?;
+        if evicted_count > 0 {
+            self.cas.gc_unreferenced(&self.db, evicted_count.clamp(1, 256))?;
+        }
+        Ok(reply)
+    }
+
+    /// Acquire a durable reader lease and open an immutable `O_RDONLY` FD for a CAS upload,
+    /// ready for zero-copy `SCM_RIGHTS` handoff.
+    pub fn open_cas_upload_fd(
+        &self,
+        kind: &str,
+        digest_str: &str,
+        lease_ttl_secs: u64,
+    ) -> Result<(File, String)> {
+        let (sha, bytes, lease_id) = self.db.transaction(|| {
+            let row = self.db.one(
+                "SELECT storage, coalesce(cas_sha256, ''), bytes
+                 FROM uploads WHERE kind=? AND hash=?",
+                &[Text(kind), Text(digest_str)],
+            )?;
+            if row.text(0)? != "cas" {
+                return Err("bad_request");
+            }
+            let sha = row.text(1)?.to_owned();
+            let bytes = row.parse_u64(2)?;
+            if sha != digest_str {
+                return Err("integrity_lost");
+            }
+            let lease_id = self.cas.acquire_lease(&self.db, &sha, lease_ttl_secs)?;
+            Ok((sha, bytes, lease_id))
+        })?;
+        match self.cas.open_readonly_fd(&sha, bytes) {
+            Ok(file) => Ok((file, lease_id)),
+            Err(code) => {
+                let _ = self.cas.release_lease(&self.db, &lease_id);
+                Err(code)
+            }
+        }
+    }
+
+    /// Acquire a durable reader lease and open an immutable `O_RDONLY` FD for a CAS artifact,
+    /// verifying receipt digest and retention before issuing the lease.
+    pub fn open_cas_artifact_fd(
+        &self,
+        key: &str,
+        receipt_sha256: &str,
+        role: &str,
+        lease_ttl_secs: u64,
+    ) -> Result<(File, String)> {
+        let (sha, bytes, lease_id) = self.db.transaction(|| {
+            let job = self.job(key)?;
+            if job.receipt_sha256.as_deref() != Some(receipt_sha256) {
+                return Err("receipt_mismatch");
+            }
+            if job.availability.as_deref() == Some("expired") {
+                return Err("artifact_expired");
+            }
+            let row = self.db.one(
+                "SELECT sha256, bytes FROM cas_artifacts WHERE key=? AND role=?",
+                &[Text(key), Text(role)],
+            )?;
+            let sha = row.text(0)?.to_owned();
+            let bytes = row.parse_u64(1)?;
+            let lease_id = self.cas.acquire_lease(&self.db, &sha, lease_ttl_secs)?;
+            Ok((sha, bytes, lease_id))
+        })?;
+        match self.cas.open_readonly_fd(&sha, bytes) {
+            Ok(file) => Ok((file, lease_id)),
+            Err(code) => {
+                let _ = self.cas.release_lease(&self.db, &lease_id);
+                Err(code)
+            }
+        }
+    }
+
+    pub fn release_cas_lease(&self, lease_id: &str) -> Result<()> {
+        self.cas.release_lease(&self.db, lease_id)
     }
 
     fn intent(
@@ -737,7 +1218,7 @@ impl<A: Adapter> Journal<A> {
 
     /// Claim the oldest queued job compatible with `pins`, skipping stale pin-mismatched
     /// rows without loading their large inputs and reserving input bytes from `mem`
-    /// BEFORE reading BLOBs from SQLite.
+    /// BEFORE reading BLOBs/CAS files.
     pub fn claim_bounded(
         &self,
         pins: &A::Pins,
@@ -899,7 +1380,7 @@ impl<A: Adapter> Journal<A> {
         )?;
         self.db.run("DELETE FROM job_inputs WHERE key=?", &[Text(&job.key)])?;
         if let Ok(outputs) = validated {
-            A::store(&self.db, &job.key, &outputs)?;
+            A::store_cas(&self.db, &self.cas, &job.key, &outputs)?;
         }
         let unfinished_delta = if was_unfinished { -1 } else { 0 };
         self.adjust_accounting(unfinished_delta, stored_bytes as isize, receipt.len() as isize, 0)?;
@@ -951,13 +1432,13 @@ impl<A: Adapter> Journal<A> {
         if expected_bytes == 0 || expected_bytes > A::WIRE.output as u64 {
             return Err("integrity_lost");
         }
-        // Reserve artifact result bytes BEFORE loading the BLOB from SQLite; the
+        // Reserve artifact result bytes BEFORE loading the BLOB/CAS object; the
         // returned guard travels with the reply until the final socket/stdio write.
         let guard = match mem {
             Some(budget) => Some(budget.reserve_owned(expected_bytes as usize)?),
             None => None,
         };
-        let data = A::fetch(&self.db, key, role)?;
+        let data = A::fetch_cas(&self.db, &self.cas, key, role)?;
         if desc["sha256"] != sha256(&data) || desc["bytes"] != data.len() {
             return Err("integrity_lost");
         }
@@ -989,10 +1470,12 @@ impl<A: Adapter> Journal<A> {
     }
 
     /// Drain at most `batch` aged uploads and `batch` expired jobs in one transaction
-    /// without locking out concurrent lookups across a large backlog.
+    /// without locking out concurrent lookups across a large backlog, then reclaim
+    /// unreferenced CAS objects and run `PRAGMA incremental_vacuum(256)` outside the tx.
     pub fn collect_batch(&self, batch: usize) -> Result<usize> {
-        let cap = batch.clamp(1, 256).to_string();
-        self.db.transaction(|| {
+        let clamped = batch.clamp(1, 256);
+        let cap = clamped.to_string();
+        let processed = self.db.transaction(|| {
             let deleted_uploads = self.db.run(
                 "DELETE FROM uploads
                  WHERE rowid IN (
@@ -1007,7 +1490,7 @@ impl<A: Adapter> Journal<A> {
                      ORDER BY staged ASC, rowid ASC
                      LIMIT ?
                  )
-                 RETURNING length(data)",
+                 RETURNING CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END",
                 &[Text(&cap)],
             )?;
             let mut freed_staging = 0usize;
@@ -1024,7 +1507,7 @@ impl<A: Adapter> Journal<A> {
             let mut reclaimed = 0usize;
             for row in rows {
                 let mut job = self.job(row.text(0)?)?;
-                reclaimed += A::expire(&self.db, &job.key)?;
+                reclaimed += A::expire_cas(&self.db, &job.key)?;
                 self.db.run("UPDATE jobs SET expires=NULL WHERE key=?", &[Text(&job.key)])?;
                 job.availability = Some("expired".into());
                 let state = job.state.clone();
@@ -1034,7 +1517,12 @@ impl<A: Adapter> Journal<A> {
                 self.adjust_accounting(0, -(reclaimed as isize), 0, -(freed_staging as isize))?;
             }
             Ok(count.max(deleted_uploads.len()))
-        })
+        })?;
+        if processed > 0 {
+            self.cas.gc_unreferenced(&self.db, clamped)?;
+            self.db.incremental_vacuum(INCREMENTAL_VACUUM_PAGES)?;
+        }
+        Ok(processed)
     }
 
     pub fn collect(&self) -> Result<()> {
@@ -1087,6 +1575,7 @@ pub(crate) fn is_pin_error(code: &str) -> bool {
 mod tests {
     use super::*;
     use crate::platform::Scratch;
+    use crate::sqlite::AutoVacuum;
 
     const TEST_WIRE: Wire = Wire {
         uploads: &[("blob", 2048), ("aux", 2048)],
@@ -1166,12 +1655,20 @@ mod tests {
     }
 
     #[test]
+    fn split_sql_handles_triggers_and_case_blocks() {
+        let stmts = split_sql_statements(include_str!("schema.sql"));
+        assert!(stmts.iter().any(|s| s.starts_with("CREATE TRIGGER IF NOT EXISTS cas_uploads_ref_inc")));
+        assert!(stmts.iter().any(|s| s.starts_with("CREATE TRIGGER IF NOT EXISTS cas_artifacts_ref_dec")));
+    }
+
+    #[test]
     fn publish_rejects_wrong_missing_duplicate_and_oversized_roles_with_zero_artifacts() {
         let dir = Scratch::new(&std::env::temp_dir()).unwrap();
         let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
         let mh = stage(&j);
 
-        let bad_cases: Vec<(&str, Vec<(String, Vec<u8>)>, &str)> = vec![
+        type BadCase = (&'static str, Vec<(String, Vec<u8>)>, &'static str);
+        let bad_cases: Vec<BadCase> = vec![
             ("missing_role", vec![("alpha".into(), b"ok".to_vec())], "invalid_output"),
             ("duplicate_role", vec![("alpha".into(), b"a".to_vec()), ("alpha".into(), b"b".to_vec())], "invalid_output"),
             ("foreign_role", vec![("alpha".into(), b"a".to_vec()), ("gamma".into(), b"b".to_vec())], "invalid_output"),
@@ -1377,10 +1874,16 @@ mod tests {
     #[test]
     fn space_migrates_v1_schema_refuses_future_version_and_batches_upload_gc() {
         let dir = Scratch::new(&std::env::temp_dir()).unwrap();
-        // Create a genuine legacy v1 database (version=1, 4-col accounting, full indexes).
+        // Create a genuine legacy 4096 B v1 database (version=1, 4-col accounting, full indexes).
         let db_path = dir.path().canonicalize().unwrap().join("journal.sqlite3");
         {
-            let db = Db::open(&db_path).unwrap();
+            let v1_opts = DbOptions {
+                page_size_new: 4096,
+                auto_vacuum_new: AutoVacuum::None,
+                fullfsync: false,
+                wal_autocheckpoint_pages: 1000,
+            };
+            let db = Db::open_with_options(&db_path, v1_opts).unwrap();
             db.run("CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), authority TEXT NOT NULL, version INTEGER NOT NULL)", &[]).unwrap();
             db.run("CREATE TABLE uploads(kind TEXT NOT NULL, hash TEXT NOT NULL, data BLOB NOT NULL, staged INTEGER DEFAULT (unixepoch()), PRIMARY KEY(kind,hash))", &[]).unwrap();
             db.run("CREATE TABLE jobs(key TEXT PRIMARY KEY, snapshot TEXT NOT NULL CHECK(json_valid(snapshot)), id TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.jobId')) UNIQUE, state TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.state')), token TEXT, project TEXT, receipt BLOB, expires INTEGER)", &[]).unwrap();
@@ -1390,24 +1893,37 @@ mod tests {
             db.run("CREATE TABLE job_inputs(key TEXT REFERENCES jobs(key), hash TEXT NOT NULL, PRIMARY KEY(key,hash))", &[]).unwrap();
             db.run("CREATE TABLE accounting(singleton INTEGER PRIMARY KEY CHECK(singleton=1), unfinished_jobs INTEGER NOT NULL DEFAULT 0, retained_bytes INTEGER NOT NULL DEFAULT 0, history_bytes INTEGER NOT NULL DEFAULT 0)", &[]).unwrap();
             db.run("INSERT INTO identity VALUES(1,'legacyauth123456',1)", &[]).unwrap();
-            db.run("INSERT INTO uploads VALUES('blob','legacyhash',x'01020304',unixepoch())", &[]).unwrap();
+            let legacy_bytes = b"1234";
+            let legacy_hash = sha256(legacy_bytes);
+            db.run(
+                "INSERT INTO uploads VALUES('blob',?,?,unixepoch())",
+                &[Text(&legacy_hash), Blob(legacy_bytes)],
+            )
+            .unwrap();
         }
 
-        // Opening upgrades v1 -> v2, adds staging_bytes + partial indexes + job_inputs_hash,
-        // and backfills legacy uploads as protected pending rows.
+        // Opening upgrades v1 -> v3 while keeping existing 4096 B page_size untouched,
+        // setting PRAGMA application_id & user_version = 3, and preserving inline uploads.
         let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
         assert_eq!(j.authority, "legacyauth123456");
-        assert_eq!(j.db.one("SELECT version FROM identity WHERE singleton=1", &[]).unwrap().text(0).unwrap(), "2");
+        assert_eq!(j.db.one("SELECT version FROM identity WHERE singleton=1", &[]).unwrap().text(0).unwrap(), "3");
+        assert_eq!(j.db.application_id().unwrap(), JOURNAL_APPLICATION_ID);
+        assert_eq!(j.db.user_version().unwrap(), JOURNAL_VERSION);
+        assert_eq!(j.db.page_size().unwrap(), 4096, "existing v1 DB must keep 4096 B page_size");
+        assert_eq!(j.upload("blob", &sha256(b"1234")).unwrap(), b"1234");
         assert_eq!(j.accounting().unwrap().staging_bytes, 4);
         assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
         assert!(!j.db.run("SELECT 1 FROM sqlite_schema WHERE name='job_inputs_hash'", &[]).unwrap().is_empty());
-        // Legacy upload is absent from upload_usage (protected pending).
         assert!(j.db.run("SELECT 1 FROM upload_usage", &[]).unwrap().is_empty());
 
         // Verify batched upload GC drains 90 aged uploads in bounded batches of 64 + 26.
         for i in 0..90u32 {
             let h = sha256(&i.to_le_bytes());
-            j.db.run("INSERT INTO uploads VALUES('blob',?,?,0)", &[Text(&h), Blob(&[1u8; 10])]).unwrap();
+            j.db.run(
+                "INSERT INTO uploads(kind,hash,data,staged) VALUES('blob',?,?,0)",
+                &[Text(&h), Blob(&[1u8; 10])],
+            )
+            .unwrap();
         }
         drop(j);
         let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
@@ -1419,10 +1935,14 @@ mod tests {
         assert_eq!(j.accounting().unwrap().staging_bytes, 4);
         assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
 
-        // Future schema version (>2) must be refused without mutating the database.
+        // Future schema version (>3) must be refused without mutating a single byte.
         j.db.run("UPDATE identity SET version=99 WHERE singleton=1", &[]).unwrap();
+        j.db.run("PRAGMA user_version=99", &[]).unwrap();
+        j.checkpoint_truncate();
         drop(j);
+        let before = fs::read(&db_path).unwrap();
         assert_eq!(Journal::<TestAdapter>::open(dir.path(), 8).err(), Some("unsupported_journal"));
+        assert_eq!(fs::read(&db_path).unwrap(), before);
     }
 
     #[test]
