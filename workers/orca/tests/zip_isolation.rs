@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+
+static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -526,6 +528,7 @@ fn simulated_validator_failure_returns_no_artifacts_and_preserves_clean_fixtures
 
 #[test]
 fn digest_and_codesign_caches_avoid_redundant_work_and_detect_tampering() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     platform::clear_trust_caches();
     let temp = TempDir::new("cache");
 
@@ -614,4 +617,119 @@ fn digest_and_codesign_caches_avoid_redundant_work_and_detect_tampering() {
     // Tampering with execute permissions immediately blocks loading.
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(Engine::load(&home), Err("engine_unavailable")));
+}
+
+#[test]
+fn app_bundle_subordinate_tamper_invalidates_trust_cache_and_re_verifies() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    platform::clear_trust_caches();
+    let temp = TempDir::new("app-tamper");
+    let root = temp.0.join("hiram-home");
+    let home = root.join("orca");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Build a real .app bundle with a subordinate library under Contents/Frameworks/.
+    let app = temp.0.join("TestSlicer.app");
+    let macos_dir = app.join("Contents/MacOS");
+    let fw_dir = app.join("Contents/Frameworks");
+    fs::create_dir_all(&macos_dir).unwrap();
+    fs::create_dir_all(&fw_dir).unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>slicer</string>
+<key>CFBundleIdentifier</key><string>com.hiram.test-slicer</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"#,
+    )
+    .unwrap();
+    let launcher = macos_dir.join("slicer");
+    let exe = std::env::current_exe().unwrap();
+    fs::copy(&exe, &launcher).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let sub_lib = fw_dir.join("libsub.dylib");
+    fs::write(&sub_lib, b"clean-subordinate-library-v1").unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ad-hoc codesign of synthetic .app fixture failed");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let sig_dir = app.join("Contents/_CodeSignature");
+        fs::create_dir_all(&sig_dir).unwrap();
+        fs::write(sig_dir.join("CodeResources"), b"<plist/>").unwrap();
+    }
+
+    let launcher_hash = platform::installed_digest(&launcher).unwrap();
+
+    // 1st call: verifies full bundle & populates both in-process and persistent trust caches.
+    let before = platform::codesign_spawn_count();
+    platform::check_launcher_cached(&home, &launcher, &launcher_hash).unwrap();
+    let after_first = platform::codesign_spawn_count();
+    #[cfg(target_os = "macos")]
+    assert_eq!(after_first - before, 1);
+    #[cfg(not(target_os = "macos"))]
+    let _ = before;
+
+    // 2nd call (in-process) & 3rd call (persistent trust stamp): zero additional codesign spawns.
+    platform::check_launcher_cached(&home, &launcher, &launcher_hash).unwrap();
+    platform::clear_trust_caches();
+    platform::check_launcher_cached(&home, &launcher, &launcher_hash).unwrap();
+    assert_eq!(platform::codesign_spawn_count(), after_first);
+
+    // Tamper ONLY with subordinate Contents/Frameworks/libsub.dylib (same length, leaving
+    // launcher, Info.plist, and _CodeSignature/CodeResources completely untouched!).
+    fs::write(&sub_lib, b"TAMPERED-subordinate-lib!!v1").unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let res = platform::check_launcher_cached(&home, &launcher, &launcher_hash);
+        assert_eq!(
+            res,
+            Err("engine_untrusted"),
+            "subordinate .dylib tamper must invalidate trust cache and fail codesign"
+        );
+        assert_eq!(
+            platform::codesign_spawn_count(),
+            after_first + 1,
+            "subordinate tamper must trigger fresh codesign verification"
+        );
+    }
+
+    // Restore clean bundle and verify adding an unapproved extra file inside Frameworks also invalidates!
+    fs::write(&sub_lib, b"clean-subordinate-library-v1").unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // Clean bundle passes again and hits cache once restored.
+        platform::check_launcher_cached(&home, &launcher, &launcher_hash).unwrap();
+        let before_inject = platform::codesign_spawn_count();
+        fs::write(fw_dir.join("injected.dylib"), b"evil").unwrap();
+        assert_eq!(
+            platform::check_launcher_cached(&home, &launcher, &launcher_hash),
+            Err("engine_untrusted")
+        );
+        assert_eq!(platform::codesign_spawn_count(), before_inject + 1);
+    }
+
+    // Oversized or symlinked persistent cache file is ignored safely (fail-closed to re-verification).
+    let cache_file = root.join(".orca-trust-cache.json");
+    fs::write(&cache_file, vec![b' '; 20_000]).unwrap();
+    platform::clear_trust_caches();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fs::remove_file(fw_dir.join("injected.dylib"));
+        let before_oversize = platform::codesign_spawn_count();
+        platform::check_launcher_cached(&home, &launcher, &launcher_hash).unwrap();
+        assert_eq!(platform::codesign_spawn_count(), before_oversize + 1);
+    }
 }
