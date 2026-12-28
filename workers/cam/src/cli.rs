@@ -6,7 +6,7 @@ use crate::{
 };
 use hiram_runtime::{
     Result,
-    journal::{Accounting, Adapter, Journal, private_dir},
+    journal::{Accounting, Adapter, Journal, QuotaPolicy, private_dir},
     platform::{self, ProcessLimits, Scratch},
     protocol::*,
     service::{self, Executor},
@@ -41,42 +41,6 @@ const TIMEOUT: u64 = 60;
 const VERIFY_TIMEOUT: u64 = 30;
 const DEFAULT_MACHINE_PROFILE: &str = include_str!("../profiles/machine.json");
 const DEFAULT_TOOL_LIBRARY: &str = include_str!("../profiles/tools.json");
-
-#[derive(Clone, Copy, Debug)]
-struct QuotaPolicy {
-    evidence_budget: usize,
-    history_budget: usize,
-    history_headroom: usize,
-    min_free_disk: u64,
-    wire_output: usize,
-}
-
-impl QuotaPolicy {
-    fn check(&self, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
-        // Reserve conservative per-unfinished-job history headroom so completions,
-        // ACKs, cancellations and expiry transitions always succeed even at limit.
-        let history_need = acc
-            .history_bytes
-            .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(MAX_HEADER))
-            .saturating_add(self.history_headroom);
-        if history_need > self.history_budget {
-            return Err("history_exhausted");
-        }
-        if !cancel {
-            let live_need = acc
-                .retained_bytes
-                .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(self.wire_output));
-            if live_need > self.evidence_budget {
-                return Err("storage_pressure");
-            }
-            let disk_need = self.min_free_disk.saturating_add(self.wire_output as u64);
-            if available_disk < disk_need {
-                return Err("storage_pressure");
-            }
-        }
-        Ok(())
-    }
-}
 
 struct Analysis {
     quota: QuotaPolicy,
@@ -150,6 +114,9 @@ impl Adapter for Analysis {
     }
     fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
         self.quota.check(acc, available_disk, cancel)
+    }
+    fn check_finish(&self, available_disk: u64, artifact_bytes: usize) -> Result<()> {
+        self.quota.check_finish(available_disk, artifact_bytes)
     }
     fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
         for (role, data) in output {
@@ -250,6 +217,9 @@ impl Adapter for VerifyAdapter {
     }
     fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
         self.quota.check(acc, available_disk, cancel)
+    }
+    fn check_finish(&self, available_disk: u64, artifact_bytes: usize) -> Result<()> {
+        self.quota.check_finish(available_disk, artifact_bytes)
     }
     fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
         for (role, data) in output {

@@ -30,6 +30,82 @@ pub struct Accounting {
     pub staging_bytes: usize,
 }
 
+/// Shared capacity reservation policy bounding retained + projected artifact bytes,
+/// durable history bytes (with guaranteed completion/ACK/cancel/expiry headroom),
+/// and minimum free filesystem headroom.
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaPolicy {
+    pub evidence_budget: usize,
+    pub history_budget: usize,
+    pub history_headroom: usize,
+    pub min_free_disk: u64,
+    pub wire_output: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaDiagnostics {
+    pub projected_evidence_bytes: usize,
+    pub evidence_budget: usize,
+    pub projected_history_bytes: usize,
+    pub history_budget: usize,
+    pub staging_bytes: usize,
+    pub available_disk_bytes: u64,
+    pub required_disk_bytes: u64,
+    pub low_space: bool,
+}
+
+impl QuotaPolicy {
+    pub fn diagnostics(&self, acc: Accounting, available_disk: u64) -> QuotaDiagnostics {
+        let projected_evidence_bytes = acc
+            .retained_bytes
+            .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(self.wire_output));
+        let projected_history_bytes = acc
+            .history_bytes
+            .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(MAX_HEADER))
+            .saturating_add(self.history_headroom);
+        let required_disk_bytes = self.min_free_disk.saturating_add(self.wire_output as u64);
+        let low_space = projected_evidence_bytes > self.evidence_budget
+            || projected_history_bytes > self.history_budget
+            || available_disk < required_disk_bytes;
+        QuotaDiagnostics {
+            projected_evidence_bytes,
+            evidence_budget: self.evidence_budget,
+            projected_history_bytes,
+            history_budget: self.history_budget,
+            staging_bytes: acc.staging_bytes,
+            available_disk_bytes: available_disk,
+            required_disk_bytes,
+            low_space,
+        }
+    }
+
+    pub fn check(&self, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
+        // Reserve conservative per-unfinished-job history headroom so completions,
+        // ACKs, cancellations and expiry transitions always succeed even at limit.
+        let diag = self.diagnostics(acc, available_disk);
+        if diag.projected_history_bytes > self.history_budget {
+            return Err("history_exhausted");
+        }
+        if !cancel {
+            if diag.projected_evidence_bytes > self.evidence_budget {
+                return Err("storage_pressure");
+            }
+            if available_disk < diag.required_disk_bytes {
+                return Err("storage_pressure");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_finish(&self, available_disk: u64, artifact_bytes: usize) -> Result<()> {
+        let need = self.min_free_disk.saturating_add(artifact_bytes as u64);
+        if available_disk < need {
+            return Err("storage_pressure");
+        }
+        Ok(())
+    }
+}
+
 /// The worker owns its typed inputs, deployment pins and artifact storage.
 /// The runtime owns transactions and fences all mutations by job identity.
 pub trait Adapter: Default {
@@ -60,6 +136,10 @@ pub trait Adapter: Default {
     }
     /// Check capacity for a newly admitted key inside the same writer transaction.
     fn reserve(&self, _db: &Db, _acc: Accounting, _available_disk: u64, _cancel: bool) -> Result<()> {
+        Ok(())
+    }
+    /// Verify free disk headroom before persisting output artifacts at terminal publication.
+    fn check_finish(&self, _available_disk: u64, _artifact_bytes: usize) -> Result<()> {
         Ok(())
     }
     /// Remove artifacts for an expired job and return the exact bytes reclaimed.
@@ -720,9 +800,16 @@ impl<A: Adapter> Journal<A> {
         let validated = match outcome {
             Ok(outputs) => match Self::validate_publication(manifest.as_ref(), &outputs) {
                 Ok((descs, total)) => {
-                    artifacts = descs;
-                    stored_bytes = total;
-                    Ok(outputs)
+                    let disk_ok = available_bytes(&self.data_dir)
+                        .and_then(|disk| self.adapter.check_finish(disk, total));
+                    match disk_ok {
+                        Ok(()) => {
+                            artifacts = descs;
+                            stored_bytes = total;
+                            Ok(outputs)
+                        }
+                        Err(code) => Err(code),
+                    }
                 }
                 Err(code) => Err(code),
             },
