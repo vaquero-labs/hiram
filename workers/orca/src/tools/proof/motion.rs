@@ -1,4 +1,5 @@
 //! Restricted to the fixture's single-tool, metric, XY-plane dialect.
+//! Tracks true modal Z moves whenever present and rejects contradictory `; Z_HEIGHT:` comments.
 use super::Result;
 use serde_json::{Value, json};
 use std::f64::consts::{PI, TAU};
@@ -26,11 +27,11 @@ fn inside(a: Point, b: Point, left: f64) -> f64 {
     (end - start).max(0.) * distance(a, b)
 }
 
-fn chords(a: Point, b: Point, cmd: &str, args: &[Option<f64>; 6]) -> Result<Vec<Point>> {
+fn chords(a: Point, b: Point, cmd: &str, args: &[Option<f64>; 8]) -> Result<Vec<Point>> {
     if matches!(cmd, "G0" | "G1") {
         return Ok(vec![a, b]);
     }
-    let [_, _, _, i, j, r] = *args;
+    let [_, _, _, _, i, j, r, _] = *args;
     if r.is_some() || i.is_none() && j.is_none() {
         return Err("Unsupported arc".into());
     }
@@ -66,7 +67,7 @@ impl Windows {
         if !total.is_finite() || total <= 0. {
             return Err("Empty extrusion path".into());
         }
-        self.layers.push(height);
+        self.layers.push((height * 1000.).round() / 1000.);
         for w in path.windows(2) {
             let (a, b) = (w[0], w[1]);
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -100,9 +101,11 @@ impl Windows {
 
 pub(super) fn observe(text: &str) -> Result<Value> {
     let mut windows = Windows::default();
-    let mut axes = [0_f64; 3];
+    // [X, Y, Z, E]
+    let mut axes = [0_f64; 4];
     let (mut relative, mut relative_e) = (false, false);
-    let mut height = None;
+    let mut comment_height = None;
+    let mut saw_actual_z = false;
     let mut debt = 0_f64;
     for line in text.lines() {
         if let Some(comment) = line.strip_prefix(';').map(str::trim_start) {
@@ -111,10 +114,10 @@ pub(super) fn observe(text: &str) -> Result<Value> {
                 if !z.is_finite() {
                     return Err("Invalid layer".into());
                 }
-                if z > 4.5 {
+                if !saw_actual_z && z > 4.5 {
                     break;
                 }
-                height = Some(z);
+                comment_height = Some(z);
             }
             continue;
         }
@@ -125,9 +128,10 @@ pub(super) fn observe(text: &str) -> Result<Value> {
             "M82" | "M83" => relative_e = cmd == "M83",
             "G90" | "G91" => relative = cmd == "G91",
             "G0" | "G1" | "G2" | "G3" | "G92" => {
-                let mut args = [None; 6];
+                // X, Y, Z, E, I, J, R, F
+                let mut args = [None; 8];
                 for word in words {
-                    if let Some(i) = b"XYEIJR".iter().position(|b| *b == word.as_bytes()[0]) {
+                    if let Some(i) = b"XYZEIJRF".iter().position(|b| *b == word.as_bytes()[0]) {
                         let v: f64 = word[1..].parse()?;
                         if !v.is_finite() {
                             return Err("Non-finite motion".into());
@@ -135,8 +139,16 @@ pub(super) fn observe(text: &str) -> Result<Value> {
                         args[i] = Some(v);
                     }
                 }
-                let [x, y, e] = axes;
-                for (i, delta) in [relative, relative, relative_e].into_iter().enumerate() {
+                if let Some(f) = args[7] {
+                    if f <= 0. {
+                        return Err("Non-positive feedrate".into());
+                    }
+                }
+                let [x, y, _z0, e] = axes;
+                if args[2].is_some() {
+                    saw_actual_z = true;
+                }
+                for (i, delta) in [relative, relative, relative, relative_e].into_iter().enumerate() {
                     if let Some(v) = args[i] {
                         axes[i] = if delta && cmd != "G92" { axes[i] + v } else { v };
                     }
@@ -147,10 +159,26 @@ pub(super) fn observe(text: &str) -> Result<Value> {
                 if cmd == "G92" {
                     continue;
                 }
-                let extruded = axes[2] - e;
+                let extruded = axes[3] - e;
                 let extra = extruded - debt;
                 debt = (-extra).max(0.);
-                let Some(z) = height else { continue };
+                let active_z = if saw_actual_z {
+                    if let Some(ann) = comment_height {
+                        if extra > 1e-7 && (axes[2] - ann).abs() > 0.05 {
+                            return Err("Actual Z disagrees with comment Z".into());
+                        }
+                    }
+                    Some(axes[2])
+                } else {
+                    comment_height
+                };
+                let Some(z) = active_z else { continue };
+                if z > 4.5 {
+                    if saw_actual_z && extra > 1e-7 {
+                        break;
+                    }
+                    continue;
+                }
                 if z < 1.5 || extra <= 1e-7 {
                     continue;
                 }
@@ -164,7 +192,7 @@ pub(super) fn observe(text: &str) -> Result<Value> {
                 windows.measure(&chords([x, y], end, cmd, &args)?, extra, z)?;
             }
             _ if cmd == "M200"
-                || height.is_some()
+                || (comment_height.is_some() || saw_actual_z)
                     && (matches!(cmd, "G20" | "G18" | "G19" | "G10" | "G11" | "G90.1" | "M221")
                         || cmd.starts_with('T') && cmd != "T0") =>
             {
@@ -206,19 +234,21 @@ mod tests {
     fn windows_and_bore() {
         assert!((inside([95., 90.], [104., 90.], 96.) - 6.).abs() < 1e-9);
         assert_eq!(inside([95., 100.], [104., 100.], 96.), 0.);
-        let mut args = [None; 6];
-        args[3] = Some(-4.);
+        let mut args = [None; 8];
+        args[4] = Some(-4.);
         let arc = chords([94., 90.], [86., 90.], "G3", &args).unwrap();
         assert!((arc[arc.len() / 2][1] - 94.).abs() < 0.001);
         for (tail, msg) in [
             ("G1 X100 Y90 E1", "Bore"),
             ("", "Insufficient"),
             ("G1 XNaN", "Non-finite"),
+            ("G1 ZNaN", "Non-finite"),
+            ("G1 Z2.6\nG1 X85 Y90 E1", "Actual Z disagrees"),
             ("M221 S10", "Unsupported"),
             ("M200", "Unsupported"),
         ] {
             let err = observe(&format!("; Z_HEIGHT: 2.0\nG1 X80 Y90\n{tail}")).unwrap_err();
-            assert!(err.to_string().contains(msg));
+            assert!(err.to_string().contains(msg), "got {err} expected {msg}");
         }
     }
 

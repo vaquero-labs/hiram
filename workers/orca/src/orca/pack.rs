@@ -39,27 +39,36 @@ fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
 
 impl Engine {
     pub fn load(home: &Path) -> Result<Self> {
-        let engine = Self::read_installed(home)?;
-        platform::check_launcher(&engine.launcher)?;
+        let (engine, launcher_sha256) = Self::read_installed_with_digest(home)?;
+        platform::check_launcher_cached(home, &engine.launcher, &launcher_sha256)?;
         Ok(engine)
     }
 
     // Verify the pinned bytes again on every job. Platform trust checks run
-    // once at startup, before the supervisor accepts work.
+    // once at startup (cached across identical stat/CodeResources fingerprints),
+    // and large immutable installation files use stat-validated digest caching.
     pub(super) fn verify_installation(&self) -> Result<()> {
         if &Self::read_installed(&self.home)? != self { return Err("invalid_pack"); }
         Ok(())
     }
 
     pub(crate) fn read_installed(home: &Path) -> Result<Self> {
-        let engine = Self::read_pack(home)?;
+        Ok(Self::read_installed_with_digest(home)?.0)
+    }
+
+    fn read_installed_with_digest(home: &Path) -> Result<(Self, String)> {
+        let (engine, launcher_sha256) = Self::read_pack_with_digest(home)?;
         let bin = home.join("bin/orcaslicer").canonicalize().map_err(|_| "pack_missing")?;
         if bin != engine.launcher { return Err("invalid_pack"); }
-        Ok(engine)
+        Ok((engine, launcher_sha256))
     }
 
     // Installation must validate a staged pack before publishing its launcher link.
     pub(crate) fn read_pack(home: &Path) -> Result<Self> {
+        Ok(Self::read_pack_with_digest(home)?.0)
+    }
+
+    fn read_pack_with_digest(home: &Path) -> Result<(Self, String)> {
         let folder = home.join("orca-2.5.3").canonicalize().map_err(|_| "pack_missing")?;
         let manifest = fs::read(folder.join("orca.json")).map_err(|_| "pack_missing")?;
         let pack: Pack = serde_json::from_slice(&manifest).map_err(|_| "invalid_pack")?;
@@ -72,8 +81,9 @@ impl Engine {
             pack.release_sha256.as_deref() == Some(managed_asset()?.1) && declared.is_relative() &&
                 bin.starts_with(&folder)
         };
+        let launcher_digest = platform::installed_digest_cached(&bin)?;
         if !valid || pack.version != "2.5.3" || bin.to_string_lossy().contains(';') ||
-            platform::installed_digest(&bin)? != pack.launcher_sha256 {
+            launcher_digest != pack.launcher_sha256 {
             return Err("invalid_pack");
         }
         let bytes = fs::read(folder.join("profiles.json")).map_err(|_| "profile_unapproved")?;
@@ -82,7 +92,7 @@ impl Engine {
         for (index, entry) in list.into_iter().enumerate() {
             let path = resolve(&folder, &folder.join(entry.path))?;
             let expected = PROFILES[index];
-            if platform::installed_digest(&path)? != entry.sha256 ||
+            if platform::installed_digest_cached(&path)? != entry.sha256 ||
                 path.file_name().and_then(|p|p.to_str()) != Some(expected) {
                 return Err("profile_unapproved");
             }
@@ -90,11 +100,14 @@ impl Engine {
         }
         let exe = std::env::current_exe().map_err(|_| "worker_mismatch")?;
         let pins = Pins {
-            worker_sha256: platform::installed_digest(&exe).map_err(|_| "worker_mismatch")?,
+            worker_sha256: platform::installed_digest_cached(&exe).map_err(|_| "worker_mismatch")?,
             pack_sha256: sha256(&manifest),
             profiles_sha256: sha256(&bytes),
         };
-        Ok(Self { home: home.to_owned(), launcher: bin, external: pack.external, profiles, pins })
+        Ok((
+            Self { home: home.to_owned(), launcher: bin, external: pack.external, profiles, pins },
+            launcher_digest,
+        ))
     }
 }
 

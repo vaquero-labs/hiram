@@ -2,7 +2,10 @@ use crate::{Result, archive, sha256};
 use crate::project::{BASELINE, REINFORCED};
 use crate::protocol::MAX_OUTPUT;
 use serde_json::{Value, json};
+use std::io::{Read, Write};
 use std::str::from_utf8;
+
+const XML_NODES_LIMIT: u32 = 400_000;
 
 const PRESETS: [(&str, &str); 3] = [
     ("process", "0.20mm Standard @BBL A1M"),
@@ -26,6 +29,64 @@ pub fn profiles(config: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
     Ok(paths)
 }
 
+fn parse_bounded_xml<'a>(data: &'a [u8], err: &'static str) -> Result<roxmltree::Document<'a>> {
+    if data.contains(&0) {
+        return Err(err);
+    }
+    let text = from_utf8(data).map_err(|_| err)?;
+    if text.contains("<!DOCTYPE") || text.contains("<!ENTITY") {
+        return Err(err);
+    }
+    let options = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: XML_NODES_LIMIT };
+    roxmltree::Document::parse_with_options(text, options).map_err(|_| err)
+}
+
+fn validate_package_xml_relationships(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    let err = "invalid_output";
+    if let Some(types) = files.get("[content_types].xml") {
+        let doc = parse_bounded_xml(types, err)?;
+        if doc.root_element().tag_name().name() != "Types" {
+            return Err(err);
+        }
+    }
+    if let Some(rels) = files.get("_rels/.rels") {
+        let doc = parse_bounded_xml(rels, err)?;
+        if doc.root_element().tag_name().name() != "Relationships" {
+            return Err(err);
+        }
+        let mut saw_model = false;
+        for rel in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            let target = rel.attribute("Target").ok_or(err)?;
+            let normalized = target.trim_start_matches('/');
+            if normalized.is_empty()
+                || normalized.contains(['\\', ':'])
+                || normalized.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || normalized.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+            {
+                return Err(err);
+            }
+            if rel
+                .attribute("Type")
+                .is_some_and(|t| t.ends_with("/3dmodel"))
+            {
+                if !normalized.eq_ignore_ascii_case("3d/3dmodel.model") {
+                    return Err(err);
+                }
+                saw_model = true;
+            }
+        }
+        if !saw_model {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 fn translation(node: roxmltree::Node) -> Result<[f64; 3]> {
     let values: Vec<f64> = node.attribute("transform").ok_or("placement_mismatch")?
         .split_ascii_whitespace().map(str::parse).collect::<std::result::Result<_,_>>()
@@ -37,7 +98,7 @@ fn translation(node: roxmltree::Node) -> Result<[f64; 3]> {
 
 fn placement(data: &[u8], modified: bool, fixture: bool) -> Result<()> {
     let err = "placement_mismatch";
-    let model = roxmltree::Document::parse(from_utf8(data).map_err(|_| err)?).map_err(|_| err)?;
+    let model = parse_bounded_xml(data, err)?;
     let nodes = |name: &str| model.descendants().filter(|n| n.is_element() &&
         n.tag_name().name() == name).collect::<Vec<_>>();
     let items = nodes("item");
@@ -73,9 +134,130 @@ fn statistics(stats: &[u8], fixture: bool) -> Result<Value> {
     Ok(stats)
 }
 
+/// Inspect a sliced `.gcode.3mf` package and sidecar G-code inside a zero-unsafe,
+/// bounded, panic-isolated boundary. Any malformed archive, XML bomb, sidecar mismatch,
+/// or unexpected fault returns `Err(...)` and produces zero artifacts.
 pub fn report(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> Result<Vec<u8>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        report_inner(package, sidecar, project, elapsed)
+    }))
+    .unwrap_or(Err("invalid_output"))
+}
+
+/// Execute inspection through an injectable fault-isolated boundary (returning zero
+/// artifacts whenever the validator fails or panics).
+pub fn report_with_boundary<F>(
+    package: &[u8],
+    sidecar: &[u8],
+    project: &[u8],
+    elapsed: u128,
+    boundary: F,
+) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8], &[u8], &[u8], u128) -> Result<Vec<u8>>,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        boundary(package, sidecar, project, elapsed)
+    }))
+    .unwrap_or(Err("invalid_output"))?;
+    verify_report_envelope(&result, sidecar)?;
+    Ok(result)
+}
+
+/// Execute package inspection in an isolated child process using length-prefixed
+/// binary framing. If the child crashes, hangs, exits non-zero, or returns a report
+/// whose digest disagrees with `sidecar`, returns `Err("invalid_output")` with zero artifacts.
+pub fn report_via_subprocess(
+    package: &[u8],
+    sidecar: &[u8],
+    project: &[u8],
+    elapsed: u128,
+    boundary: &archive::SubprocessBoundary,
+) -> Result<Vec<u8>> {
+    let frame = encode_inspect_frame(package, sidecar, project, elapsed)?;
+    let out = boundary.run(&frame).map_err(|_| "invalid_output")?;
+    verify_report_envelope(&out, sidecar)?;
+    Ok(out)
+}
+
+/// Child-side stdin/stdout entry point for out-of-process package inspection.
+pub fn run_inspect_validator_stdio() -> Result<()> {
+    let mut input = Vec::new();
+    let max_frame = (MAX_OUTPUT * 3) as u64;
+    std::io::stdin()
+        .take(max_frame + 1)
+        .read_to_end(&mut input)
+        .map_err(|_| "invalid_output")?;
+    if input.len() as u64 > max_frame {
+        return Err("invalid_output");
+    }
+    let (package, sidecar, project, elapsed) = decode_inspect_frame(&input)?;
+    let out = report(package, sidecar, project, elapsed)?;
+    std::io::stdout().write_all(&out).map_err(|_| "invalid_output")?;
+    Ok(())
+}
+
+pub fn encode_inspect_frame(
+    package: &[u8],
+    sidecar: &[u8],
+    project: &[u8],
+    elapsed: u128,
+) -> Result<Vec<u8>> {
+    let pkg_len = u32::try_from(package.len()).map_err(|_| "invalid_output")?;
+    let sc_len = u32::try_from(sidecar.len()).map_err(|_| "invalid_output")?;
+    let prj_len = u32::try_from(project.len()).map_err(|_| "invalid_output")?;
+    let mut buf = Vec::with_capacity(12 + 16 + package.len() + sidecar.len() + project.len());
+    buf.extend(pkg_len.to_le_bytes());
+    buf.extend(package);
+    buf.extend(sc_len.to_le_bytes());
+    buf.extend(sidecar);
+    buf.extend(prj_len.to_le_bytes());
+    buf.extend(project);
+    buf.extend(elapsed.to_le_bytes());
+    Ok(buf)
+}
+
+pub fn decode_inspect_frame(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8], u128)> {
+    let err = "invalid_output";
+    let mut off = 0usize;
+    let take_slice = |off: &mut usize| -> Result<&[u8]> {
+        let len_bytes: [u8; 4] = bytes.get(*off..*off + 4).ok_or(err)?.try_into().map_err(|_| err)?;
+        *off += 4;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let end = off.checked_add(len).ok_or(err)?;
+        let slice = bytes.get(*off..end).ok_or(err)?;
+        *off = end;
+        Ok(slice)
+    };
+    let package = take_slice(&mut off)?;
+    let sidecar = take_slice(&mut off)?;
+    let project = take_slice(&mut off)?;
+    let elapsed_bytes: [u8; 16] =
+        bytes.get(off..off + 16).ok_or(err)?.try_into().map_err(|_| err)?;
+    off += 16;
+    if off != bytes.len() {
+        return Err(err);
+    }
+    Ok((package, sidecar, project, u128::from_le_bytes(elapsed_bytes)))
+}
+
+fn verify_report_envelope(report_bytes: &[u8], sidecar: &[u8]) -> Result<()> {
+    let err = "invalid_output";
+    let val: Value = serde_json::from_slice(report_bytes).map_err(|_| err)?;
+    if val["v"] != 1
+        || val["plate"] != 1
+        || val["gcodeSha256"].as_str() != Some(sha256(sidecar).as_str())
+        || val["validation"]["strict"] != true
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn report_inner(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> Result<Vec<u8>> {
     let err = "invalid_output";
     let files = archive::unpack(package, MAX_OUTPUT * 3).map_err(|_| err)?;
+    validate_package_xml_relationships(&files)?;
     let modified = project == REINFORCED;
     let fixture = modified || project == BASELINE;
     placement(files.get("3d/3dmodel.model").ok_or(err)?, modified, fixture)?;
@@ -84,6 +266,15 @@ pub fn report(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> 
     }
     let gcode = files.get("metadata/plate_1.gcode").ok_or(err)?;
     if gcode != sidecar { return Err(err); }
+    if let Some(md5_bytes) = files.get("metadata/plate_1.gcode.md5") {
+        let declared = from_utf8(md5_bytes).map_err(|_| err)?.trim();
+        if declared.len() != 32
+            || !declared.bytes().all(|b| b.is_ascii_hexdigit())
+            || !declared.eq_ignore_ascii_case(&archive::md5_hex(gcode))
+        {
+            return Err(err);
+        }
+    }
     let stats = files.get("metadata/plate_1.statistics.json").ok_or(err)?;
     let stats = statistics(stats, fixture)?;
     let text = from_utf8(gcode).map_err(|_| err)?;
@@ -105,7 +296,7 @@ pub fn report(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> 
         return Err("profile_mismatch");
     }
     let model = files.get("metadata/model_settings.config").ok_or(err)?;
-    let xml = roxmltree::Document::parse(from_utf8(model).map_err(|_| err)?).map_err(|_| err)?;
+    let xml = parse_bounded_xml(model, err)?;
     for (tag, count) in [("plate", 1), ("object", 1), ("model_instance", 1)] {
         if xml.descendants().filter(|n| n.has_tag_name(tag)).count() != count { return Err(err); }
     }
