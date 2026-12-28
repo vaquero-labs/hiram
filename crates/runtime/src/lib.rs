@@ -6,7 +6,11 @@ pub mod protocol;
 
 pub use platform::sha256;
 pub type Result<T> = std::result::Result<T, &'static str>;
+pub mod cas;
+pub mod cas_os;
 pub mod client;
+pub mod fd_pass;
 pub mod journal;
 pub mod service;
 pub mod sqlite;
+pub mod sqlite_pool;
