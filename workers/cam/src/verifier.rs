@@ -8,6 +8,7 @@ use crate::{
     VerifyPins, VerifyReference, VerifyVerdict,
 };
 use hiram_runtime::{Result, sha256};
+use hiram_verify_math::{cr_acos, cr_atan2, cr_cos, cr_hypot, cr_sin};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::cmp::Ordering;
@@ -60,14 +61,14 @@ impl ArcGeometry {
     }
 
     pub fn helical_length_mm(&self) -> f64 {
-        (self.radius_mm * self.sweep_rad.abs()).hypot(self.z1_mm - self.z0_mm)
+        cr_hypot(self.radius_mm * self.sweep_rad.abs(), self.z1_mm - self.z0_mm)
     }
 
     pub fn point_at(&self, u: f64) -> [f64; 3] {
         let theta = self.start_angle_rad + u * self.sweep_rad;
         [
-            self.center_xy_mm[0] + self.radius_mm * theta.cos(),
-            self.center_xy_mm[1] + self.radius_mm * theta.sin(),
+            self.center_xy_mm[0] + self.radius_mm * cr_cos(theta),
+            self.center_xy_mm[1] + self.radius_mm * cr_sin(theta),
             self.z0_mm + (self.z1_mm - self.z0_mm) * u,
         ]
     }
@@ -489,14 +490,14 @@ impl Iv {
 
 #[inline]
 fn sin_iv(theta: f64) -> Iv {
-    let v = theta.sin();
+    let v = cr_sin(theta);
     let eps = 4.0 * f64::EPSILON;
     Iv { lo: (v - eps).max(-1.0), hi: (v + eps).min(1.0) }
 }
 
 #[inline]
 fn cos_iv(theta: f64) -> Iv {
-    let v = theta.cos();
+    let v = cr_cos(theta);
     let eps = 4.0 * f64::EPSILON;
     Iv { lo: (v - eps).max(-1.0), hi: (v + eps).min(1.0) }
 }
@@ -2919,7 +2920,7 @@ pub fn arc_machine_axis_bounds(
         // Find exact parameter u for max and min angles.
         let a_c = m_row[0] * arc.radius_mm;
         let b_c = m_row[1] * arc.radius_mm;
-        let max_ang = b_c.atan2(a_c);
+        let max_ang = cr_atan2(b_c, a_c);
         let min_ang = max_ang + PI;
         let angle_to_u = |ang: f64| {
             let mut diff = if arc.sweep_rad > 0.0 {
@@ -2950,7 +2951,7 @@ pub fn arc_machine_axis_bounds(
 
     let a_c = m_row[0] * arc.radius_mm;
     let b_c = m_row[1] * arc.radius_mm;
-    let amp = a_c.hypot(b_c);
+    let amp = cr_hypot(a_c, b_c);
     if amp <= 0.0 {
         return ArcAxisExtrema {
             min_mm: CertifiedInterval { lo: min_possible_lo, hi: min_guaranteed_hi },
@@ -2975,8 +2976,8 @@ pub fn arc_machine_axis_bounds(
     let theta1 = theta0 + arc.sweep_rad;
     let (theta_lo, theta_hi) = if theta0 <= theta1 { (theta0, theta1) } else { (theta1, theta0) };
 
-    let alpha = ratio.clamp(-1.0, 1.0).acos();
-    let phi0 = a_c.atan2(b_c);
+    let alpha = cr_acos(ratio.clamp(-1.0, 1.0));
+    let phi0 = cr_atan2(a_c, b_c);
     // Conservative stationary-angle localization bound covering atan2, ratio, and acos near +-1.
     let delta_theta = 5e-7_f64;
     // Second-order Taylor remainder around a stationary point f'(theta*) = 0: <= 0.5 * amp * (2*dtheta)^2.
@@ -3900,8 +3901,8 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                     let sy = -j_mm;
                     let ex = (next[0] - start[0]) - i_mm;
                     let ey = (next[1] - start[1]) - j_mm;
-                    let r1 = sx.hypot(sy);
-                    let r2 = ex.hypot(ey);
+                    let r1 = cr_hypot(sx, sy);
+                    let r2 = cr_hypot(ex, ey);
                     let mismatch = (r1 - r2).abs();
                     if r1 < 1e-4 || r2 < 1e-4 || mismatch > 0.05 {
                         out.errors.push(ParseError {
@@ -3911,11 +3912,11 @@ pub fn parse_program(data: &[u8]) -> ParsedProgram {
                         break;
                     }
                     let ccw = matches!(mode, MotionMode::ArcCCW);
-                    let a0 = sy.atan2(sx);
+                    let a0 = cr_atan2(sy, sx);
                     let sweep_mag = if start[0] == next[0] && start[1] == next[1] {
                         TAU
                     } else {
-                        let a1 = ey.atan2(ex);
+                        let a1 = cr_atan2(ey, ex);
                         let mut s = if ccw { a1 - a0 } else { a0 - a1 };
                         while s <= 0.0 {
                             s += TAU;
@@ -4040,9 +4041,10 @@ fn segment_length(seg: &Segment) -> f64 {
     if let Some(arc) = &seg.arc {
         arc.helical_length_mm()
     } else {
-        (seg.end_mm[0] - seg.start_mm[0])
-            .hypot(seg.end_mm[1] - seg.start_mm[1])
-            .hypot(seg.end_mm[2] - seg.start_mm[2])
+        cr_hypot(
+            cr_hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1]),
+            seg.end_mm[2] - seg.start_mm[2],
+        )
     }
 }
 
@@ -4109,7 +4111,7 @@ pub fn run_verification(
         first.start_exact = exact_ctx.setup_home.clone();
         if first.start_exact.is_none() {
             let ortho_err = rigid_orthogonality_residual(m);
-            let dist = (home[0] - m[3]).hypot(home[1] - m[7]).hypot(home[2] - m[11]);
+            let dist = cr_hypot(cr_hypot(home[0] - m[3], home[1] - m[7]), home[2] - m[11]);
             first_seg_extra_unc = ortho_err * dist + 16.0 * f64::EPSILON * dist.max(1.0);
         }
     }
@@ -4681,7 +4683,7 @@ pub fn run_verification(
                 let tool = tool_map[&seg.tool];
                 let exact_tool = exact_ctx.tools.get(&seg.tool);
                 let extra_unc = if seg_idx == 0 { first_seg_extra_unc } else { 0.0 };
-                let lateral = (seg.end_mm[0] - seg.start_mm[0]).hypot(seg.end_mm[1] - seg.start_mm[1]) > 1e-4;
+                let lateral = cr_hypot(seg.end_mm[0] - seg.start_mm[0], seg.end_mm[1] - seg.start_mm[1]) > 1e-4;
                 let descending = seg.end_mm[2] < seg.start_mm[2] - 1e-4;
 
                 let shaft_cyl = CylinderSpec {
@@ -5913,10 +5915,10 @@ mod tests {
         let cx = -99.01_f64;
         let cy = 10.0_f64;
         for (code, a0, a1) in [("G3", a_hi, a_lo), ("G2", a_lo, a_hi)] {
-            let sx = cx + r_wrap * a0.cos();
-            let sy = cy + r_wrap * a0.sin();
-            let ex = cx + r_wrap * a1.cos();
-            let ey = cy + r_wrap * a1.sin();
+            let sx = cx + r_wrap * cr_cos(a0);
+            let sy = cy + r_wrap * cr_sin(a0);
+            let ex = cx + r_wrap * cr_cos(a1);
+            let ey = cy + r_wrap * cr_sin(a1);
             let prog = format!(
                 "%\nO3002\nG90 G94 G17 G21 G40 G49 G80\nG54\nT1 M6\nS6000 M3\n\
                  G0 X{sx:.9} Y{sy:.9} Z25\n\
@@ -5937,8 +5939,8 @@ mod tests {
         let p_cx = 399.83_f64;
         let p_cy = 10.0_f64;
         let (a0, a1) = (60.0_f64.to_radians(), 120.0_f64.to_radians());
-        let (sx, sy) = (p_cx + r * a0.cos(), p_cy + r * a0.sin());
-        let (ex, ey) = (p_cx + r * a1.cos(), p_cy + r * a1.sin());
+        let (sx, sy) = (p_cx + r * cr_cos(a0), p_cy + r * cr_sin(a0));
+        let (ex, ey) = (p_cx + r * cr_cos(a1), p_cy + r * cr_sin(a1));
         let partial_safe = format!(
             "%\nO3003\nG90 G94 G17 G21 G40 G49 G80\nG54\nT1 M6\nS6000 M3\n\
              G0 X{sx:.9} Y{sy:.9} Z25\n\
@@ -5987,10 +5989,10 @@ mod tests {
         // Setup circle centered at (0, 0), r = 10, helical rise Z from 0 to 10 over 0..PI (CCW):
         // M_x(theta) = tx + 10*cos(30)*cos(theta) + sin(30)*(10/PI)*theta.
         // Derivative vanishes where sin(theta) = (sin(30)*(10/PI)) / (10*cos(30)) = tan(30)/PI ~ 0.183776.
-        let c30 = 30.0_f64.to_radians().cos();
-        let s30 = 30.0_f64.to_radians().sin();
-        let theta_star = (s30 / (PI * c30)).asin();
-        let peak_offset = 10.0 * c30 * theta_star.cos() + s30 * (10.0 / PI) * theta_star;
+        let c30 = cr_cos(30.0_f64.to_radians());
+        let s30 = cr_sin(30.0_f64.to_radians());
+        let theta_star = hiram_verify_math::cr_asin(s30 / (PI * c30));
+        let peak_offset = 10.0 * c30 * cr_cos(theta_star) + s30 * (10.0 / PI) * theta_star;
         let ep0_offset = 10.0 * c30; // at theta = 0, z = 0
         assert!(peak_offset > ep0_offset + 0.1);
         let tx = 500.0 - 0.5 * (peak_offset + ep0_offset); // endpoints inside 500, interior helix peak > 500!

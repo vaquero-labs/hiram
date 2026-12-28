@@ -30,6 +30,7 @@ name = "hiram-cam"
 version = "0.0.2-beta"
 dependencies = [
  "hiram-runtime",
+ "hiram-verify-math",
  "hiram-wire",
  "serde",
  "serde_json",
