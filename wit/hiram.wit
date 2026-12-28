@@ -1,0 +1,317 @@
+// Hiram WASI 0.2 Component Model WIT Interface (`FR-API-4`, `G13`).
+//
+// Defines process-isolated manufacturing operation resources, immutable receipt
+// handles, and read-only verified byte/event streams without linking CAD or
+// slicer engines into the guest component.
+//
+// Resource Lifecycle Invariant:
+//   Dropping an `operation`, `receipt`, `byte-stream`, `event-stream`, or `client`
+//   resource releases ONLY local handle state. It MUST NEVER cancel or acknowledge
+//   a durable operation on the server or worker authority.
+
+package hiram:toolchain@1.0.0;
+
+interface types {
+    /// Lowercase 64-character hexadecimal SHA-256 digest.
+    type sha256-hex = string;
+
+    /// Opaque Hiram identifier or caller-supplied external operation key (1..=96 `[A-Za-z0-9_-]`).
+    type identifier = string;
+
+    /// Canonical error vocabulary aligned 1-to-1 with `hiram_wire::CATALOG`.
+    enum error-code {
+        bad-request,
+        unauthorized,
+        forbidden,
+        not-found,
+        key-conflict,
+        unsupported-format-pair,
+        unsupported-capability,
+        unapproved-input,
+        bad-context,
+        bad-reference,
+        bad-receipt,
+        not-ready,
+        receipt-mismatch,
+        digest-mismatch,
+        expired,
+        integrity-hold,
+        profile-unavailable,
+        storage-pressure,
+        busy,
+        unavailable,
+        transport,
+        timeout,
+    }
+
+    record api-error {
+        code: error-code,
+        http-status: u16,
+        retryable: bool,
+        message: string,
+    }
+
+    enum operation-status {
+        pending-admission,
+        queued,
+        running,
+        cancelling,
+        succeeded,
+        failed,
+        cancelled,
+        integrity-hold,
+    }
+
+    record source-descriptor {
+        kind: string,
+        sha256: sha256-hex,
+        bytes: u64,
+    }
+
+    record artifact-descriptor {
+        role: string,
+        sha256: sha256-hex,
+        bytes: u64,
+    }
+
+    record format-pair {
+        source: string,
+        target: string,
+        fidelity-class: string,
+        units: string,
+        coordinate-convention: string,
+        known-losses: list<string>,
+    }
+
+    record profile-capability {
+        profile: string,
+        ready: bool,
+        authority: option<string>,
+        blocked: option<string>,
+        job-kinds: list<string>,
+        pins-json: option<string>,
+        limits-json: option<string>,
+    }
+
+    record advertised-operation {
+        id: string,
+        method: string,
+        path: string,
+        group: string,
+        profile: string,
+        job-kind: option<string>,
+        ready: bool,
+        requires-idempotency-key: bool,
+        input-formats: list<string>,
+        output-formats: list<string>,
+        required-roles: list<string>,
+        units: option<string>,
+        max-input-bytes: u64,
+        max-output-bytes: u64,
+        fidelity-class: string,
+        format-pairs: list<format-pair>,
+    }
+
+    record unavailable-operation {
+        id: string,
+        method: string,
+        path: string,
+        available: bool,
+        reason: string,
+    }
+
+    record capabilities {
+        api-version: string,
+        principal: string,
+        open-api-31-url: string,
+        open-api-32-url: string,
+        profiles: list<profile-capability>,
+        operations: list<advertised-operation>,
+        unavailable-operations: list<unavailable-operation>,
+    }
+
+    record label-entry {
+        key: identifier,
+        value: string,
+    }
+
+    record labels {
+        tags: list<identifier>,
+        metadata: list<label-entry>,
+    }
+
+    record file-analyze-request {
+        key: identifier,
+        step-bytes: list<u8>,
+        source-format: string,
+        labels: labels,
+    }
+
+    record file-measure-request {
+        key: identifier,
+        step-bytes: list<u8>,
+        source-format: string,
+        output-unit: option<string>,
+        labels: labels,
+    }
+
+    record file-convert-request {
+        key: identifier,
+        source-format: string,
+        target-format: string,
+        step-bytes: option<list<u8>>,
+        source-analysis-key: option<identifier>,
+        policy: string,
+        labels: labels,
+    }
+
+    record cam-verify-request {
+        key: identifier,
+        program-bytes: list<u8>,
+        context-bytes: list<u8>,
+        reference-bytes: option<list<u8>>,
+        labels: labels,
+    }
+
+    record fdm-slice-request {
+        key: identifier,
+        project-bytes: list<u8>,
+        plate: u8,
+        plan-sha256: sha256-hex,
+        labels: labels,
+    }
+
+    record operation-snapshot {
+        key: identifier,
+        operation: string,
+        profile: string,
+        authority: string,
+        worker-key: identifier,
+        job-id: option<string>,
+        manifest-sha256: sha256-hex,
+        status: operation-status,
+        worker-state: option<string>,
+        revision: u64,
+        execution: u32,
+        code: option<string>,
+        availability: option<string>,
+        receipt-sha256: option<sha256-hex>,
+        pins-json: string,
+        options-json: string,
+        inputs: list<source-descriptor>,
+        artifacts: list<artifact-descriptor>,
+        projection-json: option<string>,
+    }
+
+    /// OpenAPI 3.2 Server-Sent Event item envelope (`text/event-stream`).
+    record operation-event {
+        id: string,
+        event: string,
+        data-json: string,
+    }
+}
+
+interface streams {
+    use types.{api-error, operation-event, sha256-hex};
+
+    /// Verified read-only artifact byte stream. Dropping releases buffers only;
+    /// it NEVER cancels or acknowledges the backing durable operation.
+    resource byte-stream {
+        total-bytes: func() -> u64;
+        expected-sha256: func() -> sha256-hex;
+        read-chunk: func(max-bytes: u32) -> result<list<u8>, api-error>;
+        is-eof: func() -> bool;
+    }
+
+    /// Read-only committed snapshot event stream. Dropping closes observation only;
+    /// it NEVER cancels or acknowledges the backing durable operation.
+    resource event-stream {
+        last-event-id: func() -> option<string>;
+        next-event: func(timeout-ms: u64) -> result<option<operation-event>, api-error>;
+    }
+}
+
+interface jobs {
+    use types.{
+        api-error,
+        artifact-descriptor,
+        cam-verify-request,
+        capabilities,
+        fdm-slice-request,
+        file-analyze-request,
+        file-convert-request,
+        file-measure-request,
+        identifier,
+        operation-snapshot,
+        sha256-hex,
+    };
+    use streams.{byte-stream, event-stream};
+
+    /// Verified immutable terminal receipt resource. Dropping never ACKs.
+    resource receipt {
+        sha256: func() -> sha256-hex;
+        raw-bytes: func() -> list<u8>;
+        artifacts: func() -> list<artifact-descriptor>;
+        open-role: func(role: string) -> result<byte-stream, api-error>;
+    }
+
+    /// Handle to one caller-scoped durable binding `(principal, external-key)`.
+    /// Dropping an `operation` resource NEVER cancels or acknowledges the durable job.
+    resource operation {
+        key: func() -> identifier;
+        operation-id: func() -> string;
+        authority: func() -> string;
+
+        /// `operations.lookup` (`GET /v1/async/operations/{key}`)
+        lookup: func() -> result<operation-snapshot, api-error>;
+
+        /// `operations.cancel` (`POST /v1/async/operations/{key}/cancel`)
+        cancel: func() -> result<operation-snapshot, api-error>;
+
+        /// `operations.receipt` (`GET /v1/async/operations/{key}/receipt`)
+        get-receipt: func() -> result<receipt, api-error>;
+
+        /// `operations.artifact` (`GET /v1/async/operations/{key}/artifacts/{role}`)
+        read-artifact: func(role: string) -> result<byte-stream, api-error>;
+
+        /// `operations.ack` (`POST /v1/async/operations/{key}/ack`) — explicit archival ACK only.
+        ack: func(receipt-sha256: sha256-hex) -> result<operation-snapshot, api-error>;
+
+        /// `operations.events` (`GET /v1/async/operations/{key}/events`) — read-only SSE observer.
+        watch-events: func(last-event-id: option<string>) -> result<event-stream, api-error>;
+    }
+
+    /// Host-mediated authenticated Hiram client. Dropping never cancels or ACKs jobs.
+    resource client {
+        /// `capabilities.get` (`GET /v1/capabilities`)
+        get-capabilities: func() -> result<capabilities, api-error>;
+
+        /// `file.analyze` (`POST /v1/file/analyze`)
+        file-analyze: func(req: file-analyze-request) -> result<operation, api-error>;
+
+        /// `file.volume` (`POST /v1/file/volume`)
+        file-volume: func(req: file-measure-request) -> result<operation, api-error>;
+
+        /// `file.surface_area` (`POST /v1/file/surface-area`)
+        file-surface-area: func(req: file-measure-request) -> result<operation, api-error>;
+
+        /// `file.convert` (`POST /v1/file/convert`)
+        file-convert: func(req: file-convert-request) -> result<operation, api-error>;
+
+        /// `cam.verify` (`POST /v1/cam/verify`)
+        cam-verify: func(req: cam-verify-request) -> result<operation, api-error>;
+
+        /// `fdm.slice` (`POST /v1/fdm/slice`)
+        fdm-slice: func(req: fdm-slice-request) -> result<operation, api-error>;
+
+        /// Re-attach to an existing caller-scoped durable binding by external key.
+        open-operation: func(key: identifier) -> result<operation, api-error>;
+    }
+}
+
+/// Host-imported world for WASI 0.2 component guests calling Hiram out-of-process.
+world hiram-client {
+    import types;
+    import streams;
+    import jobs;
+}

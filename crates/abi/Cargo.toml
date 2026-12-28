@@ -1,0 +1,20 @@
+[package]
+name = "hiram-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hiram_client"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+hiram-wire = { path = "../wire" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hiram-gateway = { path = "../gateway" }
+hiram-runtime.workspace = true

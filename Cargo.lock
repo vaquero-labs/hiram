@@ -14,6 +14,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiram-abi"
+version = "0.0.2-beta"
+dependencies = [
+ "hiram-gateway",
+ "hiram-runtime",
+ "hiram-wire",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hiram-cam"
 version = "0.0.2-beta"
 dependencies = [
