@@ -6,7 +6,11 @@
 //! bore clearance, build volume, layer support, and localized deposition are
 //! derived exclusively from the commanded motion stream.
 
-use crate::{Result, archive, protocol::MAX_OUTPUT, sha256};
+use crate::{
+    Result, archive,
+    protocol::{MAX_HEADER, MAX_OUTPUT, digest, identifier, object},
+    sha256,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -67,6 +71,43 @@ fn unpack_cell(key: u64) -> (i32, i32) {
 
 // ---------- Public Contract Types (`verify-fdm.v1`) ----------
 
+pub const INTERPRETER_TAG: &str = "hiram-fdm-modal-v1";
+pub const RULES_TAG: &str = "hiram-fdm-rules-v1";
+
+pub const ALL_CHECKS: [CheckId; 11] = [
+    CheckId::ModalCoverage,
+    CheckId::ZHeightIntegrity,
+    CheckId::LocalizedDeposition,
+    CheckId::CompensatingDeposition,
+    CheckId::VolumetricFlow,
+    CheckId::ThermalSequence,
+    CheckId::BoreClearance,
+    CheckId::LayerSupport,
+    CheckId::BuildVolume,
+    CheckId::ExtrusionMode,
+    CheckId::RetractionReset,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmPins {
+    pub worker_sha256: String,
+    pub interpreter_sha256: String,
+    pub rules_sha256: String,
+}
+
+impl VerifyFdmPins {
+    pub fn valid(&self) -> bool {
+        [
+            &self.worker_sha256,
+            &self.interpreter_sha256,
+            &self.rules_sha256,
+        ]
+        .iter()
+        .all(|s| digest(s))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dialect {
@@ -98,8 +139,18 @@ pub enum CheckId {
     RetractionReset,
 }
 
+pub fn verdict_from_checks(checks: &BTreeMap<CheckId, Verdict>) -> Verdict {
+    if checks.values().any(|&v| v == Verdict::Fail) {
+        Verdict::Fail
+    } else if checks.values().any(|&v| v == Verdict::Unknown) {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildVolume {
     pub x_min_mm: f64,
     pub x_max_mm: f64,
@@ -110,7 +161,7 @@ pub struct BuildVolume {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KeepOutBore {
     pub id: String,
     pub center_xy_mm: [f64; 2],
@@ -120,7 +171,7 @@ pub struct KeepOutBore {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct VerifyPolicy {
     pub dialect: Dialect,
     pub filament_diameter_mm: f64,
@@ -146,6 +197,7 @@ pub struct VerifyPolicy {
     pub max_volumetric_flow_mm3_s: f64,
     pub min_extrusion_temp_c: f64,
     pub max_nozzle_temp_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_bed_temp_c: Option<f64>,
     pub max_retraction_mm: f64,
     pub max_repay_during_xy_move_mm: f64,
@@ -159,6 +211,20 @@ pub struct VerifyPolicy {
     pub check_travel_in_build_volume: bool,
     pub keep_out_bores: Vec<KeepOutBore>,
     pub max_findings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_gcode_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_effective_settings_sha256: Option<String>,
+}
+
+impl Default for VerifyPolicy {
+    fn default() -> Self {
+        Self::a1_mini_pla()
+    }
 }
 
 impl VerifyPolicy {
@@ -209,6 +275,10 @@ impl VerifyPolicy {
             check_travel_in_build_volume: true,
             keep_out_bores: Vec::new(),
             max_findings: 64,
+            policy_revision: None,
+            slice_receipt_sha256: None,
+            expected_gcode_sha256: None,
+            expected_effective_settings_sha256: None,
         }
     }
 
@@ -225,6 +295,119 @@ impl VerifyPolicy {
         policy
     }
 
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_HEADER || !object(data, true) {
+            return Err("bad_policy");
+        }
+        let policy: Self = serde_json::from_slice(data).map_err(|_| "bad_policy")?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let pos = |v: f64| v.is_finite() && v > 0.0;
+        let nonneg = |v: f64| v.is_finite() && v >= 0.0;
+        if !pos(self.filament_diameter_mm)
+            || !pos(self.nozzle_diameter_mm)
+            || !pos(self.nominal_layer_height_mm)
+            || !nonneg(self.layer_height_tolerance_mm)
+            || !nonneg(self.min_first_layer_z_mm)
+            || !self.max_first_layer_z_mm.is_finite()
+            || self.max_first_layer_z_mm < self.min_first_layer_z_mm
+            || !pos(self.min_layer_height_mm)
+            || !self.max_layer_height_mm.is_finite()
+            || self.max_layer_height_mm < self.min_layer_height_mm
+            || !nonneg(self.max_planar_z_ramp_mm)
+            || !pos(self.cell_pitch_mm)
+            || self.cell_pitch_mm > 0.1 + 1e-12
+            || !self.max_local_excess_ratio.is_finite()
+            || self.max_local_excess_ratio < 1.0
+            || !pos(self.min_local_ratio)
+            || self.min_local_ratio > 1.0
+            || !nonneg(self.min_cell_excess_mm3)
+            || !nonneg(self.max_total_excess_mm3)
+            || !nonneg(self.max_total_deficit_mm3)
+            || !nonneg(self.min_bead_area_mm2)
+            || !pos(self.max_bead_area_mm2)
+            || self.max_bead_area_mm2 <= self.min_bead_area_mm2
+            || !pos(self.max_cell_overlap_volume_mm3)
+            || !pos(self.max_volumetric_flow_mm3_s)
+            || !nonneg(self.min_extrusion_temp_c)
+            || !self.max_nozzle_temp_c.is_finite()
+            || self.max_nozzle_temp_c < self.min_extrusion_temp_c
+            || self.min_bed_temp_c.is_some_and(|t| !nonneg(t))
+            || !nonneg(self.max_retraction_mm)
+            || !nonneg(self.max_repay_during_xy_move_mm)
+            || !nonneg(self.max_stationary_extrusion_mm)
+            || !pos(self.support_grid_pitch_mm)
+            || !nonneg(self.max_overhang_mm)
+            || !nonneg(self.min_island_support_ratio)
+            || self.min_island_support_ratio > 1.0
+            || !(1..=1024).contains(&self.max_findings)
+        {
+            return Err("bad_policy");
+        }
+        let bv = &self.build_volume;
+        if ![
+            bv.x_min_mm,
+            bv.x_max_mm,
+            bv.y_min_mm,
+            bv.y_max_mm,
+            bv.z_min_mm,
+            bv.z_max_mm,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || bv.x_min_mm >= bv.x_max_mm
+            || bv.y_min_mm >= bv.y_max_mm
+            || bv.z_min_mm >= bv.z_max_mm
+        {
+            return Err("bad_policy");
+        }
+        if self.keep_out_bores.len() > 64 {
+            return Err("bad_policy");
+        }
+        let mut bore_ids = HashSet::new();
+        for bore in &self.keep_out_bores {
+            if !identifier(&bore.id)
+                || !bore_ids.insert(bore.id.as_str())
+                || !bore.center_xy_mm[0].is_finite()
+                || !bore.center_xy_mm[1].is_finite()
+                || !pos(bore.radius_mm)
+                || !bore.z_min_mm.is_finite()
+                || !bore.z_max_mm.is_finite()
+                || bore.z_min_mm > bore.z_max_mm
+            {
+                return Err("bad_policy");
+            }
+        }
+        if let Some(ref rev) = self.policy_revision
+            && !identifier(rev)
+        {
+            return Err("bad_policy");
+        }
+        for hash in [
+            &self.slice_receipt_sha256,
+            &self.expected_gcode_sha256,
+            &self.expected_effective_settings_sha256,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !digest(hash) {
+                return Err("bad_policy");
+            }
+        }
+        // Fail closed: `sliceReceiptSha256` must bind at least one expected digest.
+        if self.slice_receipt_sha256.is_some()
+            && self.expected_gcode_sha256.is_none()
+            && self.expected_effective_settings_sha256.is_none()
+        {
+            return Err("bad_policy");
+        }
+        Ok(())
+    }
+
     pub fn filament_area_mm2(&self) -> f64 {
         let r = 0.5 * self.filament_diameter_mm;
         PI * r * r
@@ -232,23 +415,23 @@ impl VerifyPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Finding {
     pub check: CheckId,
     pub severity: Verdict,
     pub code: String,
     pub line: usize,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_xyz_mm: Option<[f64; 3]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CommentZDisagreement {
     pub line: usize,
     pub annotated_z_mm: f64,
@@ -256,7 +439,7 @@ pub struct CommentZDisagreement {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VerifySummary {
     pub lines_parsed: usize,
     pub depositing_segments: usize,
@@ -278,13 +461,106 @@ pub struct VerifySummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VerifyReport {
-    pub v: u32,
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmFindings {
+    pub schema_version: u32,
     pub kind: String,
     pub dialect: Dialect,
+    pub input_kind: String,
+    pub input_sha256: String,
     pub gcode_sha256: String,
+    pub policy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_receipt_sha256: Option<String>,
+    pub pins: VerifyFdmPins,
     pub verdict: Verdict,
+    pub authorizes_production: bool,
+    pub checks: BTreeMap<CheckId, Verdict>,
+    pub findings: Vec<Finding>,
+}
+
+impl VerifyFdmFindings {
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_and_check(
+        data: &[u8],
+        expected_input_kind: &str,
+        expected_input_sha: &str,
+        expected_policy_sha: &str,
+        expected_reference_sha: Option<&str>,
+        policy: &VerifyPolicy,
+        pins: &VerifyFdmPins,
+    ) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_OUTPUT || !object(data, true) {
+            return Err("invalid_output");
+        }
+        let f: Self = serde_json::from_slice(data).map_err(|_| "invalid_output")?;
+        if f.schema_version != 1
+            || f.kind != "verify-fdm.findings.v1"
+            || f.dialect != policy.dialect
+            || f.input_kind != expected_input_kind
+            || f.input_sha256 != expected_input_sha
+            || !digest(&f.gcode_sha256)
+            || f.policy_sha256 != expected_policy_sha
+            || f.reference_sha256.as_deref() != expected_reference_sha
+            || f.slice_receipt_sha256 != policy.slice_receipt_sha256
+            || &f.pins != pins
+            || f.authorizes_production
+            || f.checks.len() != ALL_CHECKS.len()
+            || !ALL_CHECKS.iter().all(|c| f.checks.contains_key(c))
+            || f.verdict != verdict_from_checks(&f.checks)
+        {
+            return Err("invalid_output");
+        }
+        if expected_input_kind == "gcode" && f.gcode_sha256 != expected_input_sha {
+            return Err("invalid_output");
+        }
+        if let Some(ref exp) = policy.expected_gcode_sha256
+            && &f.gcode_sha256 != exp
+        {
+            return Err("digest_mismatch");
+        }
+        if let Some(ref exp) = policy.expected_effective_settings_sha256
+            && f.effective_settings_sha256.as_deref() != Some(exp.as_str())
+        {
+            return Err("digest_mismatch");
+        }
+        if let Some(ref es) = f.effective_settings_sha256
+            && !digest(es)
+        {
+            return Err("invalid_output");
+        }
+        Ok(f)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub v: u32,
+    pub schema_version: u32,
+    pub kind: String,
+    pub dialect: Dialect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    pub gcode_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<VerifyFdmPins>,
+    pub verdict: Verdict,
+    pub authorizes_production: bool,
     pub checks: BTreeMap<CheckId, Verdict>,
     pub findings: Vec<Finding>,
     pub comment_z_disagreements: Vec<CommentZDisagreement>,
@@ -294,6 +570,101 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn to_canonical_json(&self) -> Result<Vec<u8>> {
         serde_json::to_vec(self).map_err(|_| "invalid_output")
+    }
+
+    pub fn bind_envelope(
+        &mut self,
+        input_kind: &str,
+        input_sha256: String,
+        policy_sha256: String,
+        reference_sha256: Option<String>,
+        pins: VerifyFdmPins,
+    ) {
+        self.input_kind = Some(input_kind.to_owned());
+        self.input_sha256 = Some(input_sha256);
+        self.policy_sha256 = Some(policy_sha256);
+        self.reference_sha256 = reference_sha256;
+        self.pins = Some(pins);
+        self.authorizes_production = false;
+    }
+
+    pub fn to_findings(&self) -> Result<VerifyFdmFindings> {
+        let input_kind = self.input_kind.clone().ok_or("invalid_output")?;
+        let input_sha256 = self.input_sha256.clone().ok_or("invalid_output")?;
+        let policy_sha256 = self.policy_sha256.clone().ok_or("invalid_output")?;
+        let pins = self.pins.clone().ok_or("invalid_output")?;
+        Ok(VerifyFdmFindings {
+            schema_version: 1,
+            kind: "verify-fdm.findings.v1".to_owned(),
+            dialect: self.dialect,
+            input_kind,
+            input_sha256,
+            gcode_sha256: self.gcode_sha256.clone(),
+            policy_sha256,
+            reference_sha256: self.reference_sha256.clone(),
+            effective_settings_sha256: self.effective_settings_sha256.clone(),
+            slice_receipt_sha256: self.slice_receipt_sha256.clone(),
+            pins,
+            verdict: self.verdict,
+            authorizes_production: false,
+            checks: self.checks.clone(),
+            findings: self.findings.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_and_check(
+        data: &[u8],
+        expected_input_kind: &str,
+        expected_input_sha: &str,
+        expected_policy_sha: &str,
+        expected_reference_sha: Option<&str>,
+        policy: &VerifyPolicy,
+        pins: &VerifyFdmPins,
+    ) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_OUTPUT || !object(data, true) {
+            return Err("invalid_output");
+        }
+        let r: Self = serde_json::from_slice(data).map_err(|_| "invalid_output")?;
+        if r.v != 1
+            || r.schema_version != 1
+            || r.kind != "verify-fdm.v1"
+            || r.dialect != policy.dialect
+            || r.input_kind.as_deref() != Some(expected_input_kind)
+            || r.input_sha256.as_deref() != Some(expected_input_sha)
+            || !digest(&r.gcode_sha256)
+            || r.policy_sha256.as_deref() != Some(expected_policy_sha)
+            || r.reference_sha256.as_deref() != expected_reference_sha
+            || r.slice_receipt_sha256 != policy.slice_receipt_sha256
+            || r.pins.as_ref() != Some(pins)
+            || r.authorizes_production
+            || r.checks.len() != ALL_CHECKS.len()
+            || !ALL_CHECKS.iter().all(|c| r.checks.contains_key(c))
+            || r.verdict != verdict_from_checks(&r.checks)
+            || r.summary.measured_temperature_known
+            || r.summary.physical_deposition_known
+        {
+            return Err("invalid_output");
+        }
+        if expected_input_kind == "gcode" && r.gcode_sha256 != expected_input_sha {
+            return Err("invalid_output");
+        }
+        if let Some(ref exp) = policy.expected_gcode_sha256
+            && &r.gcode_sha256 != exp
+        {
+            return Err("digest_mismatch");
+        }
+        if let Some(ref exp) = policy.expected_effective_settings_sha256
+            && r.effective_settings_sha256.as_deref() != Some(exp.as_str())
+        {
+            return Err("digest_mismatch");
+        }
+        if let Some(ref es) = r.effective_settings_sha256
+            && !digest(es)
+        {
+            return Err("invalid_output");
+        }
+        Ok(r)
     }
 }
 
@@ -541,6 +912,11 @@ pub fn field_deviations(
 
 // ---------- Public Entry Points ----------
 
+#[inline]
+fn norm_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 /// Independently verify raw Marlin/Klipper-subset G-code without trusting slicer stats.
 pub fn verify_gcode(
     gcode: &str,
@@ -553,14 +929,37 @@ pub fn verify_gcode(
     }
 }
 
+/// Independently verify raw G-code while strictly enforcing `policy` validation and
+/// provenance expectations (`expectedGcodeSha256`, `expectedEffectiveSettingsSha256`).
+pub fn verify_gcode_checked(
+    gcode: &str,
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> Result<VerifyReport> {
+    policy.validate()?;
+    if let Some(expected) = policy.expected_gcode_sha256.as_deref()
+        && sha256(gcode.as_bytes()) != expected
+    {
+        return Err("digest_mismatch");
+    }
+    if policy.expected_effective_settings_sha256.is_some() {
+        // Raw G-code carries no `Metadata/project_settings.config` member to cross-check.
+        return Err("digest_mismatch");
+    }
+    Ok(verify_gcode(gcode, policy, reference))
+}
+
 /// Independently verify a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader,
-/// optionally checking `expected_gcode_sha256` against the extracted `Metadata/plate_1.gcode`.
+/// cross-checking `expected_gcode_sha256` (argument and/or policy) against
+/// `Metadata/plate_1.gcode` and `policy.expected_effective_settings_sha256` against
+/// `Metadata/project_settings.config` (failing closed with `digest_mismatch` on tamper).
 pub fn verify_package(
     package: &[u8],
     expected_gcode_sha256: Option<&str>,
     policy: &VerifyPolicy,
     reference: Option<&ReferenceField>,
 ) -> Result<VerifyReport> {
+    policy.validate()?;
     let files = archive::unpack_isolated(package, MAX_OUTPUT * 3)?;
     if files
         .keys()
@@ -574,19 +973,37 @@ pub fn verify_package(
     if gcode_bytes.contains(&0) {
         return Err("invalid_output");
     }
-    if let Some(expected) = expected_gcode_sha256 {
-        if sha256(gcode_bytes) != expected {
-            return Err("digest_mismatch");
-        }
+    let actual_gcode_sha = sha256(gcode_bytes);
+    if let Some(expected) = expected_gcode_sha256
+        && actual_gcode_sha != expected
+    {
+        return Err("digest_mismatch");
+    }
+    if let Some(expected) = policy.expected_gcode_sha256.as_deref()
+        && actual_gcode_sha != expected
+    {
+        return Err("digest_mismatch");
+    }
+    let actual_settings_sha = files.get("metadata/project_settings.config").map(|b| sha256(b));
+    if let Some(expected) = policy.expected_effective_settings_sha256.as_deref()
+        && actual_settings_sha.as_deref() != Some(expected)
+    {
+        return Err("digest_mismatch");
     }
     if let Some(md5_bytes) = files.get("metadata/plate_1.gcode.md5") {
         let declared = std::str::from_utf8(md5_bytes).map_err(|_| "invalid_output")?.trim();
-        if declared.len() != 32 || !declared.eq_ignore_ascii_case(&archive::md5_hex(gcode_bytes)) {
+        if declared.len() != 32 || !declared.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_output");
+        }
+        if !declared.eq_ignore_ascii_case(&archive::md5_hex(gcode_bytes)) {
+            return Err("digest_mismatch");
         }
     }
     let text = std::str::from_utf8(gcode_bytes).map_err(|_| "invalid_output")?;
-    Ok(verify_gcode(text, policy, reference))
+    let mut report = verify_gcode(text, policy, reference);
+    report.effective_settings_sha256 = actual_settings_sha;
+    report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
+    Ok(report)
 }
 
 fn fail_closed_report(gcode: &str, policy: &VerifyPolicy, code: &str) -> VerifyReport {
@@ -594,10 +1011,19 @@ fn fail_closed_report(gcode: &str, policy: &VerifyPolicy, code: &str) -> VerifyR
     checks.insert(CheckId::ModalCoverage, Verdict::Fail);
     VerifyReport {
         v: 1,
+        schema_version: 1,
         kind: "verify-fdm.v1".to_owned(),
         dialect: policy.dialect,
+        input_kind: None,
+        input_sha256: None,
         gcode_sha256: sha256(gcode.as_bytes()),
+        policy_sha256: None,
+        reference_sha256: None,
+        effective_settings_sha256: None,
+        slice_receipt_sha256: policy.slice_receipt_sha256.clone(),
+        pins: None,
         verdict: Verdict::Fail,
+        authorizes_production: false,
         checks,
         findings: vec![Finding {
             check: CheckId::ModalCoverage,
@@ -621,7 +1047,7 @@ fn fail_closed_report(gcode: &str, policy: &VerifyPolicy, code: &str) -> VerifyR
             peak_volumetric_flow_mm3_s: 0.0,
             modeled_feed_time_seconds: 0.0,
             final_retraction_debt_mm: 0.0,
-            cell_pitch_mm: policy.cell_pitch_mm,
+            cell_pitch_mm: norm_zero(policy.cell_pitch_mm),
             active_cells: 0,
             positive_excess_mm3: 0.0,
             negative_deficit_mm3: 0.0,
@@ -634,19 +1060,7 @@ fn fail_closed_report(gcode: &str, policy: &VerifyPolicy, code: &str) -> VerifyR
 
 fn default_checks(initial: Verdict) -> BTreeMap<CheckId, Verdict> {
     let mut map = BTreeMap::new();
-    for check in [
-        CheckId::ModalCoverage,
-        CheckId::ZHeightIntegrity,
-        CheckId::LocalizedDeposition,
-        CheckId::CompensatingDeposition,
-        CheckId::VolumetricFlow,
-        CheckId::ThermalSequence,
-        CheckId::BoreClearance,
-        CheckId::LayerSupport,
-        CheckId::BuildVolume,
-        CheckId::ExtrusionMode,
-        CheckId::RetractionReset,
-    ] {
+    for check in ALL_CHECKS {
         map.insert(check, initial);
     }
     map
@@ -1415,10 +1829,19 @@ fn run_verifier(
 
     let report = VerifyReport {
         v: 1,
+        schema_version: 1,
         kind: "verify-fdm.v1".to_owned(),
         dialect: policy.dialect,
+        input_kind: None,
+        input_sha256: None,
         gcode_sha256: sha256(gcode.as_bytes()),
+        policy_sha256: None,
+        reference_sha256: None,
+        effective_settings_sha256: None,
+        slice_receipt_sha256: policy.slice_receipt_sha256.clone(),
+        pins: None,
         verdict,
+        authorizes_production: false,
         checks: ctx.checks,
         findings: ctx.findings,
         comment_z_disagreements: ctx.comment_disagreements,
@@ -1428,16 +1851,16 @@ fn run_verifier(
             arc_segments: state.arc_segments,
             layer_count: layer_heights_mm.len(),
             layer_heights_mm,
-            total_deposited_filament_mm: state.total_deposited_e,
-            total_commanded_volume_mm3: state.total_volume_mm3,
-            peak_volumetric_flow_mm3_s: state.peak_flow_mm3_s,
-            modeled_feed_time_seconds: state.modeled_time_s,
-            final_retraction_debt_mm: state.debt_mm,
-            cell_pitch_mm: policy.cell_pitch_mm,
+            total_deposited_filament_mm: norm_zero(state.total_deposited_e),
+            total_commanded_volume_mm3: norm_zero(state.total_volume_mm3),
+            peak_volumetric_flow_mm3_s: norm_zero(state.peak_flow_mm3_s),
+            modeled_feed_time_seconds: norm_zero(state.modeled_time_s),
+            final_retraction_debt_mm: norm_zero(state.debt_mm),
+            cell_pitch_mm: norm_zero(policy.cell_pitch_mm),
             active_cells,
-            positive_excess_mm3,
-            negative_deficit_mm3,
-            reference_volume_mm3,
+            positive_excess_mm3: norm_zero(positive_excess_mm3),
+            negative_deficit_mm3: norm_zero(negative_deficit_mm3),
+            reference_volume_mm3: reference_volume_mm3.map(norm_zero),
             measured_temperature_known: false,
             physical_deposition_known: false,
         },

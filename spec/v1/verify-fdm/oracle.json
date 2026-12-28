@@ -1,0 +1,191 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify-fdm.oracle.v1",
+  "referenceGcode": "clean_annulus.gcode",
+  "cases": [
+    {
+      "id": "clean_annulus",
+      "category": "clean_control",
+      "gcode": "clean_annulus.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": true,
+      "expectedVerdict": "pass",
+      "expectedCheck": null
+    },
+    {
+      "id": "clean_comment_only",
+      "category": "clean_control",
+      "gcode": "clean_comment_only.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": true,
+      "expectedVerdict": "pass",
+      "expectedCheck": null
+    },
+    {
+      "id": "clean_zhop_restored",
+      "category": "clean_control",
+      "gcode": "clean_zhop_restored.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "pass",
+      "expectedCheck": null
+    },
+    {
+      "id": "clean_m82_reset",
+      "category": "clean_control",
+      "gcode": "clean_m82_reset.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "pass",
+      "expectedCheck": null
+    },
+    {
+      "id": "clean_klipper_zhop",
+      "category": "clean_control",
+      "gcode": "mut09_extrusion_mode_drift.gcode",
+      "policy": "policy_klipper_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "pass",
+      "expectedCheck": null
+    },
+    {
+      "id": "g6_01_false_z_annotation",
+      "category": "g6_mutation",
+      "g6Class": 1,
+      "gcode": "mut01_false_z_annotation.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": true,
+      "expectedVerdict": "fail",
+      "expectedCheck": "z_height_integrity"
+    },
+    {
+      "id": "g6_02_localized_excess",
+      "category": "g6_mutation",
+      "g6Class": 2,
+      "gcode": "mut02_localized_excess.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": true,
+      "expectedVerdict": "fail",
+      "expectedCheck": "localized_deposition"
+    },
+    {
+      "id": "g6_02b_overlapping_bead_collision",
+      "category": "g6_mutation",
+      "g6Class": 2,
+      "gcode": "mut02b_overlapping_bead_collision.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "localized_deposition"
+    },
+    {
+      "id": "g6_03_compensating_excess_deficit",
+      "category": "g6_mutation",
+      "g6Class": 3,
+      "gcode": "mut03_compensating_excess_deficit.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": true,
+      "expectedVerdict": "fail",
+      "expectedCheck": "compensating_deposition"
+    },
+    {
+      "id": "g6_04_flow_ceiling",
+      "category": "g6_mutation",
+      "g6Class": 4,
+      "gcode": "mut04_flow_ceiling.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "volumetric_flow"
+    },
+    {
+      "id": "g6_05_cold_command_sequence",
+      "category": "g6_mutation",
+      "g6Class": 5,
+      "gcode": "mut05_cold_command_sequence.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "thermal_sequence"
+    },
+    {
+      "id": "g6_06_bore_intrusion",
+      "category": "g6_mutation",
+      "g6Class": 6,
+      "gcode": "mut06_bore_intrusion.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "bore_clearance"
+    },
+    {
+      "id": "g6_06b_bore_intrusion_arc",
+      "category": "g6_mutation",
+      "g6Class": 6,
+      "gcode": "mut06b_bore_intrusion_arc.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "bore_clearance"
+    },
+    {
+      "id": "g6_07_floating_island",
+      "category": "g6_mutation",
+      "g6Class": 7,
+      "gcode": "mut07_floating_island.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "layer_support"
+    },
+    {
+      "id": "g6_08_build_volume_escape",
+      "category": "g6_mutation",
+      "g6Class": 8,
+      "gcode": "mut08_build_volume_escape.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "build_volume"
+    },
+    {
+      "id": "g6_08b_build_volume_escape_arc",
+      "category": "g6_mutation",
+      "g6Class": 8,
+      "gcode": "mut08b_build_volume_escape_arc.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "build_volume"
+    },
+    {
+      "id": "g6_09_extrusion_mode_drift",
+      "category": "g6_mutation",
+      "g6Class": 9,
+      "gcode": "mut09_extrusion_mode_drift.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "extrusion_mode"
+    },
+    {
+      "id": "g6_10_retraction_reset_error",
+      "category": "g6_mutation",
+      "g6Class": 10,
+      "gcode": "mut10_retraction_reset_error.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "fail",
+      "expectedCheck": "retraction_reset"
+    },
+    {
+      "id": "neg_unknown_macro",
+      "category": "unknown_control",
+      "gcode": "neg_unknown_macro.gcode",
+      "policy": "policy_a1_mini_annulus.json",
+      "useReference": false,
+      "expectedVerdict": "unknown",
+      "expectedCheck": "modal_coverage"
+    }
+  ]
+}

@@ -10,6 +10,8 @@ pub mod platform;
 pub mod project;
 #[forbid(unsafe_code)]
 pub mod verify;
+#[forbid(unsafe_code)]
+pub mod verify_service;
 use hiram_runtime::sqlite;
 
 pub mod client;

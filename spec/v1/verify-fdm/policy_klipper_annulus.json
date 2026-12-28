@@ -1,0 +1,57 @@
+{
+  "dialect": "klipper",
+  "filamentDiameterMm": 1.75,
+  "nozzleDiameterMm": 0.4,
+  "nominalLayerHeightMm": 0.2,
+  "layerHeightToleranceMm": 0.05,
+  "minFirstLayerZMm": 0.05,
+  "maxFirstLayerZMm": 0.35,
+  "minLayerHeightMm": 0.04,
+  "maxLayerHeightMm": 0.32,
+  "maxPlanarZRampMm": 0.02,
+  "planarLayersOnly": true,
+  "allowZDecrease": false,
+  "cellPitchMm": 0.1,
+  "maxLocalExcessRatio": 1.15,
+  "minLocalRatio": 0.85,
+  "minCellExcessMm3": 0.0005,
+  "maxTotalExcessMm3": 0.02,
+  "maxTotalDeficitMm3": 0.02,
+  "minBeadAreaMm2": 0.05,
+  "maxBeadAreaMm2": 0.112,
+  "maxCellOverlapVolumeMm3": 0.0145,
+  "maxVolumetricFlowMm3S": 18.0,
+  "minExtrusionTempC": 170.0,
+  "maxNozzleTempC": 300.0,
+  "maxRetractionMm": 8.0,
+  "maxRepayDuringXyMoveMm": 0.05,
+  "maxStationaryExtrusionMm": 0.5,
+  "requireExplicitExtrusionMode": true,
+  "forbidMidPrintEModeSwitch": true,
+  "supportGridPitchMm": 0.5,
+  "maxOverhangMm": 1.2,
+  "minIslandSupportRatio": 0.05,
+  "buildVolume": {
+    "xMinMm": 0.0,
+    "xMaxMm": 180.0,
+    "yMinMm": 0.0,
+    "yMaxMm": 180.0,
+    "zMinMm": 0.0,
+    "zMaxMm": 180.0
+  },
+  "checkTravelInBuildVolume": true,
+  "keepOutBores": [
+    {
+      "id": "central_bore",
+      "centerXyMm": [
+        90.0,
+        90.0
+      ],
+      "radiusMm": 3.8,
+      "zMinMm": 0.0,
+      "zMaxMm": 6.5
+    }
+  ],
+  "maxFindings": 64,
+  "policyRevision": "verify-fdm-a1-mini-v1"
+}

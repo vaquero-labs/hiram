@@ -1,0 +1,16 @@
+{
+  "kind": "verify-fdm.v1",
+  "pins": {
+    "workerSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "interpreterSha256": "ae60a9650a3dd0739f88596e3ac546d3a5a873a1bdbf3d81bb056b7537aec017",
+    "rulesSha256": "65ee42f4e92e98d2cbfe53a039ba484f600027b8d3cea6531857b4604cf2499e"
+  },
+  "gcode": {
+    "sha256": "8ecb703ad1e4fe3dfa43fb181bc5c2fa4cf34f29797d130b71a1334652ce4628",
+    "bytes": 2208
+  },
+  "policy": {
+    "sha256": "8faa5915336c17fc12ef7db3f07599165b547382019016b3597d34bf5214f0de",
+    "bytes": 1380
+  }
+}
