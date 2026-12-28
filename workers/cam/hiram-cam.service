@@ -1,0 +1,34 @@
+[Unit]
+Description=Hiram CAM STEP geometry analysis worker
+After=local-fs.target
+
+[Service]
+ExecStart=%h/.hiram/bin/hiram-cam serve
+Environment=HIRAM_HOME=%h/.hiram
+Environment=TZ=UTC
+Environment=LC_ALL=C
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Delegate=yes
+PrivateNetwork=yes
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=128
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ReadWritePaths=%h/.hiram/cam/data %h/.hiram/cam/run
+InaccessiblePaths=-%h/.hiram/orca -%h/.hiram/orca-verify -%h/.hiram/cam-verify -%h/.hiram/cam-verify-v2
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target

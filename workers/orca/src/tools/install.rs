@@ -39,16 +39,28 @@ pub fn embedded_image_info() -> Option<(&'static str, &'static str, usize)> {
 }
 
 pub fn content_inventory(layout: super::Layout) -> Value {
+    content_inventory_with_flags(
+        layout,
+        layout == super::Layout::Unified,
+        env!("CARGO_PKG_LICENSE"),
+    )
+}
+
+pub fn content_inventory_with_flags(
+    layout: super::Layout,
+    has_occt: bool,
+    license: &str,
+) -> Value {
     let embedded = embedded_image_info().map(|(name, sha, bytes)| {
         json!({"name": name, "sha256": sha, "bytes": bytes})
     });
     json!({
         "artifact": if layout == super::Layout::Unified { "hiram" } else { "hiram-orca" },
         "version": env!("CARGO_PKG_VERSION"),
-        "license": "AGPL-3.0-only",
+        "license": license,
         "flavor": build_flavor(),
         "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        "linksOcct": layout == super::Layout::Unified,
+        "linksOcct": has_occt,
         "embedsNistFtc09": layout == super::Layout::Unified,
         "linksLibarchive": false,
         "embedsOrcaImage": embedded.is_some(),
@@ -243,6 +255,13 @@ fn stage_pack(stage: &Path, local: Option<&Local>, source: Option<&Path>, offlin
         let mut bytes = super::pinned_json(&data)?;
         bytes.push(b'\n');
         save(&pack.join(name), bytes)?;
+    }
+    #[cfg(target_os = "linux")]
+    if local.is_none() {
+        let v2 = platform::pin_fs::build_pack_manifest_v2(&pack)?;
+        let mut bytes = serde_json::to_vec_pretty(&v2)?;
+        bytes.push(b'\n');
+        save(&pack.join("pack-manifest.v2.json"), bytes)?;
     }
     Ok(())
 }

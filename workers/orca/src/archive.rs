@@ -2,9 +2,8 @@
 //! No C FFI (`libarchive`), no filesystem extraction, no overlapping-extent or expansion bombs.
 use crate::{Result, platform};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub const MAX_ENTRIES: usize = 512;
 pub const MAX_NAME_LEN: usize = 256;
@@ -67,70 +66,39 @@ impl SubprocessBoundary {
         }
     }
 
-    /// Pipe `stdin_bytes` to an isolated child validator and return bounded stdout bytes.
-    /// Any crash, signal termination, timeout, non-zero exit, or output overflow returns
-    /// `Err("validator_failed")` without harming the calling supervisor.
+    /// Pipe `stdin_bytes` to an isolated child validator via `platform::run_monitored_with_options`
+    /// (zero `try_wait()`/`sleep` polling, `RLIMIT_CORE=0`, process-group kill, kqueue/pidfd wait)
+    /// and return bounded stdout bytes. Any crash, signal termination, timeout, non-zero exit, or
+    /// output overflow returns `Err("validator_failed")` without harming the calling supervisor.
     pub fn run(&self, stdin_bytes: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("TZ", "UTC")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null());
+            .env("LC_ALL", "C");
         let limits = platform::ProcessLimits {
             max_file_bytes: 1 << 20,
             max_cpu_secs: self.max_cpu_secs,
         };
-        platform::prepare_bounded(&mut cmd, None, limits);
-        cmd.stdout(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|_| "validator_failed")?;
-        let pid = child.id();
-        let mut stdin = child.stdin.take().ok_or("validator_failed")?;
-        let stdout = child.stdout.take().ok_or("validator_failed")?;
-        let max_out = self.max_stdout;
-        let reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            let _ = stdout.take((max_out + 1) as u64).read_to_end(&mut buf);
-            buf
-        });
-        let payload = stdin_bytes.to_vec();
-        let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-            drop(stdin);
-        });
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(self.timeout_secs.max(1));
-        let status = loop {
-            if std::time::Instant::now() >= deadline {
-                platform::kill_group(pid);
-                let _ = child.wait();
-                let _ = writer.join();
-                let _ = reader.join();
-                return Err("validator_failed");
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                Err(_) => {
-                    platform::kill_group(pid);
-                    let _ = child.wait();
-                    let _ = writer.join();
-                    let _ = reader.join();
-                    return Err("validator_failed");
-                }
-            }
+        let options = platform::MonitorOptions {
+            limits,
+            max_rss_bytes: Some(128 << 20),
+            stdin_bytes: Some(stdin_bytes.to_vec()),
         };
-        // Note: `child` is already reaped above; never call kill_group(pid) post-reap
-        // to avoid signaling a recycled PID.
-        let _ = writer.join();
-        let out = reader.join().map_err(|_| "validator_failed")?;
-        if !status.success() || out.len() > self.max_stdout {
+        let monitored = platform::run_monitored_with_options(
+            &mut cmd,
+            self.timeout_secs.max(1),
+            None,
+            None,
+            options,
+            platform::OutputCapture::bounded_stdout(self.max_stdout),
+        )
+        .map_err(|_| "validator_failed")?;
+        if !monitored.status.success() || monitored.stdout.len() > self.max_stdout {
             return Err("validator_failed");
         }
-        Ok(out)
+        Ok(monitored.stdout)
     }
 }
 

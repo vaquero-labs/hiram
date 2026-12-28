@@ -1,9 +1,15 @@
 //! Keep platform interfaces out of the wire format and state machine.
+pub mod pin_fs;
+pub mod sandbox_linux;
+pub mod sandbox_macos;
+pub mod sandbox_win;
+
+use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Once;
@@ -350,10 +356,43 @@ impl OutputCapture {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MonitorOptions {
+    pub limits: ProcessLimits,
+    /// Optional reactive process-tree physical footprint limit in bytes (enforced on
+    /// macOS via `sandbox_macos::process_tree_phys_footprint` in the 25 ms `kevent` loop).
+    pub max_rss_bytes: Option<u64>,
+    /// Optional bytes written to the child's stdin (pipe closed on completion).
+    pub stdin_bytes: Option<Vec<u8>>,
+}
+
+/// Structured per-attempt execution diagnostics for child exit/signal ordering,
+/// `waitid(WNOWAIT)` pre-kill state, lock fence handoff, and process-tree peak RSS.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorDiagnostics {
+    pub child_pid: i32,
+    pub monitor_pid: i32,
+    pub lock_fence_present: bool,
+    pub lock_fence_reopened: bool,
+    pub wait_outcome: String,
+    pub pre_kill_waitid_rc: Option<i32>,
+    pub pre_kill_waitid_errno: Option<i32>,
+    pub pre_kill_si_code: Option<i32>,
+    pub pre_kill_si_status: Option<i32>,
+    pub post_reap_code: Option<i32>,
+    pub post_reap_signal: Option<i32>,
+    pub monitor_exit_status: i32,
+    pub child_elapsed_ms: u64,
+    pub monitor_reap_ms: u64,
+    pub peak_rss_bytes: u64,
+}
+
 pub struct MonitoredOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub diagnostics: MonitorDiagnostics,
 }
 
 /// Legacy helper kept for compatibility: prepares process group and resource limits
@@ -1053,14 +1092,32 @@ impl Drop for MonitorHandle {
 }
 
 /// Wait for an unreaped child PID using Darwin kqueue (EVFILT_PROC NOTE_EXIT) or
-/// Linux pidfd + poll, checking cancellation and wall-clock deadline without try_wait polling.
+/// Linux pidfd + poll, checking cancellation, wall-clock deadline, and optional
+/// macOS process-tree physical footprint ceiling without try_wait polling.
 fn wait_child_event(
     pid: i32,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
+    max_rss_bytes: Option<u64>,
+    peak_rss_bytes: &mut u64,
 ) -> crate::Result<()> {
     #[cfg(target_os = "macos")]
     {
+        let check_rss = |peak: &mut u64| -> crate::Result<()> {
+            if let Some(limit) = max_rss_bytes
+                && limit > 0
+            {
+                let rss = sandbox_macos::process_tree_phys_footprint(pid);
+                if rss > *peak {
+                    *peak = rss;
+                }
+                if rss > limit {
+                    return Err("memory_limit");
+                }
+            }
+            Ok(())
+        };
+
         // SAFETY: kqueue(2) creates a new kernel event queue owned here.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
@@ -1103,6 +1160,7 @@ fn wait_child_event(
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err("cancelled");
             }
+            check_rss(peak_rss_bytes)?;
             let now = Instant::now();
             if now >= deadline {
                 return Err("deadline");
@@ -1123,7 +1181,19 @@ fn wait_child_event(
             // SAFETY: kq is open and ev/ts are valid stack storage.
             let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
             if n > 0 {
-                return Ok(());
+                if (ev.flags & libc::EV_ERROR) != 0 {
+                    if ev.data == libc::ESRCH as isize {
+                        return Ok(());
+                    }
+                    return Err("engine_unavailable");
+                }
+                if ev.filter == libc::EVFILT_PROC
+                    && ev.ident == pid as usize
+                    && (ev.fflags & libc::NOTE_EXIT) != 0
+                {
+                    return Ok(());
+                }
+                continue;
             }
             if n < 0 && last_errno() != libc::EINTR {
                 return Err("engine_unavailable");
@@ -1133,6 +1203,7 @@ fn wait_child_event(
 
     #[cfg(target_os = "linux")]
     {
+        let _ = (max_rss_bytes, peak_rss_bytes);
         // SAFETY: pidfd_open returns a new owned fd or -1.
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as RawFd };
         if raw < 0 {
@@ -1216,6 +1287,30 @@ pub fn run_monitored(
     limits: ProcessLimits,
     capture: OutputCapture,
 ) -> crate::Result<MonitoredOutput> {
+    let max_rss_bytes = std::env::var("HIRAM_CHILD_MAX_RSS_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    run_monitored_with_options(
+        cmd,
+        timeout_secs,
+        cancel,
+        fence,
+        MonitorOptions { limits, max_rss_bytes, stdin_bytes: None },
+        capture,
+    )
+}
+
+/// Run an untrusted command under the trusted process monitor with extended options
+/// (macOS process-tree RSS watchdog limit and optional piped stdin bytes).
+pub fn run_monitored_with_options(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    fence: Option<File>,
+    options: MonitorOptions,
+    capture: OutputCapture,
+) -> crate::Result<MonitoredOutput> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("cancelled");
     }
@@ -1223,14 +1318,19 @@ pub fn run_monitored(
         return Err("deadline");
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let limits = options.limits;
+    let stdin_payload = options.stdin_bytes;
+    let lock_fence_present = fence.is_some();
 
     // Serialize pipe creation + fresh LOCK_SH fence open + monitor fork + child spawn
     // + pid/armed handshake across threads so no concurrent monitor can inherit another
     // job's fence OFD or transient ready_w/ack_r pipe ends, and TRACKED_FDS stays
     // atomically consistent with fork().
-    let (monitor, mut child, pid, armed_ok) = {
+    let (monitor, monitor_pid, mut child, pid, armed_ok, lock_fence_reopened) = {
         let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fresh_fence = fence.as_ref().and_then(reopen_independent_ro).or(fence);
+        let reopened = fence.as_ref().and_then(reopen_independent_ro);
+        let lock_fence_reopened = reopened.is_some();
+        let fresh_fence = reopened.or(fence);
         let fence_raw = fresh_fence.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         if fence_raw >= 0 {
             loop {
@@ -1315,6 +1415,9 @@ pub fn run_monitored(
             Some((ready_w.as_raw_fd(), go_r.as_raw_fd())),
             limits,
         );
+        if stdin_payload.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
         cmd.stdout(if capture.stdout_max.is_some() { Stdio::piped() } else { Stdio::null() });
         cmd.stderr(if capture.stderr_max.is_some() { Stdio::piped() } else { Stdio::null() });
 
@@ -1342,7 +1445,7 @@ pub fn run_monitored(
         let n_k = unsafe { read_exact_raw(ack_r.as_raw_fd(), &mut armed_ack) };
         let armed_ok = n_k == 1 && armed_ack[0] == b'K';
         drop(ack_r);
-        (monitor, child, pid, armed_ok)
+        (monitor, monitor_pid, child, pid, armed_ok, lock_fence_reopened)
     };
 
     if !armed_ok {
@@ -1351,17 +1454,33 @@ pub fn run_monitored(
         return Err("engine_unavailable");
     }
 
+    let child_start = Instant::now();
+    let stdin_writer = stdin_payload.and_then(|payload| {
+        child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+                drop(stdin);
+            })
+        })
+    });
     let stdout_drain = capture
         .stdout_max
         .and_then(|limit| child.stdout.take().map(|s| spawn_drain(s, limit, capture.fail_on_stdout_overflow)));
     let stderr_drain =
         capture.stderr_max.and_then(|limit| child.stderr.take().map(|s| spawn_drain(s, limit, false)));
 
-    let wait_res = wait_child_event(pid, deadline, cancel);
+    let mut peak_rss_bytes = 0u64;
+    let wait_res = wait_child_event(pid, deadline, cancel, options.max_rss_bytes, &mut peak_rss_bytes);
+    let child_elapsed_ms = child_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
-    // If the child exited on its own (not cancel/timeout), wait with WNOWAIT until
-    // the kernel has finalized the child into zombie state (without reaping it!) so
-    // signaling the process group cannot race with exit1() and overwrite its exit status.
+    // If the child exited on its own (not cancel/timeout/memory_limit), wait with
+    // WNOWAIT until the kernel has finalized the child into zombie state (without
+    // reaping it!) so signaling the process group cannot race with exit1() and
+    // overwrite its exit status.
+    let mut pre_kill_waitid_rc = None;
+    let mut pre_kill_waitid_errno = None;
+    let mut pre_kill_si_code = None;
+    let mut pre_kill_si_status = None;
     if wait_res.is_ok() {
         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
         loop {
@@ -1371,6 +1490,21 @@ pub fn run_monitored(
             };
             if rc < 0 && last_errno() == libc::EINTR {
                 continue;
+            }
+            pre_kill_waitid_rc = Some(rc);
+            if rc < 0 {
+                pre_kill_waitid_errno = Some(last_errno());
+            } else {
+                pre_kill_si_code = Some(si.si_code);
+                #[cfg(target_os = "macos")]
+                {
+                    pre_kill_si_status = Some(si.si_status);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // SAFETY: si_status() is valid when waitid(WEXITED) returns 0.
+                    pre_kill_si_status = Some(unsafe { si.si_status() });
+                }
             }
             break;
         }
@@ -1383,10 +1517,19 @@ pub fn run_monitored(
     let status = child.wait().map_err(|_| "engine_failed");
 
     // Signal clean handoff and wait for monitor to confirm all descendants exited (live_r EOF).
-    let _ = monitor.finish_clean();
+    let monitor_start = Instant::now();
+    let monitor_exit_status = monitor.finish_clean();
+    let monitor_reap_ms = monitor_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Some(h) = stdin_writer {
+        let _ = h.join();
+    }
     let stdout = stdout_drain.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr = stderr_drain.and_then(|h| h.join().ok()).unwrap_or_default();
 
+    let wait_outcome = match wait_res {
+        Ok(()) => "exited".to_owned(),
+        Err(code) => code.to_owned(),
+    };
     wait_res?;
     let status = status?;
     if capture.fail_on_stdout_overflow
@@ -1395,7 +1538,24 @@ pub fn run_monitored(
     {
         return Err("resource_limit");
     }
-    Ok(MonitoredOutput { status, stdout, stderr })
+    let diagnostics = MonitorDiagnostics {
+        child_pid: pid,
+        monitor_pid,
+        lock_fence_present,
+        lock_fence_reopened,
+        wait_outcome,
+        pre_kill_waitid_rc,
+        pre_kill_waitid_errno,
+        pre_kill_si_code,
+        pre_kill_si_status,
+        post_reap_code: status.code(),
+        post_reap_signal: status.signal(),
+        monitor_exit_status,
+        child_elapsed_ms,
+        monitor_reap_ms,
+        peak_rss_bytes,
+    };
+    Ok(MonitoredOutput { status, stdout, stderr, diagnostics })
 }
 
 /// Available unprivileged disk bytes on the filesystem backing `path`.
@@ -1758,5 +1918,53 @@ mod tests {
         }
         let check = File::options().write(true).open(&active_path).unwrap();
         assert!(check.try_lock().is_ok(), "active.lock must be unlocked once all 4 monitors exit");
+    }
+
+    #[test]
+    fn monitor_diagnostics_capture_signal_exit_ordering_and_stdin_pipe() {
+        // 1. Clean exit with piped stdin captures pre-kill waitid CLD_EXITED & clean diagnostics.
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let active_path = dir.path().join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&active_path).unwrap();
+        let fence = File::options().read(true).open(&active_path).unwrap();
+
+        let mut echo_cmd = Command::new("/bin/cat");
+        let out = run_monitored_with_options(
+            &mut echo_cmd,
+            10,
+            None,
+            Some(fence),
+            MonitorOptions {
+                limits: ProcessLimits::default(),
+                max_rss_bytes: None,
+                stdin_bytes: Some(b"hello-monitored-stdin".to_vec()),
+            },
+            OutputCapture::bounded_stdout(1024),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello-monitored-stdin");
+        assert!(out.diagnostics.lock_fence_present);
+        assert!(out.diagnostics.lock_fence_reopened);
+        assert_eq!(out.diagnostics.wait_outcome, "exited");
+        assert_eq!(out.diagnostics.pre_kill_waitid_rc, Some(0));
+        assert_eq!(out.diagnostics.post_reap_code, Some(0));
+        assert_eq!(out.diagnostics.post_reap_signal, None);
+
+        // 2. Self-signaled child (SIGSEGV / SIGTERM) reports exact signal in both pre-kill and post-reap.
+        let mut sig_cmd = Command::new("/bin/sh");
+        sig_cmd.args(["-c", "kill -15 $$"]).stdin(Stdio::null());
+        let sig_out = run_monitored(
+            &mut sig_cmd,
+            10,
+            None,
+            None,
+            ProcessLimits::default(),
+            OutputCapture::diagnostics(1024),
+        )
+        .unwrap();
+        assert!(!sig_out.status.success());
+        assert_eq!(sig_out.diagnostics.post_reap_signal, Some(libc::SIGTERM));
+        assert_eq!(sig_out.diagnostics.pre_kill_waitid_rc, Some(0));
     }
 }

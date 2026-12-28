@@ -8,7 +8,8 @@ mod proof;
 mod session;
 
 pub use install::{
-    EmbedRequest, build_flavor, content_inventory, embedded_image_info, resolve_embed_request,
+    EmbedRequest, build_flavor, content_inventory, content_inventory_with_flags,
+    embedded_image_info, resolve_embed_request,
 };
 
 use crate::platform::{Scratch, installed_digest};
@@ -86,6 +87,17 @@ fn rust_dependency_notices() -> &'static str {
 /// Standalone `hiram-orca` does not link Open CASCADE Technology or embed NIST FTC 09,
 /// and slim builds do not embed an OrcaSlicer installer image.
 pub fn render_notices(layout: Layout) -> String {
+    render_notices_with_flags(
+        layout,
+        layout == Layout::Unified,
+        env!("CARGO_PKG_LICENSE"),
+    )
+}
+
+/// Explicit `R-3` guarded notice renderer taking `has_occt` (e.g. `cfg!(feature = "native-occt")`)
+/// and SPDX `license` (e.g. `env!("CARGO_PKG_LICENSE")`) so non-OCCT or differently-licensed
+/// builds never over-declare OCCT or misreport their crate license.
+pub fn render_notices_with_flags(layout: Layout, has_occt: bool, license: &str) -> String {
     let mut out = String::with_capacity(RAW_THIRD_PARTY_NOTICES.len() + 2048);
     let artifact = match layout {
         Layout::Unified => "hiram",
@@ -93,7 +105,7 @@ pub fn render_notices(layout: Layout) -> String {
     };
     let flavor = build_flavor();
     out.push_str(&format!(
-        "Artifact: {artifact} {} (flavor: {flavor})\nLicense: AGPL-3.0-only (see LICENSE)\n\n",
+        "Artifact: {artifact} {} (flavor: {flavor})\nLicense: {license} (see LICENSE)\n\n",
         env!("CARGO_PKG_VERSION")
     ));
 
@@ -101,10 +113,16 @@ pub fn render_notices(layout: Layout) -> String {
         out.push_str(
             "The CAM demo embeds the unmodified NIST FTC 09 STEP model from the MBE PMI\n\
 Validation and Conformance Testing project. NIST does not endorse Hiram.\n\
-https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0\n\n\
-Hiram links Open CASCADE Technology 8.0.1, copyright © OPEN CASCADE SAS,\n\
-under LGPL-2.1 with the Open CASCADE exception. See hiram notices and\n\
-workers/cam/native for the license, exception and vendored build sources.\n\
+https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0\n\n",
+        );
+    }
+
+    if has_occt {
+        out.push_str(
+            "Hiram links Open CASCADE Technology 8.0.1, copyright © OPEN CASCADE SAS,\n\
+under LGPL-2.1-only WITH OCCT-exception-1.0 (note: OCCT_LGPL_EXCEPTION.txt covers\n\
+header material only; LGPL-2.1 section 6 applies to library linking). See hiram\n\
+notices and workers/cam/native for the license, exception and vendored build sources.\n\
 https://github.com/Open-Cascade-SAS/OCCT/tree/V8_0_1\n\n",
         );
     }
@@ -193,4 +211,25 @@ fn checksums(dir: &Path) -> Result<()> {
     lines.sort();
     let sums: String = lines.iter().map(|(path, hash)| format!("{hash}  {path}\n")).collect();
     save(&dir.join("SHA256SUMS"), sums)
+}
+
+#[cfg(test)]
+mod r3_guard_tests {
+    use super::*;
+
+    #[test]
+    fn r3_notice_and_inventory_guards_respect_has_occt_and_license() {
+        let no_occt = render_notices_with_flags(Layout::Unified, false, "Apache-2.0");
+        assert!(no_occt.contains("License: Apache-2.0"));
+        assert!(!no_occt.contains("Open CASCADE Technology"));
+        assert!(!no_occt.contains("LGPL-2.1"));
+
+        let inv_no_occt = content_inventory_with_flags(Layout::Unified, false, "Apache-2.0");
+        assert_eq!(inv_no_occt["linksOcct"], false);
+        assert_eq!(inv_no_occt["license"], "Apache-2.0");
+
+        let with_occt = render_notices_with_flags(Layout::Unified, true, env!("CARGO_PKG_LICENSE"));
+        assert!(with_occt.contains("Open CASCADE Technology 8.0.1"));
+        assert!(with_occt.contains("header material only"));
+    }
 }

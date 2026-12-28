@@ -4,6 +4,8 @@ services:
       context: ../..
       dockerfile: workers/orca/Dockerfile
       target: worker
+      args:
+        FLAVOR: ${HIRAM_ORCA_FLAVOR:-slim}
     restart: unless-stopped
     init: true
     network_mode: none
@@ -12,9 +14,12 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 128
     mem_limit: 2g
+    memswap_limit: 2g
     cpus: 2
+    ulimits:
+      core: 0
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=128m,mode=1777,noexec,nosuid,nodev
     volumes:
       - data:/opt/.hiram/orca/data
       - ipc:/opt/.hiram/orca/run
@@ -44,6 +49,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    ulimits:
+      core: 0
     mem_limit: 384m
 
 volumes:

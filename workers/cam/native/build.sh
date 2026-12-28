@@ -51,17 +51,46 @@ else
 fi
 
 fp_stamp="strict=${occt_strict};cxx=${occt_cxx_fp_flags};c=${occt_c_fp_flags}"
-prev_stamp=""
-if [ -f "$cache/.fp_mode" ]; then
-  prev_stamp=$(cat "$cache/.fp_mode")
+link_mode="${HIRAM_OCCT_LINK:-static}"
+case "$link_mode" in
+  static)
+    cmake_lib_type="Static"
+    build_dir="$cache/build"
+    stamp_file="$cache/.fp_mode"
+    ;;
+  shared)
+    cmake_lib_type="Shared"
+    build_dir="$cache/build-shared"
+    stamp_file="$cache/.fp_mode.shared"
+    ;;
+  *)
+    echo "Unsupported HIRAM_OCCT_LINK=$link_mode (expected static or shared)" >&2
+    exit 1
+    ;;
+esac
+
+host_os=$(uname -s)
+if [ "$host_os" = "Darwin" ]; then
+  install_rpath='@loader_path'
+else
+  install_rpath='$ORIGIN'
 fi
 
-if [ ! -f "$cache/build/build.ninja" ] || [ "$0" -nt "$cache/build/build.ninja" ] || [ "$fp_stamp" != "$prev_stamp" ]; then
-  cmake -G Ninja -S "$cache/src" -B "$cache/build" \
+mode_stamp="${fp_stamp};link=${link_mode};rpath=${install_rpath}"
+prev_stamp=""
+if [ -f "$stamp_file" ]; then
+  prev_stamp=$(cat "$stamp_file")
+fi
+
+if [ ! -f "$build_dir/build.ninja" ] || [ "$0" -nt "$build_dir/build.ninja" ] || [ "$mode_stamp" != "$prev_stamp" ]; then
+  cmake -G Ninja -S "$cache/src" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS_RELEASE="-Os -DNDEBUG${occt_cxx_fp_flags:+ $occt_cxx_fp_flags}" \
     -DCMAKE_C_FLAGS_RELEASE="-Os -DNDEBUG${occt_c_fp_flags:+ $occt_c_fp_flags}" \
-    -DBUILD_LIBRARY_TYPE=Static \
+    -DBUILD_LIBRARY_TYPE="$cmake_lib_type" \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DCMAKE_MACOSX_RPATH=ON \
+    -DCMAKE_INSTALL_RPATH="$install_rpath" \
     -DBUILD_USE_PCH=ON \
     -DUSE_TK=OFF \
     -DUSE_XLIB=OFF \
@@ -77,15 +106,27 @@ if [ ! -f "$cache/build/build.ninja" ] || [ "$0" -nt "$cache/build/build.ninja" 
     -DBUILD_MODULE_DataExchange=OFF \
     -DBUILD_ADDITIONAL_TOOLKITS="TKDESTEP TKMesh TKPrim" \
     -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON
-  printf '%s' "$fp_stamp" >"$cache/.fp_mode"
+  printf '%s' "$mode_stamp" >"$stamp_file"
 fi
-cmake --build "$cache/build" --parallel "${NUM_JOBS:-4}" --target TKDESTEP TKMesh TKPrim
+cmake --build "$build_dir" --parallel "${NUM_JOBS:-4}" --target TKDESTEP TKMesh TKPrim
 # shellcheck disable=SC2086
 "$cxx" -std=c++17 -fPIC -Os -DNDEBUG $bridge_fp_flags \
   -DHIRAM_BRIDGE_FP_FLAGS="\"$bridge_fp_flags\"" \
   -DHIRAM_OCCT_FP_FLAGS="\"$occt_cxx_fp_flags\"" \
-  -I"$cache/build/include/opencascade" \
+  -I"$build_dir/include/opencascade" \
   -c native/step.cpp -o "$out/step.o"
 "${AR:-ar}" rcs "$out/libhiram_step.a" "$out/step.o"
-find "$cache/build" -name 'libTK*.a' >"$out/libraries"
+if [ "$link_mode" = "static" ]; then
+  find "$build_dir" -name 'libTK*.a' | sort >"$out/libraries"
+else
+  rm -rf "$out/occt-shared"
+  mkdir -p "$out/occt-shared"
+  if [ "$host_os" = "Darwin" ]; then
+    find "$build_dir" -name 'libTK*.dylib' -exec cp -P {} "$out/occt-shared/" \;
+    find "$out/occt-shared" -maxdepth 1 -name 'libTK*.dylib' ! -name 'libTK*.*.dylib' | sort >"$out/libraries"
+  else
+    find "$build_dir" \( -name 'libTK*.so' -o -name 'libTK*.so.*' \) -exec cp -P {} "$out/occt-shared/" \;
+    find "$out/occt-shared" -maxdepth 1 -name 'libTK*.so' | sort >"$out/libraries"
+  fi
+fi
 test -s "$out/libraries"
