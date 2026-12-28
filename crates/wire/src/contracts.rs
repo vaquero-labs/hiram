@@ -1,4 +1,5 @@
-//! Frozen v1 profile contracts (`slice.v1`, `analyze.v1`, `verify.v1`, `cam.v1`).
+//! Frozen v1 profile contracts (`slice.v1`, `analyze.v1`, `verify.v1`, `cam.v1`)
+//! and Wave 2 profile contracts (`analyze.v2`, `verify.v2`, `verify-fdm.v1`).
 use crate::Result;
 use crate::envelope::{Artifact, RawContract, Wire};
 use crate::validate::{MAX_HEADER, checked_aggregate_bytes, digest, identifier, object, safe_label};
@@ -10,6 +11,8 @@ pub const SLICE_MAX_INPUT: usize = 4 << 20;
 pub const SLICE_MAX_OUTPUT: usize = 32 << 20;
 pub const CAM_MAX_INPUT: usize = 64 << 20;
 pub const CAM_MAX_OUTPUT: usize = 128 << 20;
+pub const VERIFY_FDM_MAX_INPUT: usize = 32 << 20;
+pub const VERIFY_FDM_MAX_OUTPUT: usize = 32 << 20;
 
 pub const SLICE: Wire = Wire {
     uploads: &[("project", SLICE_MAX_INPUT)],
@@ -23,6 +26,12 @@ pub const ANALYZE: Wire = Wire {
     output: CAM_MAX_OUTPUT,
 };
 
+pub const ANALYZE_V2: Wire = Wire {
+    uploads: &[("step", CAM_MAX_INPUT), ("policy", MAX_HEADER)],
+    roles: &["report", "glb", "face_map", "stl"],
+    output: CAM_MAX_OUTPUT,
+};
+
 pub const VERIFY: Wire = Wire {
     uploads: &[
         ("program", CAM_MAX_INPUT),
@@ -31,6 +40,30 @@ pub const VERIFY: Wire = Wire {
     ],
     roles: &["findings", "coverage", "motion"],
     output: CAM_MAX_OUTPUT,
+};
+
+pub const VERIFY_V2: Wire = Wire {
+    uploads: &[
+        ("program", CAM_MAX_INPUT),
+        ("context", CAM_MAX_INPUT),
+        ("policy", MAX_HEADER),
+        ("mesh", CAM_MAX_INPUT),
+        ("face_map", 16 << 20),
+        ("reference", CAM_MAX_INPUT),
+    ],
+    roles: &["findings", "coverage", "motion", "report"],
+    output: CAM_MAX_OUTPUT,
+};
+
+pub const VERIFY_FDM: Wire = Wire {
+    uploads: &[
+        ("gcode", VERIFY_FDM_MAX_INPUT),
+        ("package", VERIFY_FDM_MAX_INPUT),
+        ("policy", MAX_HEADER),
+        ("reference", VERIFY_FDM_MAX_INPUT),
+    ],
+    roles: &["findings", "report"],
+    output: VERIFY_FDM_MAX_OUTPUT,
 };
 
 pub const CAM: Wire = Wire {
@@ -261,6 +294,66 @@ impl VerifyPins {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AnalysisV2Pins {
+    pub worker_sha256: String,
+    pub brep_pack_sha256: String,
+    pub occt_fp_sha256: String,
+}
+
+impl AnalysisV2Pins {
+    pub fn valid(&self) -> bool {
+        [&self.worker_sha256, &self.brep_pack_sha256, &self.occt_fp_sha256]
+            .iter()
+            .all(|s| digest(s))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyV2Pins {
+    pub worker_sha256: String,
+    pub interpreter_sha256: String,
+    pub cvm_ir_sha256: String,
+    pub rules_sha256: String,
+    pub simulator_sha256: String,
+    pub machine_sha256: String,
+    pub tool_library_sha256: String,
+}
+
+impl VerifyV2Pins {
+    pub fn valid(&self) -> bool {
+        [
+            &self.worker_sha256,
+            &self.interpreter_sha256,
+            &self.cvm_ir_sha256,
+            &self.rules_sha256,
+            &self.simulator_sha256,
+            &self.machine_sha256,
+            &self.tool_library_sha256,
+        ]
+        .iter()
+        .all(|s| digest(s))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmPins {
+    pub worker_sha256: String,
+    pub interpreter_sha256: String,
+    pub rules_sha256: String,
+}
+
+impl VerifyFdmPins {
+    pub fn valid(&self) -> bool {
+        [&self.worker_sha256, &self.interpreter_sha256, &self.rules_sha256]
+            .iter()
+            .all(|s| digest(s))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProgramPins {
     pub worker_sha256: String,
     pub brep_pack_sha256: String,
@@ -301,11 +394,37 @@ pub enum CamManifest {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
         drawing: Option<Blob>,
     },
+    #[serde(rename = "analyze.v2")]
+    AnalyzeV2 {
+        pins: AnalysisV2Pins,
+        step: Blob,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+        policy: Option<Blob>,
+    },
     #[serde(rename = "verify.v1")]
     Verify {
         pins: VerifyPins,
         program: Blob,
         context: Blob,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+        reference: Option<Blob>,
+    },
+    #[serde(rename = "verify.v2")]
+    VerifyV2 {
+        pins: VerifyV2Pins,
+        program: Blob,
+        context: Blob,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+        policy: Option<Blob>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+        mesh: Option<Blob>,
+        #[serde(
+            rename = "faceMap",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "optional_blob"
+        )]
+        face_map: Option<Blob>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
         reference: Option<Blob>,
     },
@@ -333,6 +452,17 @@ impl CamManifest {
                 }
                 [Some(step), drawing.as_ref()].into_iter().flatten().collect()
             }
+            Self::AnalyzeV2 { pins, step, policy } => {
+                if !pins.valid() {
+                    return Err("bad_manifest");
+                }
+                if let Some(p) = policy
+                    && p.bytes > MAX_HEADER
+                {
+                    return Err("bad_manifest");
+                }
+                [Some(step), policy.as_ref()].into_iter().flatten().collect()
+            }
             Self::Verify { pins, program, context, reference } => {
                 if !pins.valid() {
                     return Err("bad_manifest");
@@ -341,6 +471,32 @@ impl CamManifest {
                     .into_iter()
                     .flatten()
                     .collect()
+            }
+            Self::VerifyV2 { pins, program, context, policy, mesh, face_map, reference } => {
+                if !pins.valid() {
+                    return Err("bad_manifest");
+                }
+                if let Some(p) = policy
+                    && p.bytes > MAX_HEADER
+                {
+                    return Err("bad_manifest");
+                }
+                if let Some(fm) = face_map
+                    && fm.bytes > (16 << 20)
+                {
+                    return Err("bad_manifest");
+                }
+                [
+                    Some(program),
+                    Some(context),
+                    policy.as_ref(),
+                    mesh.as_ref(),
+                    face_map.as_ref(),
+                    reference.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
             }
             Self::Program { pins, step, plan, operation, analysis_receipt_sha256 } => {
                 if !identifier(operation) || !pins.valid() || !digest(analysis_receipt_sha256) {
@@ -368,7 +524,9 @@ impl CamManifest {
     pub fn wire(&self) -> Wire {
         match self {
             Self::Analyze { .. } => ANALYZE,
+            Self::AnalyzeV2 { .. } => ANALYZE_V2,
             Self::Verify { .. } => VERIFY,
+            Self::VerifyV2 { .. } => VERIFY_V2,
             Self::Program { .. } => CAM,
         }
     }
@@ -376,7 +534,9 @@ impl CamManifest {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Analyze { .. } => "analyze.v1",
+            Self::AnalyzeV2 { .. } => "analyze.v2",
             Self::Verify { .. } => "verify.v1",
+            Self::VerifyV2 { .. } => "verify.v2",
             Self::Program { .. } => "cam.v1",
         }
     }
@@ -443,8 +603,14 @@ impl CamManifest {
             Self::Analyze { pins, .. } => {
                 serde_json::from_str::<AnalysisPins>(raw).is_ok_and(|p| &p == pins)
             }
+            Self::AnalyzeV2 { pins, .. } => {
+                serde_json::from_str::<AnalysisV2Pins>(raw).is_ok_and(|p| &p == pins)
+            }
             Self::Verify { pins, .. } => {
                 serde_json::from_str::<VerifyPins>(raw).is_ok_and(|p| &p == pins)
+            }
+            Self::VerifyV2 { pins, .. } => {
+                serde_json::from_str::<VerifyV2Pins>(raw).is_ok_and(|p| &p == pins)
             }
             Self::Program { pins, .. } => {
                 serde_json::from_str::<ProgramPins>(raw).is_ok_and(|p| &p == pins)
@@ -478,17 +644,158 @@ impl CamManifest {
     }
 }
 
-/// Unified manifest parser supporting all frozen v1 job kinds.
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmManifest {
+    pub kind: String,
+    pub pins: VerifyFdmPins,
+    pub policy: Blob,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub gcode: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub package: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub reference: Option<Blob>,
+}
+
+impl VerifyFdmManifest {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() > MAX_HEADER || !object(data, false) {
+            return Err("bad_manifest");
+        }
+        let m: Self = serde_json::from_slice(data).map_err(|_| "bad_manifest")?;
+        if m.kind != "verify-fdm.v1"
+            || !m.pins.valid()
+            || (m.gcode.is_some() == m.package.is_some())
+            || m.policy.bytes > MAX_HEADER
+        {
+            return Err("bad_manifest");
+        }
+        let inputs: Vec<&Blob> = [
+            Some(&m.policy),
+            m.gcode.as_ref(),
+            m.package.as_ref(),
+            m.reference.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut sizes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if !digest(&input.sha256) {
+                return Err("bad_manifest");
+            }
+            sizes.push(input.bytes);
+        }
+        checked_aggregate_bytes(&sizes, VERIFY_FDM_MAX_INPUT).map_err(|_| "bad_manifest")?;
+        Ok(m)
+    }
+
+    pub fn parse_raw(data: &[u8]) -> Result<RawContract<Self>> {
+        let parsed = Self::parse(data)?;
+        Ok(RawContract::new(data.to_vec(), parsed))
+    }
+
+    pub fn verify(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        if r.state != "succeeded" || r.code != "ok" || r.execution == 0 {
+            return Err("bad_receipt");
+        }
+        if !self.pins_match(r.pins.get()) {
+            return Err("bad_receipt");
+        }
+        let artifacts = parse_artifacts(r.artifacts)?;
+        VERIFY_FDM.artifacts(&artifacts)
+    }
+
+    pub fn verify_terminal(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        match r.state.as_str() {
+            "succeeded" => {
+                if r.code != "ok" || r.execution == 0 || !self.pins_match(r.pins.get()) {
+                    return Err("bad_receipt");
+                }
+                let artifacts = parse_artifacts(r.artifacts)?;
+                VERIFY_FDM.artifacts(&artifacts)
+            }
+            "failed" => {
+                if r.code == "ok"
+                    || r.code == "cancelled"
+                    || !identifier(&r.code)
+                    || r.execution == 0
+                    || !r.artifacts.is_empty()
+                    || !self.pins_match(r.pins.get())
+                {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            "cancelled" => {
+                if r.code != "cancelled" || !r.artifacts.is_empty() {
+                    return Err("bad_receipt");
+                }
+                if r.execution == 0 {
+                    if r.pins.get() != "null" && !self.pins_match(r.pins.get()) {
+                        return Err("bad_receipt");
+                    }
+                    if job["revision"].as_u64() == Some(1) && r.pins.get() != "null" {
+                        return Err("bad_receipt");
+                    }
+                } else if !self.pins_match(r.pins.get()) {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            _ => Err("bad_receipt"),
+        }
+    }
+
+    fn pins_match(&self, raw: &str) -> bool {
+        raw.starts_with('{')
+            && serde_json::from_str::<VerifyFdmPins>(raw).is_ok_and(|p| p == self.pins)
+    }
+
+    fn verify_common<'a>(&self, data: &'a [u8], job: &Value) -> Result<CamReceipt<'a>> {
+        if data.len() > MAX_HEADER || !object(data, true) {
+            return Err("bad_receipt");
+        }
+        let r: CamReceipt<'a> = serde_json::from_slice(data).map_err(|_| "bad_receipt")?;
+        if r.v != 1
+            || r.kind != "verify-fdm.v1"
+            || r.finished_at.is_empty()
+            || !identifier(&r.authority)
+            || !identifier(&r.key)
+            || !identifier(&r.job_id)
+            || !digest(&r.manifest_sha256)
+            || job["authority"] != r.authority
+            || job["key"] != r.key
+            || job["jobId"] != r.job_id
+            || job["manifestSha256"] != r.manifest_sha256
+            || job["state"] != r.state
+            || job["code"] != r.code
+            || job["execution"] != r.execution
+        {
+            return Err("bad_receipt");
+        }
+        Ok(r)
+    }
+}
+
+/// Unified manifest parser supporting all v1 and Wave 2 job kinds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnyManifest {
     Slice(SliceManifest),
     Cam(CamManifest),
+    VerifyFdm(VerifyFdmManifest),
 }
 
 impl AnyManifest {
     pub fn parse(data: &[u8]) -> Result<Self> {
         if let Ok(slice) = SliceManifest::parse(data) {
             return Ok(Self::Slice(slice));
+        }
+        if let Ok(fdm) = VerifyFdmManifest::parse(data) {
+            return Ok(Self::VerifyFdm(fdm));
         }
         CamManifest::parse(data).map(Self::Cam)
     }
@@ -497,6 +804,7 @@ impl AnyManifest {
         match self {
             Self::Slice(_) => SLICE,
             Self::Cam(m) => m.wire(),
+            Self::VerifyFdm(_) => VERIFY_FDM,
         }
     }
 
@@ -504,6 +812,7 @@ impl AnyManifest {
         match self {
             Self::Slice(_) => "slice.v1",
             Self::Cam(m) => m.kind_name(),
+            Self::VerifyFdm(_) => "verify-fdm.v1",
         }
     }
 
@@ -511,6 +820,7 @@ impl AnyManifest {
         match self {
             Self::Slice(m) => m.verify(receipt_bytes, job),
             Self::Cam(m) => m.verify(receipt_bytes, job),
+            Self::VerifyFdm(m) => m.verify(receipt_bytes, job),
         }
     }
 
@@ -518,6 +828,7 @@ impl AnyManifest {
         match self {
             Self::Slice(m) => m.verify_terminal(receipt_bytes, job),
             Self::Cam(m) => m.verify_terminal(receipt_bytes, job),
+            Self::VerifyFdm(m) => m.verify_terminal(receipt_bytes, job),
         }
     }
 }
@@ -1130,5 +1441,357 @@ impl VerifyMotion {
             return Err("invalid_output");
         }
         Ok(m)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 policy DTOs: DensitySpecDto, AnalyzeV2Policy, VerifyV2Policy
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OccurrenceDensityDto {
+    pub occurrence_id: u32,
+    pub density_g_per_mm3: f64,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DensitySpecDto {
+    Uniform {
+        #[serde(rename = "densityGPerMm3")]
+        density_g_per_mm3: f64,
+        source: String,
+    },
+    PerOccurrence {
+        occurrences: Vec<OccurrenceDensityDto>,
+        source: String,
+    },
+}
+
+impl DensitySpecDto {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Uniform { density_g_per_mm3, source } => {
+                if !safe_label(source, 128)
+                    || !density_g_per_mm3.is_finite()
+                    || *density_g_per_mm3 <= 0.0
+                {
+                    return Err("bad_density");
+                }
+                Ok(())
+            }
+            Self::PerOccurrence { occurrences, source } => {
+                if !safe_label(source, 128)
+                    || occurrences.is_empty()
+                    || occurrences.len() > 4096
+                {
+                    return Err("bad_density");
+                }
+                let mut seen = BTreeSet::new();
+                for item in occurrences {
+                    if !seen.insert(item.occurrence_id)
+                        || !item.density_g_per_mm3.is_finite()
+                        || item.density_g_per_mm3 <= 0.0
+                    {
+                        return Err("bad_density");
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn default_stl_chord_mm() -> f64 {
+    0.005
+}
+
+fn default_coincident_policy() -> String {
+    "occurrence_sum".to_string()
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AnalyzeV2Policy {
+    pub schema_version: u32,
+    pub kind: String,
+    #[serde(default = "default_stl_chord_mm")]
+    pub stl_chord_mm: f64,
+    #[serde(default)]
+    pub require_closed_solid: bool,
+    #[serde(default = "default_coincident_policy")]
+    pub coincident_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<DensitySpecDto>,
+}
+
+impl AnalyzeV2Policy {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_HEADER || !object(data, true) {
+            return Err("bad_policy");
+        }
+        let p: Self = serde_json::from_slice(data).map_err(|_| "bad_policy")?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != 1
+            || self.kind != "analyze-v2-policy.v1"
+            || !self.stl_chord_mm.is_finite()
+            || self.stl_chord_mm <= 0.0
+            || self.stl_chord_mm > 0.005
+            || self.coincident_policy != "occurrence_sum"
+        {
+            return Err("bad_policy");
+        }
+        if let Some(d) = &self.density {
+            d.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyV2Policy {
+    pub schema_version: u32,
+    pub kind: String,
+    pub controller_policy: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dexel_pitch_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reference: Option<Value>,
+}
+
+impl VerifyV2Policy {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_HEADER || !object(data, true) {
+            return Err("bad_policy");
+        }
+        let p: Self = serde_json::from_slice(data).map_err(|_| "bad_policy")?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != 1
+            || self.kind != "verify-v2-policy.v1"
+            || !self.controller_policy.is_object()
+        {
+            return Err("bad_policy");
+        }
+        if let Some(pitch) = self.dexel_pitch_mm
+            && (!pitch.is_finite() || pitch <= 0.0 || pitch > 50.0)
+        {
+            return Err("bad_policy");
+        }
+        if let Some(mref) = &self.model_reference {
+            if !mref.is_object() {
+                return Err("invalid_model_reference");
+            }
+            if mref.get("fidelity").and_then(Value::as_str) == Some("preview_only") {
+                return Err("preview_only_model");
+            }
+            if mref.get("fidelity").and_then(Value::as_str) != Some("certified_mesh") {
+                return Err("invalid_model_reference");
+            }
+            if !mref.get("stepSha256").and_then(Value::as_str).is_some_and(digest) {
+                return Err("invalid_model_reference");
+            }
+            if !mref.get("stepBytes").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                return Err("invalid_model_reference");
+            }
+            if !mref
+                .get("epsChordMm")
+                .and_then(Value::as_f64)
+                .is_some_and(|e| e.is_finite() && e >= 0.0)
+            {
+                return Err("invalid_model_reference");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn hex64(c: char) -> String {
+        std::iter::repeat_n(c, 64).collect()
+    }
+
+    #[test]
+    fn analyze_v2_manifest_policy_and_density_validation() {
+        let m_bytes = serde_json::to_vec(&json!({
+            "kind": "analyze.v2",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "brepPackSha256": hex64('2'),
+                "occtFpSha256": hex64('3')
+            },
+            "step": {"sha256": hex64('a'), "bytes": 1024},
+            "policy": {"sha256": hex64('b'), "bytes": 128}
+        }))
+        .unwrap();
+        let parsed = AnyManifest::parse(&m_bytes).unwrap();
+        assert_eq!(parsed.kind_name(), "analyze.v2");
+        assert_eq!(parsed.wire(), ANALYZE_V2);
+
+        let good_policy = AnalyzeV2Policy {
+            schema_version: 1,
+            kind: "analyze-v2-policy.v1".into(),
+            stl_chord_mm: 0.005,
+            require_closed_solid: true,
+            coincident_policy: "occurrence_sum".into(),
+            density: Some(DensitySpecDto::Uniform {
+                density_g_per_mm3: 0.0027,
+                source: "al6061-t6".into(),
+            }),
+        };
+        let p_bytes = serde_json::to_vec(&good_policy).unwrap();
+        assert_eq!(AnalyzeV2Policy::parse(&p_bytes).unwrap(), good_policy);
+
+        // Nonpositive / empty source / duplicate occurrence density fail closed with bad_density.
+        assert_eq!(
+            DensitySpecDto::Uniform { density_g_per_mm3: 0.0, source: "al".into() }.validate(),
+            Err("bad_density")
+        );
+        assert_eq!(
+            DensitySpecDto::Uniform { density_g_per_mm3: -1.0, source: "al".into() }.validate(),
+            Err("bad_density")
+        );
+        assert_eq!(
+            DensitySpecDto::Uniform { density_g_per_mm3: 0.0027, source: "   ".into() }.validate(),
+            Err("bad_density")
+        );
+        assert_eq!(
+            DensitySpecDto::PerOccurrence {
+                occurrences: vec![
+                    OccurrenceDensityDto { occurrence_id: 0, density_g_per_mm3: 0.0027 },
+                    OccurrenceDensityDto { occurrence_id: 0, density_g_per_mm3: 0.0078 },
+                ],
+                source: "bom".into(),
+            }
+            .validate(),
+            Err("bad_density")
+        );
+    }
+
+    #[test]
+    fn verify_fdm_manifest_enforces_gcode_package_xor_and_receipt() {
+        let valid_bytes = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "interpreterSha256": hex64('2'),
+                "rulesSha256": hex64('3')
+            },
+            "policy": {"sha256": hex64('c'), "bytes": 200},
+            "gcode": {"sha256": hex64('d'), "bytes": 4096}
+        }))
+        .unwrap();
+        let m = VerifyFdmManifest::parse(&valid_bytes).unwrap();
+        assert_eq!(AnyManifest::parse(&valid_bytes).unwrap().wire(), VERIFY_FDM);
+
+        // Both gcode and package rejected
+        let both = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "interpreterSha256": hex64('2'),
+                "rulesSha256": hex64('3')
+            },
+            "policy": {"sha256": hex64('c'), "bytes": 200},
+            "gcode": {"sha256": hex64('d'), "bytes": 4096},
+            "package": {"sha256": hex64('e'), "bytes": 4096}
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmManifest::parse(&both), Err("bad_manifest"));
+
+        // Neither gcode nor package rejected
+        let neither = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "interpreterSha256": hex64('2'),
+                "rulesSha256": hex64('3')
+            },
+            "policy": {"sha256": hex64('c'), "bytes": 200}
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmManifest::parse(&neither), Err("bad_manifest"));
+
+        // Terminal receipt verification
+        let msha = crate::validate::sha256_hex(&valid_bytes);
+        let job = json!({
+            "authority": "orca-verify-1",
+            "key": "fdm-1",
+            "jobId": "j-1",
+            "manifestSha256": msha,
+            "state": "succeeded",
+            "execution": 1,
+            "code": "ok"
+        });
+        let receipt = serde_json::to_vec(&json!({
+            "v": 1,
+            "authority": "orca-verify-1",
+            "key": "fdm-1",
+            "jobId": "j-1",
+            "manifestSha256": msha,
+            "state": "succeeded",
+            "execution": 1,
+            "code": "ok",
+            "kind": "verify-fdm.v1",
+            "pins": m.pins,
+            "finishedAt": "2026-12-28T12:00:00Z",
+            "artifacts": [
+                {"role": "findings", "sha256": hex64('f'), "bytes": 100},
+                {"role": "report", "sha256": hex64('9'), "bytes": 200}
+            ]
+        }))
+        .unwrap();
+        assert!(m.verify(&receipt, &job).is_ok());
+    }
+
+    #[test]
+    fn verify_v2_manifest_and_policy_rejects_preview_only_model() {
+        let m_bytes = serde_json::to_vec(&json!({
+            "kind": "verify.v2",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "interpreterSha256": hex64('2'),
+                "cvmIrSha256": hex64('3'),
+                "rulesSha256": hex64('4'),
+                "simulatorSha256": hex64('5'),
+                "machineSha256": hex64('6'),
+                "toolLibrarySha256": hex64('7')
+            },
+            "program": {"sha256": hex64('a'), "bytes": 512},
+            "context": {"sha256": hex64('b'), "bytes": 1024},
+            "policy": {"sha256": hex64('c'), "bytes": 256},
+            "mesh": {"sha256": hex64('d'), "bytes": 4096}
+        }))
+        .unwrap();
+        let parsed = AnyManifest::parse(&m_bytes).unwrap();
+        assert_eq!(parsed.kind_name(), "verify.v2");
+        assert_eq!(parsed.wire(), VERIFY_V2);
+
+        let preview_policy = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "kind": "verify-v2-policy.v1",
+            "controllerPolicy": {"dialect": "linuxcnc-3axis-v1"},
+            "modelReference": {
+                "stepSha256": hex64('a'),
+                "stepBytes": 100,
+                "fidelity": "preview_only",
+                "epsChordMm": 0.08
+            }
+        }))
+        .unwrap();
+        assert_eq!(VerifyV2Policy::parse(&preview_policy), Err("preview_only_model"));
     }
 }

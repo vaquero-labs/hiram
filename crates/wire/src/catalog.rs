@@ -1,7 +1,10 @@
 //! Single-source-of-truth Hiram Operation Catalog driving OpenAPI 3.1/3.2,
 //! JSON Schemas, HTTP routing, capability discovery, MCP tools, and multi-language SDKs.
 use crate::api::{FormatPair, UnavailableOperation};
-use crate::contracts::{CAM_MAX_INPUT, CAM_MAX_OUTPUT, SLICE_MAX_INPUT, SLICE_MAX_OUTPUT};
+use crate::contracts::{
+    CAM_MAX_INPUT, CAM_MAX_OUTPUT, SLICE_MAX_INPUT, SLICE_MAX_OUTPUT, VERIFY_FDM_MAX_INPUT,
+    VERIFY_FDM_MAX_OUTPUT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityGroup {
@@ -57,6 +60,11 @@ pub const STEP_TO_GLB_LOSSES: &[&str] = &[
     "display_mesh_not_for_machining_tolerance",
 ];
 
+pub const STEP_TO_STL_LOSSES: &[&str] = &[
+    "analytic_brep_discretized_within_eps_chord_mm",
+    "no_pmi_or_assembly_hierarchy",
+];
+
 pub fn step_to_glb_pair() -> FormatPair {
     FormatPair {
         source: "step".to_string(),
@@ -65,6 +73,17 @@ pub fn step_to_glb_pair() -> FormatPair {
         units: "m".to_string(),
         coordinate_convention: "[x, z, -y] / 1000 from mm".to_string(),
         known_losses: STEP_TO_GLB_LOSSES.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+pub fn step_to_stl_pair() -> FormatPair {
+    FormatPair {
+        source: "step".to_string(),
+        target: "stl".to_string(),
+        fidelity_class: "certified_mesh".to_string(),
+        units: "mm".to_string(),
+        coordinate_convention: "[x, y, z] right-handed mm".to_string(),
+        known_losses: STEP_TO_STL_LOSSES.iter().map(|s| (*s).to_string()).collect(),
     }
 }
 
@@ -190,17 +209,83 @@ pub const CATALOG: &[OperationSpec] = &[
         mcp_tool: Some("hiram_file_surface_area"),
     },
     OperationSpec {
+        id: "file.mass",
+        method: "POST",
+        path: "/v1/file/mass",
+        summary: "Compute density-weighted mass from a closed STEP solid via analyze.v2",
+        description: "Binds file.mass distinctly with explicit material density specification and returns a receipt-linked totalMassG projection backed by verified analyze.v2 moments. Fails closed on missing/nonpositive/unmatched density (400 bad_density) or open shells (422 invalid_geometry).",
+        group: CapabilityGroup::GeometryAnalysis,
+        profile: "cam-v2",
+        job_kind: Some("analyze.v2"),
+        requires_idempotency_key: true,
+        input_formats: &["step"],
+        output_formats: &["application/json"],
+        required_roles: &["report", "glb", "face_map", "stl"],
+        units: Some("g"),
+        max_input_bytes: CAM_MAX_INPUT,
+        max_output_bytes: CAM_MAX_OUTPUT,
+        fidelity_class: "brep_integration",
+        error_codes: &[
+            "bad_request",
+            "bad_density",
+            "invalid_geometry",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy",
+        ],
+        sse_only: false,
+        request_schema: Some("FileMassRequest"),
+        response_schema: "AsyncOperationResponse",
+        mcp_tool: Some("hiram_file_mass"),
+    },
+    OperationSpec {
+        id: "file.center_of_mass",
+        method: "POST",
+        path: "/v1/file/center-of-mass",
+        summary: "Compute density-weighted center of mass from a closed STEP solid via analyze.v2",
+        description: "Binds file.center_of_mass distinctly from file.mass with explicit material density and frame metadata and returns a receipt-linked centerOfMassMm projection backed by verified analyze.v2 first moments.",
+        group: CapabilityGroup::GeometryAnalysis,
+        profile: "cam-v2",
+        job_kind: Some("analyze.v2"),
+        requires_idempotency_key: true,
+        input_formats: &["step"],
+        output_formats: &["application/json"],
+        required_roles: &["report", "glb", "face_map", "stl"],
+        units: Some("mm"),
+        max_input_bytes: CAM_MAX_INPUT,
+        max_output_bytes: CAM_MAX_OUTPUT,
+        fidelity_class: "brep_integration",
+        error_codes: &[
+            "bad_request",
+            "bad_density",
+            "invalid_geometry",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy",
+        ],
+        sse_only: false,
+        request_schema: Some("FileCenterOfMassRequest"),
+        response_schema: "AsyncOperationResponse",
+        mcp_tool: Some("hiram_file_center_of_mass"),
+    },
+    OperationSpec {
         id: "file.convert",
         method: "POST",
         path: "/v1/file/convert",
-        summary: "Convert an approved STEP solid to a traceable GLB display preview",
-        description: "Exports the exact GLB preview and face_map roles with explicit unit, coordinate-frame, and tessellation-loss metadata. Output file paths are resolved strictly client-side.",
+        summary: "Convert a STEP solid to a traceable GLB preview or certified binary STL",
+        description: "Exports step->glb (policy preview-v1 over analyze.v1) or step->stl (policy certified-mesh-v1 over analyze.v2 with epsChordMm <= 0.005) with explicit unit, coordinate-frame, and known-loss metadata. Output file paths are resolved strictly client-side.",
         group: CapabilityGroup::CadConversion,
         profile: "cam",
         job_kind: Some("analyze.v1"),
         requires_idempotency_key: true,
         input_formats: &["step"],
-        output_formats: &["glb"],
+        output_formats: &["glb", "stl"],
         required_roles: &["metrics", "features", "glb", "face_map"],
         units: Some("m"),
         max_input_bytes: CAM_MAX_INPUT,
@@ -208,6 +293,7 @@ pub const CATALOG: &[OperationSpec] = &[
         fidelity_class: "preview_tessellation",
         error_codes: &[
             "bad_request",
+            "invalid_geometry",
             "unauthorized",
             "forbidden",
             "key_conflict",
@@ -256,6 +342,44 @@ pub const CATALOG: &[OperationSpec] = &[
         mcp_tool: Some("hiram_cam_verify"),
     },
     OperationSpec {
+        id: "cam.verify.v2",
+        method: "POST",
+        path: "/v2/cam/verify",
+        summary: "Independently verify a 3-axis NC program with CVM-IR dialect, certified mesh, and dexel stock",
+        description: "Submits verify.v2 to the isolated cam-verify-v2 profile and returns findings, coverage, motion, and report roles. Rejects preview-only meshes, open mesh gaps, and stale STEP lineage fail-closed. Never authorizes machining.",
+        group: CapabilityGroup::CncVerification,
+        profile: "cam-verify-v2",
+        job_kind: Some("verify.v2"),
+        requires_idempotency_key: true,
+        input_formats: &["nc", "verify-context.v1", "verify-v2-policy.v1", "glb", "verify-reference.v1"],
+        output_formats: &["findings", "coverage", "motion", "report"],
+        required_roles: &["findings", "coverage", "motion", "report"],
+        units: Some("mm"),
+        max_input_bytes: CAM_MAX_INPUT,
+        max_output_bytes: CAM_MAX_OUTPUT,
+        fidelity_class: "independent_verification",
+        error_codes: &[
+            "bad_request",
+            "bad_context",
+            "bad_policy",
+            "bad_reference",
+            "preview_only_model",
+            "stale_geometry",
+            "open_mesh_gap",
+            "invalid_mesh",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy",
+        ],
+        sse_only: false,
+        request_schema: Some("CamVerifyV2Request"),
+        response_schema: "AsyncOperationResponse",
+        mcp_tool: None,
+    },
+    OperationSpec {
         id: "fdm.slice",
         method: "POST",
         path: "/v1/fdm/slice",
@@ -286,6 +410,40 @@ pub const CATALOG: &[OperationSpec] = &[
         request_schema: Some("FdmSliceRequest"),
         response_schema: "AsyncOperationResponse",
         mcp_tool: Some("hiram_fdm_slice"),
+    },
+    OperationSpec {
+        id: "fdm.verify",
+        method: "POST",
+        path: "/v1/fdm/verify",
+        summary: "Independently verify FDM G-code or a .gcode.3mf package without trusting slicer stats",
+        description: "Submits verify-fdm.v1 to the isolated orca-verify profile (independent of OrcaSlicer / fdm.slice) and returns verified findings and report artifacts. Never authorizes unattended production.",
+        group: CapabilityGroup::FdmPrinting,
+        profile: "orca-verify",
+        job_kind: Some("verify-fdm.v1"),
+        requires_idempotency_key: true,
+        input_formats: &["gcode", "gcode.3mf"],
+        output_formats: &["findings", "report"],
+        required_roles: &["findings", "report"],
+        units: Some("mm"),
+        max_input_bytes: VERIFY_FDM_MAX_INPUT,
+        max_output_bytes: VERIFY_FDM_MAX_OUTPUT,
+        fidelity_class: "independent_verification",
+        error_codes: &[
+            "bad_request",
+            "bad_policy",
+            "digest_mismatch",
+            "invalid_archive",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy",
+        ],
+        sse_only: false,
+        request_schema: Some("FdmVerifyRequest"),
+        response_schema: "AsyncOperationResponse",
+        mcp_tool: Some("hiram_fdm_verify"),
     },
     OperationSpec {
         id: "operations.lookup",
@@ -457,37 +615,10 @@ pub fn find_operation(id: &str) -> Option<&'static OperationSpec> {
 }
 
 /// Operations explicitly advertised as unavailable until independently qualified.
+/// All Wave 2A operations (`file.mass`, `file.center_of_mass`, `fdm.verify`, `cam.verify.v2`)
+/// are now promoted into `CATALOG` and gated per-profile on runtime readiness.
 pub fn unavailable_operations() -> Vec<UnavailableOperation> {
-    vec![
-        UnavailableOperation {
-            id: "file.mass".to_string(),
-            method: "POST".to_string(),
-            path: "/v1/file/mass".to_string(),
-            available: false,
-            reason: "requires density-qualified analyze.v2 moments and explicit material policy (FILES)"
-                .to_string(),
-        },
-        UnavailableOperation {
-            id: "file.center_of_mass".to_string(),
-            method: "POST".to_string(),
-            path: "/v1/file/center-of-mass".to_string(),
-            available: false,
-            reason: "requires exported first-moment centroids with declared frame and weighting (FILES)"
-                .to_string(),
-        },
-        UnavailableOperation {
-            id: "fdm.verify".to_string(),
-            method: "POST".to_string(),
-            path: "/v1/fdm/verify".to_string(),
-            available: false,
-            reason: "independent FDM verification requires qualified verify-fdm.v1 profile (PLATEAPI)"
-                .to_string(),
-        },
-    ]
+    Vec::new()
 }
 
-pub const UNAVAILABLE_OPERATIONS: &[(&str, &str, &str)] = &[
-    ("file.mass", "POST", "/v1/file/mass"),
-    ("file.center_of_mass", "POST", "/v1/file/center-of-mass"),
-    ("fdm.verify", "POST", "/v1/fdm/verify"),
-];
+pub const UNAVAILABLE_OPERATIONS: &[(&str, &str, &str)] = &[];

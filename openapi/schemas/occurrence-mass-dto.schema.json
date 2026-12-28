@@ -1,0 +1,37 @@
+{
+  "$id": "https://hiram.local/schemas/v1/occurrence-mass-dto.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "centerOfMassMm": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 3,
+      "minItems": 3,
+      "type": "array"
+    },
+    "densityGPerMm3": {
+      "type": "number"
+    },
+    "massG": {
+      "type": "number"
+    },
+    "occurrenceId": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "volumeMm3": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "occurrenceId",
+    "volumeMm3",
+    "densityGPerMm3",
+    "massG",
+    "centerOfMassMm"
+  ],
+  "title": "OccurrenceMassDto",
+  "type": "object"
+}

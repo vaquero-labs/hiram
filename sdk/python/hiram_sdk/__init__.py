@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Hiram Manufacturing Toolchain Python SDK."""
 from .client import HiramClient
 from .transport import parse_sse_events, sha256_hex, verify_bytes

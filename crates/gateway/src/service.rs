@@ -8,11 +8,15 @@ use crate::router::{
 use crate::schema::API_VERSION;
 use crate::worker::{WorkerError, WorkerTransport};
 use hiram_wire::{
-    ANALYZE, AdvertisedOperation, AnalysisPins, AnyManifest, ApiErrorDetail, ApiErrorResponse,
-    Artifact, AsyncOperationResponse, CAM_MAX_INPUT, CATALOG, CamManifest, CapabilitiesResponse,
-    ConvertProjection, Labels, OperationLinks, ProfileCapability, SLICE, SLICE_MAX_INPUT,
-    SliceManifest, SlicePins, SourceDescriptor, SurfaceAreaProjection, VERIFY, VerifyContext,
-    VerifyPins, VerifyReference, VolumeProjection, Wire, catalog, digest, identifier, sha256_hex,
+    ANALYZE, ANALYZE_V2, AdvertisedOperation, AnalysisPins, AnalysisV2Pins, AnalyzeV2Policy,
+    AnyManifest, ApiErrorDetail, ApiErrorResponse, Artifact, AsyncOperationResponse,
+    CAM_MAX_INPUT, CATALOG, CamManifest, CamVerifyV2Projection, CapabilitiesResponse,
+    CenterOfMassProjection, ConvertProjection, DensitySpecDto, FdmVerifyProjection, Labels,
+    MassProjection, OccurrenceMassDto, OperationLinks, ProfileCapability, SLICE, SLICE_MAX_INPUT,
+    SliceManifest, SlicePins, SourceDescriptor, SurfaceAreaProjection, VERIFY, VERIFY_FDM,
+    VERIFY_FDM_MAX_INPUT, VERIFY_V2, VerifyContext, VerifyFdmManifest, VerifyFdmPins, VerifyPins,
+    VerifyReference, VerifyV2Pins, VerifyV2Policy, VolumeProjection, Wire, catalog, digest,
+    identifier, sha256_hex,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +83,9 @@ impl From<RouteError> for ServiceError {
             RouteError::Forbidden => Self::new(403, "forbidden", "cross-principal access denied", false),
             RouteError::NotFound => Self::new(404, "not_found", "operation key not found", false),
             RouteError::IntegrityHold(msg) => Self::new(409, "integrity_hold", msg, false),
+            RouteError::UnsupportedRouter(msg) => {
+                Self::new(503, "unsupported_router", msg, false)
+            }
             RouteError::Storage(msg) => Self::new(503, "storage_pressure", msg, true),
         }
     }
@@ -96,11 +103,23 @@ impl From<WorkerError> for ServiceError {
             WorkerError::Remote { code, retryable } => {
                 let status = match code.as_str() {
                     "bad_request" | "bad_manifest" | "bad_project" | "bad_context"
-                    | "bad_reference" | "unapproved_input" => 400,
+                    | "bad_reference" | "bad_policy" | "bad_density" | "unapproved_input" => 400,
                     "key_conflict" | "receipt_mismatch" => 409,
                     "unknown_key" => 404,
                     "expired" => 410,
-                    "unsupported_capability" => 422,
+                    "unsupported_capability"
+                    | "invalid_geometry"
+                    | "preview_only_model"
+                    | "stale_model_lineage"
+                    | "stale_geometry"
+                    | "open_mesh"
+                    | "open_mesh_gap"
+                    | "invalid_mesh"
+                    | "invalid_mesh_orientation"
+                    | "degenerate_triangle"
+                    | "invalid_model_reference"
+                    | "digest_mismatch"
+                    | "invalid_archive" => 422,
                     "busy" | "storage_pressure" | "unavailable" | "engine_unavailable" => 503,
                     _ => 502,
                 };
@@ -124,11 +143,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn wire_for_profile(profile: &str) -> Wire {
     match profile {
         "cam" => ANALYZE,
+        "cam-v2" => ANALYZE_V2,
         "cam-verify" => VERIFY,
+        "cam-verify-v2" => VERIFY_V2,
         "orca" => SLICE,
+        "orca-verify" => VERIFY_FDM,
         _ => ANALYZE,
     }
 }
+
+pub const ALL_PROFILES: &[&str] = &[
+    "cam",
+    "cam-v2",
+    "cam-verify",
+    "cam-verify-v2",
+    "orca",
+    "orca-verify",
+];
 
 #[derive(Clone, Debug)]
 pub struct RawDownload {
@@ -244,15 +275,18 @@ impl GatewayService {
     pub fn capabilities(&self, principal: &PrincipalPolicy) -> CapabilitiesResponse {
         let cfg = self.config.read().unwrap().clone();
         let mut profiles = BTreeMap::new();
-        for profile in ["cam", "cam-verify", "orca"] {
+        for &profile in ALL_PROFILES {
             if !principal.allows(profile) {
                 continue;
             }
             let wire = wire_for_profile(profile);
             let default_kinds: Vec<String> = match profile {
                 "cam" => vec!["analyze.v1".into()],
+                "cam-v2" => vec!["analyze.v2".into()],
                 "cam-verify" => vec!["verify.v1".into()],
+                "cam-verify-v2" => vec!["verify.v2".into()],
                 "orca" => vec!["slice.v1".into()],
+                "orca-verify" => vec!["verify-fdm.v1".into()],
                 _ => vec![],
             };
             let cap = if let Some(endpoint) = cfg.profile_endpoints.get(profile) {
@@ -299,16 +333,31 @@ impl GatewayService {
 
         let mut operations = Vec::new();
         for op in CATALOG {
-            if !principal.allows(op.profile) {
+            let allowed = if op.id == "file.convert" {
+                principal.allows("cam") || principal.allows("cam-v2")
+            } else {
+                principal.allows(op.profile)
+            };
+            if !allowed {
                 continue;
             }
             let ready = if op.profile == "gateway" {
                 true
+            } else if op.id == "file.convert" {
+                profiles.get("cam").is_some_and(|p| p.ready)
+                    || profiles.get("cam-v2").is_some_and(|p| p.ready)
             } else {
                 profiles.get(op.profile).is_some_and(|p| p.ready)
             };
             let format_pairs = if op.id == "file.convert" {
-                vec![catalog::step_to_glb_pair()]
+                let mut pairs = Vec::new();
+                if principal.allows("cam") {
+                    pairs.push(catalog::step_to_glb_pair());
+                }
+                if principal.allows("cam-v2") {
+                    pairs.push(catalog::step_to_stl_pair());
+                }
+                pairs
             } else {
                 vec![]
             };
@@ -487,6 +536,120 @@ impl GatewayService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn submit_file_mass(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        step_bytes: Vec<u8>,
+        source_format: &str,
+        density_spec: DensitySpecDto,
+        coincident_policy: &str,
+        client_pins: Option<AnalysisV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.submit_mass_or_com(
+            principal,
+            external_key,
+            "file.mass",
+            step_bytes,
+            source_format,
+            density_spec,
+            coincident_policy,
+            client_pins,
+            labels,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_file_center_of_mass(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        step_bytes: Vec<u8>,
+        source_format: &str,
+        density_spec: DensitySpecDto,
+        coincident_policy: &str,
+        client_pins: Option<AnalysisV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.submit_mass_or_com(
+            principal,
+            external_key,
+            "file.center_of_mass",
+            step_bytes,
+            source_format,
+            density_spec,
+            coincident_policy,
+            client_pins,
+            labels,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_mass_or_com(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        operation: &str,
+        step_bytes: Vec<u8>,
+        source_format: &str,
+        density_spec: DensitySpecDto,
+        coincident_policy: &str,
+        client_pins: Option<AnalysisV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.require_profile_access(principal, "cam-v2")?;
+        if source_format != "step" {
+            return Err(ServiceError::new(
+                422,
+                "unsupported_format_pair",
+                format!("unsupported source format `{source_format}` (expected `step`)"),
+                false,
+            ));
+        }
+        density_spec.validate().map_err(|e| {
+            ServiceError::new(
+                400,
+                e,
+                "densitySpec must supply a valid source and strictly positive finite density",
+                false,
+            )
+        })?;
+        if coincident_policy != "occurrence_sum" {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                format!("unsupported coincidentPolicy `{coincident_policy}` (expected `occurrence_sum`)"),
+                false,
+            ));
+        }
+        let policy = AnalyzeV2Policy {
+            schema_version: 1,
+            kind: "analyze-v2-policy.v1".to_string(),
+            stl_chord_mm: 0.005,
+            require_closed_solid: true,
+            coincident_policy: coincident_policy.to_string(),
+            density: Some(density_spec.clone()),
+        };
+        let options = json!({
+            "sourceFormat": "step",
+            "coincidentPolicy": coincident_policy,
+            "densitySpec": density_spec
+        });
+        let res = self.submit_analyze_v2_backed(
+            principal,
+            external_key,
+            operation,
+            options,
+            step_bytes,
+            policy,
+            client_pins,
+            labels,
+        )?;
+        Self::map_sync_domain_failure(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_file_convert(
         &self,
         principal: &PrincipalPolicy,
@@ -499,25 +662,75 @@ impl GatewayService {
         client_pins: Option<AnalysisPins>,
         labels: Labels,
     ) -> Result<SubmitResult, ServiceError> {
-        self.require_profile_access(principal, "cam")?;
-        let key = Self::require_key(external_key)?;
-        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+        self.submit_file_convert_v2(
+            principal,
+            external_key,
+            source_format,
+            target_format,
+            policy,
+            None,
+            step_bytes,
+            source_analysis_key,
+            client_pins,
+            None,
+            labels,
+        )
+    }
 
-        if source_format != "step" || target_format != "glb" {
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_file_convert_v2(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        source_format: &str,
+        target_format: &str,
+        policy: &str,
+        stl_chord_mm: Option<f64>,
+        step_bytes: Option<Vec<u8>>,
+        source_analysis_key: Option<&str>,
+        client_pins: Option<AnalysisPins>,
+        client_pins_v2: Option<AnalysisV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        let is_stl = source_format == "step" && target_format == "stl";
+        let is_glb = source_format == "step" && target_format == "glb";
+        if !is_glb && !is_stl {
             return Err(ServiceError::new(
                 422,
                 "unsupported_format_pair",
                 format!(
-                    "unsupported conversion pair `{source_format}` -> `{target_format}` (only `step` -> `glb` preview is qualified)"
+                    "unsupported conversion pair `{source_format}` -> `{target_format}` (qualified pairs: `step` -> `glb`, `step` -> `stl`)"
                 ),
                 false,
             ));
         }
-        if policy != "preview-v1" {
+        let target_profile = if is_stl { "cam-v2" } else { "cam" };
+        self.require_profile_access(principal, target_profile)?;
+        let key = Self::require_key(external_key)?;
+        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+
+        if is_glb && policy != "preview-v1" {
             return Err(ServiceError::new(
                 400,
                 "bad_request",
-                format!("unsupported convert policy `{policy}` (expected `preview-v1`)"),
+                format!("unsupported convert policy `{policy}` for step->glb (expected `preview-v1`)"),
+                false,
+            ));
+        }
+        if is_stl && policy != "certified-mesh-v1" {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                format!("unsupported convert policy `{policy}` for step->stl (expected `certified-mesh-v1`)"),
+                false,
+            ));
+        }
+        let chord = stl_chord_mm.unwrap_or(0.005);
+        if is_stl && (!chord.is_finite() || chord <= 0.0 || chord > 0.005) {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "stlChordMm must be finite and within (0.0, 0.005]",
                 false,
             ));
         }
@@ -534,21 +747,36 @@ impl GatewayService {
             }
             let src_binding = self.authorized_binding(principal, src_key)?;
             let src_root = self.effective_worker_binding(&src_binding)?;
-            if src_root.profile != "cam" {
+            if src_root.profile != target_profile {
                 return Err(ServiceError::new(
                     400,
                     "bad_request",
-                    "sourceAnalysisKey does not belong to a STEP analysis profile",
+                    format!(
+                        "sourceAnalysisKey belongs to profile `{}` (expected `{target_profile}`)",
+                        src_root.profile
+                    ),
                     false,
                 ));
             }
-            if let Some(pins) = &client_pins
+            if is_glb
+                && let Some(pins) = &client_pins
                 && serde_json::to_value(pins).unwrap() != src_root.parsed_pins()
             {
                 return Err(ServiceError::new(
                     409,
                     "key_conflict",
                     "requested pins differ from sourceAnalysisKey",
+                    false,
+                ));
+            }
+            if is_stl
+                && let Some(pins) = &client_pins_v2
+                && serde_json::to_value(pins).unwrap() != src_root.parsed_pins()
+            {
+                return Err(ServiceError::new(
+                    409,
+                    "key_conflict",
+                    "requested pinsV2 differ from sourceAnalysisKey",
                     false,
                 ));
             }
@@ -564,12 +792,15 @@ impl GatewayService {
                     false,
                 ));
             }
-            let options = json!({
+            let mut options = json!({
                 "sourceFormat": "step",
-                "targetFormat": "glb",
+                "targetFormat": target_format,
                 "policy": policy,
                 "sourceAnalysisKey": src_root.external_key
             });
+            if is_stl {
+                options["stlChordMm"] = json!(chord);
+            }
             let norm_opts = canonical_json(&options);
             let src_descs = src_root.source_descriptors.clone();
             let fp = compute_request_fingerprint("file.convert", &norm_opts, &src_descs, None);
@@ -585,7 +816,7 @@ impl GatewayService {
                 normalized_options: norm_opts,
                 source_descriptors: src_descs,
                 request_fingerprint: fp,
-                profile: "cam".to_string(),
+                profile: target_profile.to_string(),
                 authority: src_root.authority.clone(),
                 worker_endpoint: src_root.worker_endpoint.clone(),
                 worker_key: alias_worker_key,
@@ -615,6 +846,33 @@ impl GatewayService {
                 false,
             ));
         };
+        if is_stl {
+            let options = json!({
+                "sourceFormat": "step",
+                "targetFormat": "stl",
+                "policy": policy,
+                "stlChordMm": chord
+            });
+            let v2_policy = AnalyzeV2Policy {
+                schema_version: 1,
+                kind: "analyze-v2-policy.v1".to_string(),
+                stl_chord_mm: chord,
+                require_closed_solid: true,
+                coincident_policy: "occurrence_sum".to_string(),
+                density: None,
+            };
+            let res = self.submit_analyze_v2_backed(
+                principal,
+                external_key,
+                "file.convert",
+                options,
+                bytes,
+                v2_policy,
+                client_pins_v2,
+                labels,
+            )?;
+            return Self::map_sync_domain_failure(res);
+        }
         let options = json!({
             "sourceFormat": "step",
             "targetFormat": "glb",
@@ -629,6 +887,174 @@ impl GatewayService {
             client_pins,
             labels,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_analyze_v2_backed(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        operation: &str,
+        options: Value,
+        step_bytes: Vec<u8>,
+        policy: AnalyzeV2Policy,
+        client_pins: Option<AnalysisV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.require_profile_access(principal, "cam-v2")?;
+        let key = Self::require_key(external_key)?;
+        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+        policy.validate().map_err(|e| {
+            ServiceError::new(400, e, format!("invalid analyze.v2 policy: {e}"), false)
+        })?;
+        if step_bytes.is_empty() || step_bytes.len() > CAM_MAX_INPUT {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "STEP payload must be between 1 byte and 64 MiB",
+                false,
+            ));
+        }
+        if let Some(p) = &client_pins
+            && !p.valid()
+        {
+            return Err(ServiceError::new(400, "bad_request", "invalid AnalysisV2Pins digest", false));
+        }
+
+        let policy_bytes = serde_json::to_vec(&policy).unwrap();
+        hiram_wire::checked_aggregate_bytes(&[step_bytes.len(), policy_bytes.len()], CAM_MAX_INPUT)
+            .map_err(|e| ServiceError::new(400, e, "analyze.v2 inputs exceed 64 MiB limit", false))?;
+
+        let step_sha = sha256_hex(&step_bytes);
+        let policy_sha = sha256_hex(&policy_bytes);
+        let descriptors = vec![
+            SourceDescriptor {
+                kind: "step".into(),
+                sha256: step_sha.clone(),
+                bytes: step_bytes.len(),
+            },
+            SourceDescriptor {
+                kind: "policy".into(),
+                sha256: policy_sha.clone(),
+                bytes: policy_bytes.len(),
+            },
+        ];
+        let norm_opts = canonical_json(&options);
+        let src_descs = canonical_json(&serde_json::to_value(&descriptors).unwrap());
+        let client_pins_canon = client_pins
+            .as_ref()
+            .map(|p| canonical_json(&serde_json::to_value(p).unwrap()));
+        let fp = compute_request_fingerprint(
+            operation,
+            &norm_opts,
+            &src_descs,
+            client_pins_canon.as_deref(),
+        );
+        let uploads = vec![
+            ("step", step_sha.clone(), step_bytes),
+            ("policy", policy_sha.clone(), policy_bytes),
+        ];
+
+        if let Some(existing) = self.store.find_owned(&principal.name, key)? {
+            return self.reconcile_existing(
+                &existing, operation, &norm_opts, &src_descs, &fp, uploads, &labels,
+            );
+        }
+
+        let endpoint = self.active_endpoint("cam-v2")?;
+        let caps = self.transport.capabilities(&endpoint, ANALYZE_V2)?;
+        let authority = caps["authority"]
+            .as_str()
+            .filter(|a| identifier(a))
+            .ok_or_else(|| ServiceError::new(503, "unavailable", "worker missing authority", true))?
+            .to_string();
+        let pins: AnalysisV2Pins = if let Some(p) = client_pins {
+            p
+        } else {
+            serde_json::from_value(caps["pins"].clone()).map_err(|_| {
+                ServiceError::new(
+                    503,
+                    "profile_unavailable",
+                    "CAM analyze.v2 worker is not ready or has no enrolled pins",
+                    true,
+                )
+            })?
+        };
+        let manifest_val = json!({
+            "kind": "analyze.v2",
+            "pins": pins,
+            "step": { "sha256": step_sha, "bytes": uploads[0].2.len() },
+            "policy": { "sha256": policy_sha, "bytes": uploads[1].2.len() }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+        CamManifest::parse(&manifest_bytes)
+            .map_err(|e| ServiceError::new(400, e, "invalid generated analyze.v2 manifest", false))?;
+
+        let reservation = NewReservation {
+            principal: principal.name.clone(),
+            external_key: key.to_string(),
+            operation: operation.to_string(),
+            normalized_options: norm_opts,
+            source_descriptors: src_descs,
+            request_fingerprint: fp,
+            profile: "cam-v2".to_string(),
+            authority,
+            worker_endpoint: endpoint,
+            worker_key: derive_worker_key(&principal.name, key),
+            pins_json: canonical_json(&serde_json::to_value(&pins).unwrap()),
+            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_bytes,
+            admission_state: "pending_admission".to_string(),
+            observed: false,
+            last_revision: 0,
+            last_job_id: None,
+            last_receipt_sha256: None,
+            last_snapshot_json: None,
+            reused_from_key: None,
+        };
+
+        let binding = match self.store.reserve_or_get(&reservation)? {
+            ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
+        };
+        self.dispatch_or_reconcile(&binding, uploads, &labels)
+    }
+
+    fn map_sync_domain_failure(res: SubmitResult) -> Result<SubmitResult, ServiceError> {
+        if res.operation.status == "failed"
+            && let Some(code) = res.operation.code.as_deref()
+        {
+            match code {
+                "bad_density" | "bad_policy" => {
+                    return Err(ServiceError::new(
+                        400,
+                        code,
+                        format!("operation `{}` failed validation: {code}", res.operation.key),
+                        false,
+                    ));
+                }
+                "invalid_geometry"
+                | "preview_only_model"
+                | "stale_model_lineage"
+                | "stale_geometry"
+                | "open_mesh"
+                | "open_mesh_gap"
+                | "invalid_mesh"
+                | "invalid_mesh_orientation"
+                | "degenerate_triangle"
+                | "invalid_model_reference"
+                | "digest_mismatch"
+                | "invalid_archive" => {
+                    return Err(ServiceError::new(
+                        422,
+                        code,
+                        format!("operation `{}` failed domain validation: {code}", res.operation.key),
+                        false,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1457,515 @@ impl GatewayService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn submit_cam_verify_v2(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        program_bytes: Vec<u8>,
+        context_bytes: Vec<u8>,
+        controller_dialect: Option<&str>,
+        controller_policy: Option<Value>,
+        mesh_bytes: Option<Vec<u8>>,
+        face_map_bytes: Option<Vec<u8>>,
+        model_reference: Option<Value>,
+        dexel_pitch_mm: Option<f64>,
+        reference_bytes: Option<Vec<u8>>,
+        client_pins: Option<VerifyV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.require_profile_access(principal, "cam-verify-v2")?;
+        let key = Self::require_key(external_key)?;
+        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+        if program_bytes.is_empty() || std::str::from_utf8(&program_bytes).is_err() {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "NC program must be non-empty UTF-8",
+                false,
+            ));
+        }
+        VerifyContext::parse(&context_bytes)
+            .map_err(|e| ServiceError::new(400, e, "invalid verify-context.v1", false))?;
+        if let Some(ref_b) = &reference_bytes {
+            VerifyReference::parse(ref_b)
+                .map_err(|e| ServiceError::new(400, e, "invalid verify-reference.v1", false))?;
+        }
+        if let Some(p) = &client_pins
+            && !p.valid()
+        {
+            return Err(ServiceError::new(400, "bad_request", "invalid VerifyV2Pins digest", false));
+        }
+
+        let ctrl_policy = match controller_policy {
+            Some(v) if v.is_object() => v,
+            Some(_) => {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    "controllerPolicy must be a JSON object",
+                    false,
+                ));
+            }
+            None => {
+                let dialect = controller_dialect.unwrap_or("linuxcnc-3axis-v1");
+                let rapid = match dialect {
+                    "linuxcnc-3axis-v1" => "linear_only",
+                    "fanuc-0i-31i-v1" | "haas-ngc-v1" => "dual_straight_and_dog_leg",
+                    _ => {
+                        return Err(ServiceError::new(
+                            400,
+                            "bad_policy",
+                            format!("unsupported controllerDialect `{dialect}`"),
+                            false,
+                        ));
+                    }
+                };
+                json!({
+                    "policyVersion": 1,
+                    "dialect": dialect,
+                    "rapidInterpolation": rapid,
+                    "toolLengthOffsetsMm": {},
+                    "workOffsets": {},
+                    "chipBreakRetractMm": 1.0,
+                    "maxCyclePecks": 2048,
+                    "requireMatchingHRegister": false
+                })
+            }
+        };
+        if mesh_bytes.is_some() && model_reference.is_none() {
+            return Err(ServiceError::new(
+                422,
+                "invalid_model_reference",
+                "modelReference is required when meshBase64 is supplied",
+                false,
+            ));
+        }
+        let policy = VerifyV2Policy {
+            schema_version: 1,
+            kind: "verify-v2-policy.v1".to_string(),
+            controller_policy: ctrl_policy,
+            dexel_pitch_mm,
+            model_reference,
+        };
+        policy.validate().map_err(|e| {
+            let status = if matches!(e, "preview_only_model" | "invalid_model_reference") {
+                422
+            } else {
+                400
+            };
+            ServiceError::new(status, e, format!("invalid verify.v2 policy: {e}"), false)
+        })?;
+        let policy_bytes = serde_json::to_vec(&policy).unwrap();
+
+        let mut sizes = vec![program_bytes.len(), context_bytes.len(), policy_bytes.len()];
+        if let Some(m) = &mesh_bytes {
+            sizes.push(m.len());
+        }
+        if let Some(fm) = &face_map_bytes {
+            if fm.len() > (16 << 20) {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_request",
+                    "face_map exceeds 16 MiB limit",
+                    false,
+                ));
+            }
+            sizes.push(fm.len());
+        }
+        if let Some(r) = &reference_bytes {
+            sizes.push(r.len());
+        }
+        hiram_wire::checked_aggregate_bytes(&sizes, CAM_MAX_INPUT)
+            .map_err(|e| ServiceError::new(400, e, "verify.v2 inputs exceed 64 MiB limit", false))?;
+
+        let prog_sha = sha256_hex(&program_bytes);
+        let ctx_sha = sha256_hex(&context_bytes);
+        let pol_sha = sha256_hex(&policy_bytes);
+        let mut descriptors = vec![
+            SourceDescriptor { kind: "program".into(), sha256: prog_sha.clone(), bytes: program_bytes.len() },
+            SourceDescriptor { kind: "context".into(), sha256: ctx_sha.clone(), bytes: context_bytes.len() },
+            SourceDescriptor { kind: "policy".into(), sha256: pol_sha.clone(), bytes: policy_bytes.len() },
+        ];
+        let mut uploads = vec![
+            ("program", prog_sha.clone(), program_bytes),
+            ("context", ctx_sha.clone(), context_bytes),
+            ("policy", pol_sha.clone(), policy_bytes),
+        ];
+        let mesh_desc = mesh_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "mesh".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("mesh", s.clone(), b));
+            (s, n)
+        });
+        let fm_desc = face_map_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "face_map".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("face_map", s.clone(), b));
+            (s, n)
+        });
+        let ref_desc = reference_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "reference".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("reference", s.clone(), b));
+            (s, n)
+        });
+
+        let options = json!({ "kind": "verify.v2", "policySha256": pol_sha });
+        let norm_opts = canonical_json(&options);
+        let src_descs = canonical_json(&serde_json::to_value(&descriptors).unwrap());
+        let client_pins_canon = client_pins
+            .as_ref()
+            .map(|p| canonical_json(&serde_json::to_value(p).unwrap()));
+        let fp = compute_request_fingerprint(
+            "cam.verify.v2",
+            &norm_opts,
+            &src_descs,
+            client_pins_canon.as_deref(),
+        );
+
+        if let Some(existing) = self.store.find_owned(&principal.name, key)? {
+            let res = self.reconcile_existing(
+                &existing,
+                "cam.verify.v2",
+                &norm_opts,
+                &src_descs,
+                &fp,
+                uploads,
+                &labels,
+            )?;
+            return Self::map_sync_domain_failure(res);
+        }
+
+        let endpoint = self.active_endpoint("cam-verify-v2")?;
+        let caps = self.transport.capabilities(&endpoint, VERIFY_V2)?;
+        let authority = caps["authority"]
+            .as_str()
+            .filter(|a| identifier(a))
+            .ok_or_else(|| ServiceError::new(503, "unavailable", "worker missing authority", true))?
+            .to_string();
+        let pins: VerifyV2Pins = if let Some(p) = client_pins {
+            p
+        } else {
+            serde_json::from_value(caps["pins"].clone()).map_err(|_| {
+                ServiceError::new(
+                    503,
+                    "profile_unavailable",
+                    "CAM verify.v2 worker is not ready or has no enrolled pins",
+                    true,
+                )
+            })?
+        };
+        let mut manifest_val = json!({
+            "kind": "verify.v2",
+            "pins": pins,
+            "program": { "sha256": prog_sha, "bytes": uploads[0].2.len() },
+            "context": { "sha256": ctx_sha, "bytes": uploads[1].2.len() },
+            "policy": { "sha256": pol_sha, "bytes": uploads[2].2.len() }
+        });
+        if let Some((s, n)) = mesh_desc {
+            manifest_val["mesh"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = fm_desc {
+            manifest_val["faceMap"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = ref_desc {
+            manifest_val["reference"] = json!({ "sha256": s, "bytes": n });
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+        CamManifest::parse(&manifest_bytes)
+            .map_err(|e| ServiceError::new(400, e, "invalid generated verify.v2 manifest", false))?;
+
+        let reservation = NewReservation {
+            principal: principal.name.clone(),
+            external_key: key.to_string(),
+            operation: "cam.verify.v2".to_string(),
+            normalized_options: norm_opts,
+            source_descriptors: src_descs,
+            request_fingerprint: fp,
+            profile: "cam-verify-v2".to_string(),
+            authority,
+            worker_endpoint: endpoint,
+            worker_key: derive_worker_key(&principal.name, key),
+            pins_json: canonical_json(&serde_json::to_value(&pins).unwrap()),
+            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_bytes,
+            admission_state: "pending_admission".to_string(),
+            observed: false,
+            last_revision: 0,
+            last_job_id: None,
+            last_receipt_sha256: None,
+            last_snapshot_json: None,
+            reused_from_key: None,
+        };
+        let binding = match self.store.reserve_or_get(&reservation)? {
+            ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
+        };
+        let res = self.dispatch_or_reconcile(&binding, uploads, &labels)?;
+        Self::map_sync_domain_failure(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fdm_verify(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        gcode_bytes: Option<Vec<u8>>,
+        package_bytes: Option<Vec<u8>>,
+        reference_bytes: Option<Vec<u8>>,
+        policy_override: Option<Value>,
+        dialect: Option<&str>,
+        slice_receipt_sha256: Option<&str>,
+        expected_gcode_sha256: Option<&str>,
+        expected_effective_settings_sha256: Option<&str>,
+        client_pins: Option<VerifyFdmPins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.require_profile_access(principal, "orca-verify")?;
+        let key = Self::require_key(external_key)?;
+        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+        if gcode_bytes.is_some() == package_bytes.is_some() {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "specify exactly one of gcodeBase64 or packageBase64",
+                false,
+            ));
+        }
+        if let Some(ref g) = gcode_bytes
+            && (g.is_empty() || std::str::from_utf8(g).is_err())
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "gcode must be non-empty UTF-8",
+                false,
+            ));
+        }
+        if let Some(ref p) = package_bytes
+            && p.is_empty()
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "package payload must be non-empty",
+                false,
+            ));
+        }
+        if let Some(ref r) = reference_bytes
+            && (r.is_empty() || std::str::from_utf8(r).is_err())
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "reference gcode must be non-empty UTF-8",
+                false,
+            ));
+        }
+        if let Some(p) = &client_pins
+            && !p.valid()
+        {
+            return Err(ServiceError::new(400, "bad_request", "invalid VerifyFdmPins digest", false));
+        }
+
+        let mut policy_obj = match policy_override {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    "policy must be a JSON object",
+                    false,
+                ));
+            }
+            None => serde_json::Map::new(),
+        };
+        if let Some(d) = dialect {
+            if !matches!(d, "marlin" | "klipper") {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    format!("unsupported FDM dialect `{d}` (expected `marlin` or `klipper`)"),
+                    false,
+                ));
+            }
+            policy_obj.insert("dialect".into(), json!(d));
+        }
+        for (field, val) in [
+            ("sliceReceiptSha256", slice_receipt_sha256),
+            ("expectedGcodeSha256", expected_gcode_sha256),
+            ("expectedEffectiveSettingsSha256", expected_effective_settings_sha256),
+        ] {
+            if let Some(h) = val {
+                if !digest(h) {
+                    return Err(ServiceError::new(
+                        400,
+                        "bad_policy",
+                        format!("{field} must be a 64-hex SHA-256 digest"),
+                        false,
+                    ));
+                }
+                policy_obj.insert(field.into(), json!(h));
+            }
+        }
+        if policy_obj.contains_key("sliceReceiptSha256")
+            && !policy_obj.contains_key("expectedGcodeSha256")
+            && !policy_obj.contains_key("expectedEffectiveSettingsSha256")
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_policy",
+                "sliceReceiptSha256 requires expectedGcodeSha256 or expectedEffectiveSettingsSha256",
+                false,
+            ));
+        }
+
+        let policy_val = Value::Object(policy_obj);
+        let policy_bytes = canonical_json(&policy_val).into_bytes();
+        if policy_bytes.len() > hiram_wire::MAX_HEADER {
+            return Err(ServiceError::new(400, "bad_policy", "policy exceeds 64 KiB limit", false));
+        }
+
+        let mut sizes = vec![policy_bytes.len()];
+        if let Some(g) = &gcode_bytes {
+            sizes.push(g.len());
+        }
+        if let Some(p) = &package_bytes {
+            sizes.push(p.len());
+        }
+        if let Some(r) = &reference_bytes {
+            sizes.push(r.len());
+        }
+        hiram_wire::checked_aggregate_bytes(&sizes, VERIFY_FDM_MAX_INPUT)
+            .map_err(|e| ServiceError::new(400, e, "verify-fdm.v1 inputs exceed 32 MiB limit", false))?;
+
+        let pol_sha = sha256_hex(&policy_bytes);
+        let mut descriptors = vec![SourceDescriptor {
+            kind: "policy".into(),
+            sha256: pol_sha.clone(),
+            bytes: policy_bytes.len(),
+        }];
+        let mut uploads = vec![("policy", pol_sha.clone(), policy_bytes)];
+        let gcode_desc = gcode_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "gcode".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("gcode", s.clone(), b));
+            (s, n)
+        });
+        let pkg_desc = package_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "package".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("package", s.clone(), b));
+            (s, n)
+        });
+        let ref_desc = reference_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "reference".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("reference", s.clone(), b));
+            (s, n)
+        });
+
+        let options = json!({
+            "kind": "verify-fdm.v1",
+            "policySha256": pol_sha
+        });
+        let norm_opts = canonical_json(&options);
+        let src_descs = canonical_json(&serde_json::to_value(&descriptors).unwrap());
+        let client_pins_canon = client_pins
+            .as_ref()
+            .map(|p| canonical_json(&serde_json::to_value(p).unwrap()));
+        let fp = compute_request_fingerprint(
+            "fdm.verify",
+            &norm_opts,
+            &src_descs,
+            client_pins_canon.as_deref(),
+        );
+
+        if let Some(existing) = self.store.find_owned(&principal.name, key)? {
+            let res = self.reconcile_existing(
+                &existing,
+                "fdm.verify",
+                &norm_opts,
+                &src_descs,
+                &fp,
+                uploads,
+                &labels,
+            )?;
+            return Self::map_sync_domain_failure(res);
+        }
+
+        let endpoint = self.active_endpoint("orca-verify")?;
+        let caps = self.transport.capabilities(&endpoint, VERIFY_FDM)?;
+        let authority = caps["authority"]
+            .as_str()
+            .filter(|a| identifier(a))
+            .ok_or_else(|| ServiceError::new(503, "unavailable", "worker missing authority", true))?
+            .to_string();
+        let pins: VerifyFdmPins = if let Some(p) = client_pins {
+            p
+        } else {
+            serde_json::from_value(caps["pins"].clone()).map_err(|_| {
+                ServiceError::new(
+                    503,
+                    "profile_unavailable",
+                    "Orca verify worker is not ready or has no enrolled pins",
+                    true,
+                )
+            })?
+        };
+        let mut manifest_val = json!({
+            "kind": "verify-fdm.v1",
+            "pins": pins,
+            "policy": { "sha256": pol_sha, "bytes": uploads[0].2.len() }
+        });
+        if let Some((s, n)) = gcode_desc {
+            manifest_val["gcode"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = pkg_desc {
+            manifest_val["package"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = ref_desc {
+            manifest_val["reference"] = json!({ "sha256": s, "bytes": n });
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+        VerifyFdmManifest::parse(&manifest_bytes)
+            .map_err(|e| ServiceError::new(400, e, "invalid generated verify-fdm.v1 manifest", false))?;
+
+        let reservation = NewReservation {
+            principal: principal.name.clone(),
+            external_key: key.to_string(),
+            operation: "fdm.verify".to_string(),
+            normalized_options: norm_opts,
+            source_descriptors: src_descs,
+            request_fingerprint: fp,
+            profile: "orca-verify".to_string(),
+            authority,
+            worker_endpoint: endpoint,
+            worker_key: derive_worker_key(&principal.name, key),
+            pins_json: canonical_json(&serde_json::to_value(&pins).unwrap()),
+            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_bytes,
+            admission_state: "pending_admission".to_string(),
+            observed: false,
+            last_revision: 0,
+            last_job_id: None,
+            last_receipt_sha256: None,
+            last_snapshot_json: None,
+            reused_from_key: None,
+        };
+        let binding = match self.store.reserve_or_get(&reservation)? {
+            ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
+        };
+        let res = self.dispatch_or_reconcile(&binding, uploads, &labels)?;
+        Self::map_sync_domain_failure(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_existing(
         &self,
         existing: &Binding,
@@ -1417,6 +2352,7 @@ impl GatewayService {
         let bytes = self.fetch_role(&target, &receipt.receipt_sha256, expected)?;
         let content_type = match role {
             "glb" => "model/gltf-binary",
+            "stl" => "model/stl",
             "metrics" | "features" | "face_map" | "findings" | "coverage" | "motion" | "report" => {
                 "application/json"
             }
@@ -1685,8 +2621,8 @@ impl GatewayService {
         };
         let matches_input =
             |kind: &str, field: &str| input(kind).is_some_and(|hash| val[field] == hash);
-        match role {
-            "metrics" => {
+        match (target.profile.as_str(), role) {
+            (_, "metrics") => {
                 let bounds = val["boundsMm"].as_array().ok_or_else(invalid_output)?;
                 if !matches_input("step", "stepSha256")
                     || val["units"] != "mm"
@@ -1696,7 +2632,16 @@ impl GatewayService {
                     return Err(invalid_output());
                 }
             }
-            "findings" | "coverage" => {
+            ("cam-v2", "report") => {
+                if val["schemaVersion"] != 2
+                    || val["kind"] != "analyze.v2"
+                    || !matches_input("step", "stepSha256")
+                    || val["units"] != "mm"
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("cam-verify", "findings" | "coverage") => {
                 if val["schemaVersion"] != 1
                     || val["kind"] != format!("verify.{role}.v1")
                     || val["pins"] != target.parsed_pins()
@@ -1711,6 +2656,58 @@ impl GatewayService {
                             val["verdict"].as_str().ok_or_else(invalid_output)?,
                             "pass" | "fail" | "unknown"
                         ))
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("cam-verify-v2", "findings" | "coverage" | "report") => {
+                if val["schemaVersion"] != 2
+                    || val["kind"] != format!("verify.{role}.v2")
+                    || val["pins"] != target.parsed_pins()
+                    || !matches_input("program", "programSha256")
+                    || !matches_input("context", "contextSha256")
+                {
+                    return Err(invalid_output());
+                }
+                if matches!(role, "findings" | "report")
+                    && (!matches!(
+                        val["verdict"].as_str().ok_or_else(invalid_output)?,
+                        "pass" | "fail" | "unknown"
+                    ) || val["authorizesProduction"] != json!(false))
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("orca-verify", "findings") => {
+                if val["schemaVersion"] != 1
+                    || val["kind"] != "verify-fdm.findings.v1"
+                    || val["pins"] != target.parsed_pins()
+                    || !matches_input("policy", "policySha256")
+                    || !matches!(
+                        val["verdict"].as_str().ok_or_else(invalid_output)?,
+                        "pass" | "fail" | "unknown"
+                    )
+                    || val["authorizesProduction"] != json!(false)
+                {
+                    return Err(invalid_output());
+                }
+                let expected_input_kind = if input("gcode").is_some() { "gcode" } else { "package" };
+                if val["inputKind"] != expected_input_kind
+                    || !matches_input(expected_input_kind, "inputSha256")
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("orca-verify", "report") => {
+                if val["v"] != 1
+                    || val["kind"] != "verify-fdm.v1"
+                    || val["pins"] != target.parsed_pins()
+                    || !matches_input("policy", "policySha256")
+                    || !matches!(
+                        val["verdict"].as_str().ok_or_else(invalid_output)?,
+                        "pass" | "fail" | "unknown"
+                    )
+                    || val["authorizesProduction"] != json!(false)
                 {
                     return Err(invalid_output());
                 }
@@ -1792,6 +2789,111 @@ impl GatewayService {
                 };
                 serde_json::to_value(proj).map_err(|_| invalid_output())
             }
+            "file.mass" | "file.center_of_mass" => {
+                let (desc, report) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "report")?;
+                let mp = report.get("massProperties").ok_or_else(invalid_output)?;
+                let solid_closed = mp["solidClosed"].as_bool().ok_or_else(invalid_output)?;
+                let open_shell_count = mp["openShellCount"].as_u64().ok_or_else(invalid_output)?;
+                if !solid_closed || open_shell_count > 0 {
+                    return Err(ServiceError::new(
+                        422,
+                        "invalid_geometry",
+                        "mass and center-of-mass require a closed solid without open shells",
+                        false,
+                    ));
+                }
+                let total_mass_g = mp["massGrams"]
+                    .as_f64()
+                    .or_else(|| mp["totalMassG"].as_f64())
+                    .ok_or_else(invalid_output)?;
+                let total_volume_mm3 = mp["volumeMm3"]
+                    .as_f64()
+                    .or_else(|| mp["totalVolumeMm3"].as_f64())
+                    .ok_or_else(invalid_output)?;
+                let parse_vec3 = |v: &Value| -> Result<[f64; 3], ServiceError> {
+                    let arr = v.as_array().ok_or_else(invalid_output)?;
+                    if arr.len() != 3 {
+                        return Err(invalid_output());
+                    }
+                    Ok([
+                        arr[0].as_f64().ok_or_else(invalid_output)?,
+                        arr[1].as_f64().ok_or_else(invalid_output)?,
+                        arr[2].as_f64().ok_or_else(invalid_output)?,
+                    ])
+                };
+                let geometric_centroid_mm = parse_vec3(&mp["geometricCentroidMm"])?;
+                let center_of_mass_mm = parse_vec3(&mp["centerOfMassMm"])?;
+                let density_source = mp["densitySource"]
+                    .as_str()
+                    .ok_or_else(invalid_output)?
+                    .to_string();
+                let weighting_mode = mp["weightingMode"]
+                    .as_str()
+                    .ok_or_else(invalid_output)?
+                    .to_string();
+                let coincident_policy = mp["coincidentPolicy"]
+                    .as_str()
+                    .unwrap_or("occurrence_sum")
+                    .to_string();
+                let source_unit = report["sourceUnit"]
+                    .as_str()
+                    .ok_or_else(invalid_output)?
+                    .to_string();
+                let step_sha256 = report["stepSha256"]
+                    .as_str()
+                    .ok_or_else(invalid_output)?
+                    .to_string();
+                let occurrences: Vec<OccurrenceMassDto> =
+                    serde_json::from_value(mp["occurrences"].clone())
+                        .map_err(|_| invalid_output())?;
+                if binding.operation == "file.mass" {
+                    let proj = MassProjection {
+                        kind: "mass".into(),
+                        total_mass_g,
+                        total_volume_mm3,
+                        units_mass: "g".into(),
+                        units_length: "mm".into(),
+                        source_unit,
+                        step_sha256,
+                        geometric_centroid_mm,
+                        center_of_mass_mm,
+                        density_source,
+                        weighting_mode,
+                        coincident_policy,
+                        solid_closed,
+                        open_shell_count,
+                        occurrences,
+                        report_role_sha256: desc.sha256,
+                        receipt_sha256: receipt_sha.to_string(),
+                        fidelity_class: "brep_integration".into(),
+                    };
+                    serde_json::to_value(proj).map_err(|_| invalid_output())
+                } else {
+                    let proj = CenterOfMassProjection {
+                        kind: "center_of_mass".into(),
+                        center_of_mass_mm,
+                        geometric_centroid_mm,
+                        total_mass_g,
+                        total_volume_mm3,
+                        units_mass: "g".into(),
+                        units_length: "mm".into(),
+                        source_unit,
+                        step_sha256,
+                        frame: "model_mm".into(),
+                        density_source,
+                        weighting_mode,
+                        coincident_policy,
+                        solid_closed,
+                        open_shell_count,
+                        occurrences,
+                        report_role_sha256: desc.sha256,
+                        receipt_sha256: receipt_sha.to_string(),
+                        fidelity_class: "brep_integration".into(),
+                    };
+                    serde_json::to_value(proj).map_err(|_| invalid_output())
+                }
+            }
             "file.convert" => {
                 let glb = artifacts
                     .iter()
@@ -1807,27 +2909,74 @@ impl GatewayService {
                     .find(|d| d.kind == "step")
                     .map(|d| d.sha256)
                     .ok_or_else(invalid_output)?;
-                let proj = ConvertProjection {
-                    kind: "convert".into(),
-                    source_format: "step".into(),
-                    target_format: "glb".into(),
-                    source_sha256: step_sha,
-                    glb_sha256: glb.sha256.clone(),
-                    glb_bytes: glb.bytes,
-                    face_map_sha256: face_map.sha256.clone(),
-                    face_map_bytes: face_map.bytes,
-                    receipt_sha256: receipt_sha.to_string(),
-                    units: "m".into(),
-                    coordinate_convention: "[x, z, -y] / 1000 from mm".into(),
-                    writer: "Hiram CAM".into(),
-                    fidelity_class: "preview_tessellation".into(),
-                    known_losses: catalog::STEP_TO_GLB_LOSSES
+                let opts = binding.parsed_options();
+                let target_format = opts["targetFormat"].as_str().unwrap_or("glb");
+                if target_format == "stl" {
+                    let stl = artifacts
                         .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    reused_from_key: binding.reused_from_key.clone(),
-                };
-                serde_json::to_value(proj).map_err(|_| invalid_output())
+                        .find(|a| a.role == "stl")
+                        .ok_or_else(invalid_output)?;
+                    let (_, report) =
+                        self.fetch_verified_role_json(target, receipt_sha, artifacts, "report")?;
+                    let eps_chord_mm = report["stlChordMm"]
+                        .as_f64()
+                        .or_else(|| opts["stlChordMm"].as_f64())
+                        .unwrap_or(0.005);
+                    if report["stlSha256"].as_str().is_some_and(|s| s != stl.sha256) {
+                        return Err(invalid_output());
+                    }
+                    let proj = ConvertProjection {
+                        kind: "convert".into(),
+                        source_format: "step".into(),
+                        target_format: "stl".into(),
+                        source_sha256: step_sha,
+                        glb_sha256: glb.sha256.clone(),
+                        glb_bytes: glb.bytes,
+                        face_map_sha256: face_map.sha256.clone(),
+                        face_map_bytes: face_map.bytes,
+                        stl_sha256: Some(stl.sha256.clone()),
+                        stl_bytes: Some(stl.bytes),
+                        eps_chord_mm: Some(eps_chord_mm),
+                        policy: Some("certified-mesh-v1".into()),
+                        receipt_sha256: receipt_sha.to_string(),
+                        units: "mm".into(),
+                        coordinate_convention: "[x, y, z] right-handed mm".into(),
+                        writer: "Hiram CAM".into(),
+                        fidelity_class: "certified_mesh".into(),
+                        known_losses: catalog::STEP_TO_STL_LOSSES
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        reused_from_key: binding.reused_from_key.clone(),
+                    };
+                    serde_json::to_value(proj).map_err(|_| invalid_output())
+                } else {
+                    let proj = ConvertProjection {
+                        kind: "convert".into(),
+                        source_format: "step".into(),
+                        target_format: "glb".into(),
+                        source_sha256: step_sha,
+                        glb_sha256: glb.sha256.clone(),
+                        glb_bytes: glb.bytes,
+                        face_map_sha256: face_map.sha256.clone(),
+                        face_map_bytes: face_map.bytes,
+                        stl_sha256: None,
+                        stl_bytes: None,
+                        eps_chord_mm: None,
+                        policy: None,
+                        receipt_sha256: receipt_sha.to_string(),
+                        units: "m".into(),
+                        coordinate_convention: "[x, z, -y] / 1000 from mm".into(),
+                        writer: "Hiram CAM".into(),
+                        fidelity_class: "preview_tessellation".into(),
+                        known_losses: catalog::STEP_TO_GLB_LOSSES
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        reused_from_key: binding.reused_from_key.clone(),
+                    };
+                    serde_json::to_value(proj).map_err(|_| invalid_output())
+                }
             }
             "file.analyze" => {
                 let (desc, metrics) =
@@ -1860,6 +3009,95 @@ impl GatewayService {
                     "unavailableChecks": coverage["unavailableChecks"],
                     "authorizesProduction": false
                 }))
+            }
+            "cam.verify.v2" => {
+                let (f_desc, findings) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "findings")?;
+                let (c_desc, coverage) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "coverage")?;
+                let (r_desc, report) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "report")?;
+                let m_desc = artifacts
+                    .iter()
+                    .find(|a| a.role == "motion")
+                    .ok_or_else(invalid_output)?;
+                let proj = CamVerifyV2Projection {
+                    kind: "cam_verify_v2".into(),
+                    verdict: findings["verdict"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    dialect: report["dialect"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    ir_version: report["irVersion"].as_u64().ok_or_else(invalid_output)? as u32,
+                    model_checked: report["modelChecked"].as_bool().unwrap_or(false),
+                    dexel_checked: report["dexelChecked"].as_bool().unwrap_or(false),
+                    eps_chord_mm: coverage["epsChordMm"]
+                        .as_f64()
+                        .or_else(|| report["epsChordMm"].as_f64()),
+                    findings_role_sha256: f_desc.sha256,
+                    coverage_role_sha256: c_desc.sha256,
+                    motion_role_sha256: m_desc.sha256.clone(),
+                    report_role_sha256: r_desc.sha256,
+                    receipt_sha256: receipt_sha.to_string(),
+                    required_checks: coverage["requiredChecks"].clone(),
+                    evaluated_checks: coverage["evaluatedChecks"].clone(),
+                    unavailable_checks: coverage["unavailableChecks"].clone(),
+                    material_witness: findings
+                        .get("materialWitness")
+                        .filter(|v| !v.is_null())
+                        .cloned(),
+                    authorizes_production: false,
+                };
+                serde_json::to_value(proj).map_err(|_| invalid_output())
+            }
+            "fdm.verify" => {
+                let (f_desc, findings) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "findings")?;
+                let (r_desc, report) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "report")?;
+                let summary = report.get("summary").ok_or_else(invalid_output)?;
+                let findings_count = findings["findings"]
+                    .as_array()
+                    .map(Vec::len)
+                    .ok_or_else(invalid_output)?;
+                let proj = FdmVerifyProjection {
+                    kind: "fdm_verify".into(),
+                    verdict: findings["verdict"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    dialect: findings["dialect"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    input_kind: findings["inputKind"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    input_sha256: findings["inputSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    gcode_sha256: findings["gcodeSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    checks: findings["checks"].clone(),
+                    findings_count,
+                    peak_volumetric_flow_mm3_s: summary["peakVolumetricFlowMm3S"]
+                        .as_f64()
+                        .unwrap_or(0.0),
+                    measured_temperature_known: false,
+                    physical_deposition_known: false,
+                    authorizes_production: false,
+                    findings_role_sha256: f_desc.sha256,
+                    report_role_sha256: r_desc.sha256,
+                    receipt_sha256: receipt_sha.to_string(),
+                };
+                serde_json::to_value(proj).map_err(|_| invalid_output())
             }
             "fdm.slice" => {
                 let pkg = artifacts

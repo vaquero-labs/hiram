@@ -1,20 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 API_VERSION = "0.0.2-beta"
-OPENAPI_31_SHA256 = "9cdbca0e795430c1bf5a64815c8951cf47c6132da9dd94320637b14184f7dfad"
-OPENAPI_32_SHA256 = "e9c5dfb82fd8aac9a0e2c436fae263ffbaf565002d4037c751aad3dcf4863969"
-CATALOG_SHA256 = "26bc97ff984e89de4124184e893fd0ba3d4e00f336c36da01bdf2dadf5b5b506"
+OPENAPI_31_SHA256 = "3cc1b14e8cd7bcf3fcfe7d2b8fc20fe8402de5d60546566c9a85a754fe227cf2"
+OPENAPI_32_SHA256 = "917e9e75b1534c26e8a60c706c02f9288cb4fac35bcf2cccbbec694971aca064"
+CATALOG_SHA256 = "9995c08b423bbe62b4203bee1e9881eddf17cdbe0335d8c40b76c2bc3479552c"
 
 CATALOG_OPERATIONS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("capabilities.get", "GET", "/v1/capabilities", False),
     ("file.analyze", "POST", "/v1/file/analyze", False),
     ("file.volume", "POST", "/v1/file/volume", False),
     ("file.surface_area", "POST", "/v1/file/surface-area", False),
+    ("file.mass", "POST", "/v1/file/mass", False),
+    ("file.center_of_mass", "POST", "/v1/file/center-of-mass", False),
     ("file.convert", "POST", "/v1/file/convert", False),
     ("cam.verify", "POST", "/v1/cam/verify", False),
+    ("cam.verify.v2", "POST", "/v2/cam/verify", False),
     ("fdm.slice", "POST", "/v1/fdm/slice", False),
+    ("fdm.verify", "POST", "/v1/fdm/verify", False),
     ("operations.lookup", "GET", "/v1/async/operations/{key}", False),
     ("operations.cancel", "POST", "/v1/async/operations/{key}/cancel", False),
     ("operations.receipt", "GET", "/v1/async/operations/{key}/receipt", False),

@@ -1,0 +1,79 @@
+{
+  "$defs": {
+    "OccurrenceDensityDto": {
+      "additionalProperties": false,
+      "properties": {
+        "densityGPerMm3": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "occurrenceId": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "occurrenceId",
+        "densityGPerMm3"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/density-spec-dto.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "densityGPerMm3": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "mode": {
+          "const": "uniform",
+          "type": "string"
+        },
+        "source": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "densityGPerMm3",
+        "source"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "const": "per_occurrence",
+          "type": "string"
+        },
+        "occurrences": {
+          "items": {
+            "$ref": "#/$defs/OccurrenceDensityDto"
+          },
+          "maxItems": 4096,
+          "minItems": 1,
+          "type": "array"
+        },
+        "source": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "occurrences",
+        "source"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "DensitySpecDto"
+}

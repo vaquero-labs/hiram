@@ -211,6 +211,38 @@ impl GatewayClient {
         self.submit_json("/v1/file/surface-area", key, &payload)
     }
 
+    pub fn file_mass(
+        &self,
+        key: &str,
+        step_bytes: &[u8],
+        density_spec: &Value,
+    ) -> Result<AsyncOperationResponse, String> {
+        let payload = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        }))
+        .unwrap();
+        self.submit_json("/v1/file/mass", key, &payload)
+    }
+
+    pub fn file_center_of_mass(
+        &self,
+        key: &str,
+        step_bytes: &[u8],
+        density_spec: &Value,
+    ) -> Result<AsyncOperationResponse, String> {
+        let payload = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        }))
+        .unwrap();
+        self.submit_json("/v1/file/center-of-mass", key, &payload)
+    }
+
     pub fn file_convert(
         &self,
         key: &str,
@@ -218,10 +250,26 @@ impl GatewayClient {
         step_bytes: Option<&[u8]>,
         source_analysis_key: Option<&str>,
     ) -> Result<AsyncOperationResponse, String> {
+        let default_policy = if target_format == "stl" {
+            "certified-mesh-v1"
+        } else {
+            "preview-v1"
+        };
+        self.file_convert_with_policy(key, target_format, default_policy, step_bytes, source_analysis_key)
+    }
+
+    pub fn file_convert_with_policy(
+        &self,
+        key: &str,
+        target_format: &str,
+        policy: &str,
+        step_bytes: Option<&[u8]>,
+        source_analysis_key: Option<&str>,
+    ) -> Result<AsyncOperationResponse, String> {
         let mut obj = json!({
             "sourceFormat": "step",
             "targetFormat": target_format,
-            "policy": "preview-v1"
+            "policy": policy
         });
         if let Some(b) = step_bytes {
             obj["stepBase64"] = json!(base64_encode(b));
@@ -251,6 +299,49 @@ impl GatewayClient {
         self.submit_json("/v1/cam/verify", key, &payload)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn cam_verify_v2(
+        &self,
+        key: &str,
+        program_bytes: &[u8],
+        context_bytes: &[u8],
+        controller_dialect: Option<&str>,
+        controller_policy: Option<&Value>,
+        mesh_bytes: Option<&[u8]>,
+        face_map_bytes: Option<&[u8]>,
+        model_reference: Option<&Value>,
+        dexel_pitch_mm: Option<f64>,
+        reference_bytes: Option<&[u8]>,
+    ) -> Result<AsyncOperationResponse, String> {
+        let mut obj = json!({
+            "programBase64": base64_encode(program_bytes),
+            "contextBase64": base64_encode(context_bytes)
+        });
+        if let Some(d) = controller_dialect {
+            obj["controllerDialect"] = json!(d);
+        }
+        if let Some(p) = controller_policy {
+            obj["controllerPolicy"] = p.clone();
+        }
+        if let Some(m) = mesh_bytes {
+            obj["meshBase64"] = json!(base64_encode(m));
+        }
+        if let Some(fm) = face_map_bytes {
+            obj["faceMapBase64"] = json!(base64_encode(fm));
+        }
+        if let Some(mr) = model_reference {
+            obj["modelReference"] = mr.clone();
+        }
+        if let Some(pitch) = dexel_pitch_mm {
+            obj["dexelPitchMm"] = json!(pitch);
+        }
+        if let Some(r) = reference_bytes {
+            obj["referenceBase64"] = json!(base64_encode(r));
+        }
+        let payload = serde_json::to_vec(&obj).unwrap();
+        self.submit_json("/v2/cam/verify", key, &payload)
+    }
+
     pub fn fdm_slice(
         &self,
         key: &str,
@@ -265,6 +356,48 @@ impl GatewayClient {
         }))
         .unwrap();
         self.submit_json("/v1/fdm/slice", key, &payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fdm_verify(
+        &self,
+        key: &str,
+        gcode_bytes: Option<&[u8]>,
+        package_bytes: Option<&[u8]>,
+        reference_bytes: Option<&[u8]>,
+        policy: Option<&Value>,
+        dialect: Option<&str>,
+        slice_receipt_sha256: Option<&str>,
+        expected_gcode_sha256: Option<&str>,
+        expected_effective_settings_sha256: Option<&str>,
+    ) -> Result<AsyncOperationResponse, String> {
+        let mut obj = json!({});
+        if let Some(g) = gcode_bytes {
+            obj["gcodeBase64"] = json!(base64_encode(g));
+        }
+        if let Some(p) = package_bytes {
+            obj["packageBase64"] = json!(base64_encode(p));
+        }
+        if let Some(r) = reference_bytes {
+            obj["referenceBase64"] = json!(base64_encode(r));
+        }
+        if let Some(pol) = policy {
+            obj["policy"] = pol.clone();
+        }
+        if let Some(d) = dialect {
+            obj["dialect"] = json!(d);
+        }
+        if let Some(s) = slice_receipt_sha256 {
+            obj["sliceReceiptSha256"] = json!(s);
+        }
+        if let Some(s) = expected_gcode_sha256 {
+            obj["expectedGcodeSha256"] = json!(s);
+        }
+        if let Some(s) = expected_effective_settings_sha256 {
+            obj["expectedEffectiveSettingsSha256"] = json!(s);
+        }
+        let payload = serde_json::to_vec(&obj).unwrap();
+        self.submit_json("/v1/fdm/verify", key, &payload)
     }
 
     fn submit_json(

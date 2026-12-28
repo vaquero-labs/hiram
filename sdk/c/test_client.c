@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
     /* 1. Version checks & invalid-handle safety */
     if (hiram_abi_version_major() != HIRAM_ABI_VERSION_MAJOR) die("major version mismatch", 0);
     if (hiram_abi_version_minor() != HIRAM_ABI_VERSION_MINOR) die("minor version mismatch", 0);
-    if (strcmp(hiram_abi_version_string(), "1.0.0") != 0) die("version string mismatch", 0);
+    if (strcmp(hiram_abi_version_string(), "1.1.0") != 0) die("version string mismatch", 0);
 
     hiram_error_t err = {0};
     hiram_buffer_t buf = {0};
@@ -270,6 +270,43 @@ int main(int argc, char **argv) {
     st = hiram_ack(client, key1, strlen(key1), receipt_sha, strlen(receipt_sha), &buf, &err);
     if (st != HIRAM_OK || !contains_substr(buf.data, buf.len, "\"availability\":\"acknowledged\"")) {
         die("hiram_ack failed", st);
+    }
+    hiram_free_buffer(&buf);
+
+    /* 11b. ABI v1.1 calls: file_mass, file_center_of_mass, bad_density negative, and fdm_verify */
+    const char *bad_rho = "{\"mode\":\"uniform\",\"densityGPerMm3\":-1.0,\"source\":\"al6061\"}";
+    st = hiram_submit_file_mass(
+        client, "c99-mass-bad", 12, step_bytes, step_len, bad_rho, strlen(bad_rho), &buf, &err
+    );
+    if (st != HIRAM_ERR_INVALID_ARG || err.http_status != 400 || !err.code || strcmp(err.code, "bad_density") != 0) {
+        die("expected 400 bad_density on negative density", st);
+    }
+    hiram_free_error(&err);
+    hiram_free_buffer(&buf);
+
+    const char *good_rho = "{\"mode\":\"uniform\",\"densityGPerMm3\":0.0027,\"source\":\"al6061\"}";
+    st = hiram_submit_file_mass(
+        client, "c99-mass-01", 11, step_bytes, step_len, good_rho, strlen(good_rho), &buf, &err
+    );
+    if (st != HIRAM_OK || !contains_substr(buf.data, buf.len, "\"totalMassG\"")) {
+        die("hiram_submit_file_mass failed", st);
+    }
+    hiram_free_buffer(&buf);
+
+    st = hiram_submit_file_center_of_mass(
+        client, "c99-com-01", 10, step_bytes, step_len, good_rho, strlen(good_rho), &buf, &err
+    );
+    if (st != HIRAM_OK || !contains_substr(buf.data, buf.len, "\"centerOfMassMm\"")) {
+        die("hiram_submit_file_center_of_mass failed", st);
+    }
+    hiram_free_buffer(&buf);
+
+    const char *gcode = "G21\nG90\nM82\nM109 S210\nG1 X10 Y10 Z0.2 E1.0 F1200\n";
+    st = hiram_submit_fdm_verify(
+        client, "c99-fdm-01", 10, "gcode", 5, (const uint8_t *)gcode, strlen(gcode), NULL, 0, &buf, &err
+    );
+    if (st != HIRAM_OK || !contains_substr(buf.data, buf.len, "\"authorizesProduction\":false")) {
+        die("hiram_submit_fdm_verify failed", st);
     }
     hiram_free_buffer(&buf);
 

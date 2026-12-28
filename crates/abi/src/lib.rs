@@ -8,6 +8,7 @@
 //! - Explicit allocator ownership (`hiram_free_buffer`, `hiram_free_error`, `hiram_client_release`).
 //! - Zero CAD/slicer/SQLite engine linkage in the caller's process.
 #![deny(unsafe_op_in_unsafe_fn)]
+#![allow(clippy::missing_safety_doc)]
 
 mod transport;
 
@@ -20,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const HIRAM_ABI_VERSION_MAJOR: u32 = 1;
-pub const HIRAM_ABI_VERSION_MINOR: u32 = 0;
-const ABI_VERSION_CSTR: &[u8] = b"1.0.0\0";
+pub const HIRAM_ABI_VERSION_MINOR: u32 = 1;
+const ABI_VERSION_CSTR: &[u8] = b"1.1.0\0";
 
 /// Opaque client handle type exposed in `hiram.h`.
 #[repr(C)]
@@ -445,6 +446,58 @@ pub unsafe extern "C" fn hiram_submit_file_surface_area(
     }
 }
 
+/// C ABI v1.1: submit density-qualified STEP mass (`POST /v1/file/mass`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hiram_submit_file_mass(
+    client: *mut hiram_client_t,
+    key: *const c_char,
+    key_len: usize,
+    step_data: *const u8,
+    step_len: usize,
+    density_json: *const c_char,
+    density_json_len: usize,
+    out_json: *mut hiram_buffer_t,
+    out_err: *mut hiram_error_t,
+) -> i32 {
+    unsafe {
+        ffi_guard(out_err, || {
+            require_out_buf(out_json)?;
+            let c = lookup_handle(client)?;
+            let k = read_utf8(key, key_len, "key")?;
+            let step = read_bytes(step_data, step_len, "step_data")?;
+            let density = read_utf8(density_json, density_json_len, "density_json")?;
+            let bytes = c.file_mass(k, step, density)?;
+            write_buffer(out_json, bytes)
+        })
+    }
+}
+
+/// C ABI v1.1: submit density-qualified STEP center of mass (`POST /v1/file/center-of-mass`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hiram_submit_file_center_of_mass(
+    client: *mut hiram_client_t,
+    key: *const c_char,
+    key_len: usize,
+    step_data: *const u8,
+    step_len: usize,
+    density_json: *const c_char,
+    density_json_len: usize,
+    out_json: *mut hiram_buffer_t,
+    out_err: *mut hiram_error_t,
+) -> i32 {
+    unsafe {
+        ffi_guard(out_err, || {
+            require_out_buf(out_json)?;
+            let c = lookup_handle(client)?;
+            let k = read_utf8(key, key_len, "key")?;
+            let step = read_bytes(step_data, step_len, "step_data")?;
+            let density = read_utf8(density_json, density_json_len, "density_json")?;
+            let bytes = c.file_center_of_mass(k, step, density)?;
+            write_buffer(out_json, bytes)
+        })
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hiram_submit_file_convert(
     client: *mut hiram_client_t,
@@ -534,6 +587,74 @@ pub unsafe extern "C" fn hiram_submit_fdm_slice(
             let proj = read_bytes(project_data, project_len, "project_data")?;
             let plan = read_utf8(plan_sha256, plan_sha256_len, "plan_sha256")?;
             let bytes = c.fdm_slice(k, proj, plate, plan)?;
+            write_buffer(out_json, bytes)
+        })
+    }
+}
+
+/// C ABI v1.1: submit independent FDM verification (`POST /v1/fdm/verify`).
+/// `input_kind` must be `"gcode"` or `"package"`; `policy_json` is optional (`len == 0` -> omitted).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hiram_submit_fdm_verify(
+    client: *mut hiram_client_t,
+    key: *const c_char,
+    key_len: usize,
+    input_kind: *const c_char,
+    input_kind_len: usize,
+    input_data: *const u8,
+    input_len: usize,
+    policy_json: *const c_char,
+    policy_json_len: usize,
+    out_json: *mut hiram_buffer_t,
+    out_err: *mut hiram_error_t,
+) -> i32 {
+    unsafe {
+        ffi_guard(out_err, || {
+            require_out_buf(out_json)?;
+            let c = lookup_handle(client)?;
+            let k = read_utf8(key, key_len, "key")?;
+            let kind = read_utf8(input_kind, input_kind_len, "input_kind")?;
+            let data = read_bytes(input_data, input_len, "input_data")?;
+            let pol = if policy_json_len > 0 {
+                Some(read_utf8(policy_json, policy_json_len, "policy_json")?)
+            } else {
+                None
+            };
+            let bytes = c.fdm_verify(k, kind, data, pol)?;
+            write_buffer(out_json, bytes)
+        })
+    }
+}
+
+/// C ABI v1.1: submit CAM verify.v2 (`POST /v2/cam/verify`).
+/// `options_json` is an optional JSON object containing dialect/controllerPolicy/modelReference/meshBase64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hiram_submit_cam_verify_v2(
+    client: *mut hiram_client_t,
+    key: *const c_char,
+    key_len: usize,
+    program_data: *const u8,
+    program_len: usize,
+    context_data: *const u8,
+    context_len: usize,
+    options_json: *const c_char,
+    options_json_len: usize,
+    out_json: *mut hiram_buffer_t,
+    out_err: *mut hiram_error_t,
+) -> i32 {
+    unsafe {
+        ffi_guard(out_err, || {
+            require_out_buf(out_json)?;
+            let c = lookup_handle(client)?;
+            let k = read_utf8(key, key_len, "key")?;
+            let prog = read_bytes(program_data, program_len, "program_data")?;
+            let ctx = read_bytes(context_data, context_len, "context_data")?;
+            let opts = if options_json_len > 0 {
+                Some(read_utf8(options_json, options_json_len, "options_json")?)
+            } else {
+                None
+            };
+            let bytes = c.cam_verify_v2(k, prog, ctx, opts)?;
             write_buffer(out_json, bytes)
         })
     }
@@ -654,7 +775,7 @@ mod tests {
     #[test]
     fn handle_registry_rejects_null_bogus_and_double_release() {
         assert_eq!(hiram_abi_version_major(), 1);
-        assert_eq!(hiram_abi_version_minor(), 0);
+        assert_eq!(hiram_abi_version_minor(), 1);
         assert_eq!(hiram_client_release(ptr::null_mut()), StatusCode::InvalidHandle as i32);
         let bogus = 0xdead_beefusize as *mut hiram_client_t;
         assert_eq!(hiram_client_release(bogus), StatusCode::InvalidHandle as i32);

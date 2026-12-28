@@ -1,4 +1,5 @@
-/* Hiram Native Client C99 ABI (version 1.0)
+/* SPDX-License-Identifier: AGPL-3.0-only
+ * Hiram Native Client C99 ABI (version 1.1)
  *
  * Process-isolated client library (`libhiram_client.a` / `libhiram_client.dylib` / `libhiram_client.so`).
  * No CAD, B-Rep, slicer, or SQLite engine is linked into the calling process.
@@ -28,7 +29,7 @@ extern "C" {
 #endif
 
 #define HIRAM_ABI_VERSION_MAJOR 1u
-#define HIRAM_ABI_VERSION_MINOR 0u
+#define HIRAM_ABI_VERSION_MINOR 1u
 
 typedef int32_t hiram_status_t;
 
@@ -135,6 +136,32 @@ hiram_status_t hiram_submit_file_surface_area(
     hiram_error_t *out_err
 );
 
+/* ABI v1.1: density-qualified STEP mass (`POST /v1/file/mass`). */
+hiram_status_t hiram_submit_file_mass(
+    hiram_client_t *client,
+    const char *key,
+    size_t key_len,
+    const uint8_t *step_data,
+    size_t step_len,
+    const char *density_json,
+    size_t density_json_len,
+    hiram_buffer_t *out_json,
+    hiram_error_t *out_err
+);
+
+/* ABI v1.1: density-qualified STEP center of mass (`POST /v1/file/center-of-mass`). */
+hiram_status_t hiram_submit_file_center_of_mass(
+    hiram_client_t *client,
+    const char *key,
+    size_t key_len,
+    const uint8_t *step_data,
+    size_t step_len,
+    const char *density_json,
+    size_t density_json_len,
+    hiram_buffer_t *out_json,
+    hiram_error_t *out_err
+);
+
 hiram_status_t hiram_submit_file_convert(
     hiram_client_t *client,
     const char *key,
@@ -172,6 +199,37 @@ hiram_status_t hiram_submit_fdm_slice(
     uint8_t plate,
     const char *plan_sha256,
     size_t plan_sha256_len,
+    hiram_buffer_t *out_json,
+    hiram_error_t *out_err
+);
+
+/* ABI v1.1: independent FDM verification (`POST /v1/fdm/verify`).
+ * `input_kind` must be `"gcode"` or `"package"`; `policy_json` may be NULL/0. */
+hiram_status_t hiram_submit_fdm_verify(
+    hiram_client_t *client,
+    const char *key,
+    size_t key_len,
+    const char *input_kind,
+    size_t input_kind_len,
+    const uint8_t *input_data,
+    size_t input_len,
+    const char *policy_json,
+    size_t policy_json_len,
+    hiram_buffer_t *out_json,
+    hiram_error_t *out_err
+);
+
+/* ABI v1.1: CAM verify.v2 (`POST /v2/cam/verify`). `options_json` may be NULL/0. */
+hiram_status_t hiram_submit_cam_verify_v2(
+    hiram_client_t *client,
+    const char *key,
+    size_t key_len,
+    const uint8_t *program_data,
+    size_t program_len,
+    const uint8_t *context_data,
+    size_t context_len,
+    const char *options_json,
+    size_t options_json_len,
     hiram_buffer_t *out_json,
     hiram_error_t *out_err
 );

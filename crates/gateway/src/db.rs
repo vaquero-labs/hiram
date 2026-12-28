@@ -202,6 +202,58 @@ fn map_status_ctx(db: Ptr, status: c_int, ctx: &str) -> DbResult<()> {
 }
 
 impl Db {
+    /// Open an existing SQLite database strictly read-only (`SQLITE_OPEN_READONLY | NOFOLLOW`)
+    /// without executing WAL mode or any write PRAGMA, guaranteeing zero on-disk mutation
+    /// (no WAL/SHM creation) when pre-checking `application_id` and `user_version`.
+    /// When no non-empty `-wal` sidecar exists, opens with `SQLITE_OPEN_URI` + `?immutable=1`
+    /// so even a cleanly closed WAL-mode database is inspected without creating `-shm`.
+    pub fn open_readonly(path: &Path) -> DbResult<Self> {
+        let resolved = if let (Some(parent), Some(file)) = (path.parent(), path.file_name()) {
+            let canon_parent =
+                std::fs::canonicalize(parent).map_err(|_| DbError::InvalidPath)?;
+            canon_parent.join(file)
+        } else {
+            path.to_path_buf()
+        };
+        let mut wal_os = resolved.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let has_nonempty_wal = std::fs::symlink_metadata(&wal_os)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+
+        const READONLY: c_int = 1;
+        const URI: c_int = 0x0000_0040;
+        const NOFOLLOW: c_int = 0x0100_0000;
+        let (name, flags) = if has_nonempty_wal {
+            let cstr = CString::new(resolved.as_os_str().as_bytes())
+                .map_err(|_| DbError::InvalidPath)?;
+            (cstr, READONLY | NOFOLLOW)
+        } else {
+            let mut uri = Vec::with_capacity(resolved.as_os_str().len() + 24);
+            uri.extend_from_slice(b"file:");
+            for &b in resolved.as_os_str().as_bytes() {
+                if matches!(b, b'%' | b'?' | b'#') || !b.is_ascii() || b.is_ascii_control() {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    uri.push(b'%');
+                    uri.push(HEX[(b >> 4) as usize]);
+                    uri.push(HEX[(b & 0xf) as usize]);
+                } else {
+                    uri.push(b);
+                }
+            }
+            uri.extend_from_slice(b"?immutable=1");
+            let cstr = CString::new(uri).map_err(|_| DbError::InvalidPath)?;
+            (cstr, READONLY | URI | NOFOLLOW)
+        };
+        let mut db = Db(null_mut());
+        // SAFETY: valid CString path/URI and out-pointer.
+        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut db.0, flags, null_mut()) };
+        map_status_ctx(db.0, rc, "open_readonly")?;
+        db.run("PRAGMA busy_timeout=5000", &[])?;
+        db.run("PRAGMA query_only=ON", &[])?;
+        Ok(db)
+    }
+
     pub fn open(path: &Path) -> DbResult<Self> {
         let resolved = if let (Some(parent), Some(file)) = (path.parent(), path.file_name()) {
             let canon_parent =

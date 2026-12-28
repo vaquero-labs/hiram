@@ -16,6 +16,26 @@
       ],
       "type": "object"
     },
+    "AnalysisV2Pins": {
+      "additionalProperties": false,
+      "properties": {
+        "brepPackSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "occtFpSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "workerSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      },
+      "required": [
+        "workerSha256",
+        "brepPackSha256",
+        "occtFpSha256"
+      ],
+      "type": "object"
+    },
     "Identifier": {
       "description": "Opaque Hiram identifier or caller-supplied external operation key.",
       "maxLength": 96,
@@ -44,10 +64,14 @@
     "pins": {
       "$ref": "#/$defs/AnalysisPins"
     },
+    "pinsV2": {
+      "$ref": "#/$defs/AnalysisV2Pins"
+    },
     "policy": {
       "default": "preview-v1",
       "enum": [
-        "preview-v1"
+        "preview-v1",
+        "certified-mesh-v1"
       ],
       "type": "string"
     },
@@ -65,6 +89,11 @@
       "contentEncoding": "base64",
       "type": "string"
     },
+    "stlChordMm": {
+      "exclusiveMinimum": 0,
+      "maximum": 0.005,
+      "type": "number"
+    },
     "tags": {
       "items": {
         "$ref": "#/$defs/Identifier"
@@ -74,7 +103,8 @@
     },
     "targetFormat": {
       "enum": [
-        "glb"
+        "glb",
+        "stl"
       ],
       "type": "string"
     }

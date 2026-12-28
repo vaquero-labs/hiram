@@ -8,7 +8,17 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// SQLite `PRAGMA application_id` identifying Hiram gateway router DBs (`"HRMG"`).
+pub const ROUTER_APPLICATION_ID: i64 = 0x4852_4D47;
+/// Current supported Hiram gateway router schema `PRAGMA user_version`.
+pub const ROUTER_USER_VERSION: i64 = 1;
+
 const ROUTER_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS router_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bindings (
     principal            TEXT NOT NULL,
     external_key         TEXT NOT NULL,
@@ -56,6 +66,7 @@ pub enum RouteError {
     NotFound,
     IntegrityHold(String),
     StaleObservation,
+    UnsupportedRouter(String),
     Storage(String),
 }
 
@@ -236,6 +247,32 @@ pub struct RouteStore {
 }
 
 impl RouteStore {
+    /// Fail-closed `SQLITE_OPEN_READONLY` pre-check before touching WAL/SHM.
+    /// Rejects foreign `application_id` or future `user_version > ROUTER_USER_VERSION`
+    /// without mutating a single byte of the database or creating `-wal`/`-shm` sidecars.
+    fn precheck_readonly(path: &Path) -> Result<(), RouteError> {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(());
+        }
+        let ro = Db::open_readonly(path)?;
+        let app_id = ro.one("PRAGMA application_id", &[])?.int(0)?;
+        let user_ver = ro.one("PRAGMA user_version", &[])?.int(0)?;
+        if app_id != 0 && app_id != ROUTER_APPLICATION_ID {
+            return Err(RouteError::UnsupportedRouter(format!(
+                "unsupported_router: foreign SQLite application_id 0x{app_id:08x} (expected 0x{ROUTER_APPLICATION_ID:08x})"
+            )));
+        }
+        if user_ver > ROUTER_USER_VERSION {
+            return Err(RouteError::UnsupportedRouter(format!(
+                "unsupported_router: router user_version {user_ver} exceeds supported version {ROUTER_USER_VERSION}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self, RouteError> {
         if let Some(parent) = path.parent() {
             use std::os::unix::fs::DirBuilderExt;
@@ -247,8 +284,24 @@ impl RouteStore {
                     .map_err(|e| RouteError::Storage(e.to_string()))?;
             }
         }
+        Self::precheck_readonly(path)?;
         let db = Db::open(path)?;
         db.exec_batch(ROUTER_SCHEMA)?;
+        db.run(&format!("PRAGMA application_id = {ROUTER_APPLICATION_ID}"), &[])?;
+        db.run(&format!("PRAGMA user_version = {ROUTER_USER_VERSION}"), &[])?;
+        db.transaction_immediate(|conn| {
+            conn.run(
+                "INSERT INTO router_meta(key, value) VALUES('application_id', 'HRMG') \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[],
+            )?;
+            conn.run(
+                "INSERT INTO router_meta(key, value) VALUES('schema_version', ?) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[Param::Text(&ROUTER_USER_VERSION.to_string())],
+            )?;
+            Ok(())
+        })?;
         Ok(Self { db: Mutex::new(db) })
     }
 

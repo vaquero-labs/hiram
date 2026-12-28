@@ -1,9 +1,11 @@
 //! Zero-dependency authenticated HTTP/1.1 loopback server (`SERVE`, `HTTP`, `SSE`).
 use crate::schema::{OpenApiDialect, emit_openapi_json};
-use crate::service::{GatewayService, ServiceError};
+use crate::service::{GatewayService, PrincipalPolicy, ServiceError};
 use hiram_wire::{
-    AckOperationRequest, CAM_MAX_INPUT, CamVerifyRequest, FdmSliceRequest, FileAnalyzeRequest,
-    FileConvertRequest, FileMeasureRequest, Labels, SLICE_MAX_INPUT, base64_decode, object,
+    AckOperationRequest, CAM_MAX_INPUT, CamVerifyRequest, CamVerifyV2Request, FdmSliceRequest,
+    FdmVerifyRequest, FileAnalyzeRequest, FileCenterOfMassRequest, FileConvertRequest,
+    FileMassRequest, FileMeasureRequest, Labels, SLICE_MAX_INPUT, VERIFY_FDM_MAX_INPUT,
+    base64_decode, object,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -143,20 +145,23 @@ pub fn start_server(
     Ok(ServerHandle { addr, stop, accept_thread: Some(accept_thread) })
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: BTreeMap<String, String>,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+    /// Any bytes already buffered by `BufReader` beyond the HTTP header boundary
+    /// when `Upgrade` is present (reserved for Wave 2B WebSocket `/v2/ws/session`).
+    pub leftover_bytes: Vec<u8>,
 }
 
 impl HttpRequest {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
     }
 
-    fn content_type(&self) -> &str {
+    pub fn content_type(&self) -> &str {
         self.header("content-type")
             .and_then(|s| s.split(';').next())
             .map(str::trim)
@@ -170,6 +175,13 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ServiceError> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| {
         ServiceError::new(500, "internal_error", "socket clone failed", true)
     })?);
+    read_request_from(&mut reader, stream)
+}
+
+fn read_request_from<R: Read, W: Write>(
+    reader: &mut BufReader<R>,
+    stream: &mut W,
+) -> Result<HttpRequest, ServiceError> {
 
     let mut req_line = String::new();
     let n = reader
@@ -228,6 +240,19 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ServiceError> {
     {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
+    }
+
+    // Preserve any already-buffered post-header bytes on protocol Upgrade (e.g. WebSocket).
+    if headers.contains_key("upgrade") {
+        let leftover_bytes = reader.buffer().to_vec();
+        return Ok(HttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            leftover_bytes,
+        });
     }
 
     let mut body = Vec::new();
@@ -307,7 +332,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ServiceError> {
         }
     }
 
-    Ok(HttpRequest { method, path, query, headers, body })
+    Ok(HttpRequest { method, path, query, headers, body, leftover_bytes: Vec::new() })
 }
 
 fn percent_decode(s: &str) -> String {
@@ -434,6 +459,12 @@ fn handle_connection(
         return;
     }
 
+    // Wave 2B `/v2/` dispatch seam (WebSocket `/v2/ws/session`, Flight, and `/v2/cam/verify`).
+    if req.path.starts_with("/v2/") {
+        handle_v2_route(&mut stream, req, service);
+        return;
+    }
+
     // All `/v1/*` routes require Bearer authentication.
     let principal = match service.authenticate(req.header("authorization")) {
         Ok(p) => p,
@@ -448,14 +479,103 @@ fn handle_connection(
             let caps = service.capabilities(&principal);
             write_json(&mut stream, 200, &[], &caps);
         }
-        ("POST", "/v1/file/mass" | "/v1/file/center-of-mass" | "/v1/fdm/verify") => {
-            let err = ServiceError::new(
-                501,
-                "unsupported_capability",
-                format!("operation `{}` is not yet qualified or enabled", req.path),
-                false,
-            );
-            write_error(&mut stream, &err);
+        ("POST", "/v1/file/mass") => {
+            let key = req.header("idempotency-key");
+            let res = parse_strict_json::<FileMassRequest>(&req.body).and_then(|r| {
+                let bytes = base64_decode(&r.step_base64, CAM_MAX_INPUT)
+                    .map_err(|e| ServiceError::new(400, e, "invalid stepBase64", false))?;
+                let labels = Labels { tags: r.tags, metadata: r.metadata };
+                service.submit_file_mass(
+                    &principal,
+                    key,
+                    bytes,
+                    &r.source_format,
+                    r.density_spec,
+                    &r.coincident_policy,
+                    r.pins,
+                    labels,
+                )
+            });
+            match res {
+                Ok(out) => {
+                    let loc = out.operation.links.self_href.clone();
+                    write_json(&mut stream, out.http_status, &[("Location", &loc)], &out.operation);
+                }
+                Err(e) => write_error(&mut stream, &e),
+            }
+        }
+        ("POST", "/v1/file/center-of-mass") => {
+            let key = req.header("idempotency-key");
+            let res = parse_strict_json::<FileCenterOfMassRequest>(&req.body).and_then(|r| {
+                let bytes = base64_decode(&r.step_base64, CAM_MAX_INPUT)
+                    .map_err(|e| ServiceError::new(400, e, "invalid stepBase64", false))?;
+                let labels = Labels { tags: r.tags, metadata: r.metadata };
+                service.submit_file_center_of_mass(
+                    &principal,
+                    key,
+                    bytes,
+                    &r.source_format,
+                    r.density_spec,
+                    &r.coincident_policy,
+                    r.pins,
+                    labels,
+                )
+            });
+            match res {
+                Ok(out) => {
+                    let loc = out.operation.links.self_href.clone();
+                    write_json(&mut stream, out.http_status, &[("Location", &loc)], &out.operation);
+                }
+                Err(e) => write_error(&mut stream, &e),
+            }
+        }
+        ("POST", "/v1/fdm/verify") => {
+            let key = req.header("idempotency-key");
+            let res = parse_strict_json::<FdmVerifyRequest>(&req.body).and_then(|r| {
+                let gcode = match r.gcode_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                            .map_err(|e| ServiceError::new(400, e, "invalid gcodeBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let package = match r.package_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                            .map_err(|e| ServiceError::new(400, e, "invalid packageBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let reference = match r.reference_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                            .map_err(|e| ServiceError::new(400, e, "invalid referenceBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let labels = Labels { tags: r.tags, metadata: r.metadata };
+                service.submit_fdm_verify(
+                    &principal,
+                    key,
+                    gcode,
+                    package,
+                    reference,
+                    r.policy,
+                    r.dialect.as_deref(),
+                    r.slice_receipt_sha256.as_deref(),
+                    r.expected_gcode_sha256.as_deref(),
+                    r.expected_effective_settings_sha256.as_deref(),
+                    r.pins,
+                    labels,
+                )
+            });
+            match res {
+                Ok(out) => {
+                    let loc = out.operation.links.self_href.clone();
+                    write_json(&mut stream, out.http_status, &[("Location", &loc)], &out.operation);
+                }
+                Err(e) => write_error(&mut stream, &e),
+            }
         }
         ("POST", "/v1/file/analyze") => {
             let body = std::mem::take(&mut req.body);
@@ -582,18 +702,25 @@ fn handle_connection(
                     .map(String::as_str)
                     .or_else(|| req.header("x-hiram-target-format"))
                     .unwrap_or("");
+                let default_policy = if to == "stl" { "certified-mesh-v1" } else { "preview-v1" };
                 let policy = req
                     .query
                     .get("policy")
                     .map(String::as_str)
-                    .unwrap_or("preview-v1");
-                service.submit_file_convert(
+                    .unwrap_or(default_policy);
+                let chord = req
+                    .query
+                    .get("stlChordMm")
+                    .and_then(|v| v.parse::<f64>().ok());
+                service.submit_file_convert_v2(
                     &principal,
                     key,
                     from,
                     to,
                     policy,
+                    chord,
                     Some(body),
+                    None,
                     None,
                     None,
                     Labels::default(),
@@ -608,15 +735,17 @@ fn handle_connection(
                         None => None,
                     };
                     let labels = Labels { tags: r.tags, metadata: r.metadata };
-                    service.submit_file_convert(
+                    service.submit_file_convert_v2(
                         &principal,
                         key,
                         &r.source_format,
                         &r.target_format,
                         &r.policy,
+                        r.stl_chord_mm,
                         bytes,
                         r.source_analysis_key.as_deref(),
                         r.pins,
+                        r.pins_v2,
                         labels,
                     )
                 })
@@ -787,6 +916,82 @@ fn handle_connection(
     }
 }
 
+/// Reserved `/v2/` HTTP dispatch seam for Wave 2A (`POST /v2/cam/verify`)
+/// and Wave 2B (`ws.rs` `/v2/ws/session`, `flight.rs`, `v2_routes.rs`).
+fn handle_v2_route(stream: &mut TcpStream, req: HttpRequest, service: &GatewayService) {
+    let principal: PrincipalPolicy = match service.authenticate(req.header("authorization")) {
+        Ok(p) => p,
+        Err(e) => {
+            write_error(stream, &e);
+            return;
+        }
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v2/cam/verify") => {
+            let key = req.header("idempotency-key");
+            let res = parse_strict_json::<CamVerifyV2Request>(&req.body).and_then(|r| {
+                let prog = base64_decode(&r.program_base64, CAM_MAX_INPUT)
+                    .map_err(|e| ServiceError::new(400, e, "invalid programBase64", false))?;
+                let ctx = base64_decode(&r.context_base64, CAM_MAX_INPUT)
+                    .map_err(|e| ServiceError::new(400, e, "invalid contextBase64", false))?;
+                let mesh = match r.mesh_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, CAM_MAX_INPUT)
+                            .map_err(|e| ServiceError::new(400, e, "invalid meshBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let face_map = match r.face_map_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, 16 << 20)
+                            .map_err(|e| ServiceError::new(400, e, "invalid faceMapBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let reference = match r.reference_base64 {
+                    Some(ref b64) => Some(
+                        base64_decode(b64, CAM_MAX_INPUT)
+                            .map_err(|e| ServiceError::new(400, e, "invalid referenceBase64", false))?,
+                    ),
+                    None => None,
+                };
+                let labels = Labels { tags: r.tags, metadata: r.metadata };
+                service.submit_cam_verify_v2(
+                    &principal,
+                    key,
+                    prog,
+                    ctx,
+                    r.controller_dialect.as_deref(),
+                    r.controller_policy,
+                    mesh,
+                    face_map,
+                    r.model_reference,
+                    r.dexel_pitch_mm,
+                    reference,
+                    r.pins,
+                    labels,
+                )
+            });
+            match res {
+                Ok(out) => {
+                    let loc = out.operation.links.self_href.clone();
+                    write_json(stream, out.http_status, &[("Location", &loc)], &out.operation);
+                }
+                Err(e) => write_error(stream, &e),
+            }
+        }
+        _ => {
+            let err = ServiceError::new(
+                404,
+                "not_found",
+                format!("no route for {} {}", req.method, req.path),
+                false,
+            );
+            write_error(stream, &err);
+        }
+    }
+}
+
 fn handle_sse(
     stream: &mut TcpStream,
     service: &GatewayService,
@@ -842,5 +1047,29 @@ fn handle_sse(
         if matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_preserves_buffered_leftover_bytes_for_v2_ws_seam() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"GET /v2/ws/session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        let ws_frame = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58";
+        raw.extend_from_slice(ws_frame);
+
+        let mut reader = BufReader::new(io::Cursor::new(raw));
+        let mut sink = Vec::new();
+        let req = read_request_from(&mut reader, &mut sink).expect("upgrade request must parse");
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/v2/ws/session");
+        assert_eq!(req.header("upgrade"), Some("websocket"));
+        assert!(req.body.is_empty());
+        assert_eq!(req.leftover_bytes, ws_frame);
     }
 }

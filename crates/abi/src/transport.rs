@@ -227,6 +227,7 @@ impl ClientBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn http_request(
         host_port: &str,
         token: &str,
@@ -612,6 +613,60 @@ impl ClientBackend {
         )
     }
 
+    pub fn file_mass(
+        &self,
+        key: &str,
+        step: &[u8],
+        density_json: &str,
+    ) -> Result<Vec<u8>, AbiError> {
+        let density_spec: Value = serde_json::from_str(density_json).map_err(|e| {
+            AbiError::new(
+                StatusCode::InvalidArg,
+                0,
+                false,
+                "bad_density",
+                format!("invalid density_json: {e}"),
+            )
+        })?;
+        self.submit_json_op(
+            "/v1/file/mass",
+            key,
+            &json!({
+                "stepBase64": base64_encode(step),
+                "sourceFormat": "step",
+                "densitySpec": density_spec,
+                "coincidentPolicy": "occurrence_sum"
+            }),
+        )
+    }
+
+    pub fn file_center_of_mass(
+        &self,
+        key: &str,
+        step: &[u8],
+        density_json: &str,
+    ) -> Result<Vec<u8>, AbiError> {
+        let density_spec: Value = serde_json::from_str(density_json).map_err(|e| {
+            AbiError::new(
+                StatusCode::InvalidArg,
+                0,
+                false,
+                "bad_density",
+                format!("invalid density_json: {e}"),
+            )
+        })?;
+        self.submit_json_op(
+            "/v1/file/center-of-mass",
+            key,
+            &json!({
+                "stepBase64": base64_encode(step),
+                "sourceFormat": "step",
+                "densitySpec": density_spec,
+                "coincidentPolicy": "occurrence_sum"
+            }),
+        )
+    }
+
     pub fn file_convert(
         &self,
         key: &str,
@@ -619,10 +674,15 @@ impl ClientBackend {
         step: Option<&[u8]>,
         source_analysis_key: Option<&str>,
     ) -> Result<Vec<u8>, AbiError> {
+        let policy = if target_format == "stl" {
+            "certified-mesh-v1"
+        } else {
+            "preview-v1"
+        };
         let mut obj = json!({
             "sourceFormat": "step",
             "targetFormat": target_format,
-            "policy": "preview-v1"
+            "policy": policy
         });
         if let Some(bytes) = step {
             obj["stepBase64"] = json!(base64_encode(bytes));
@@ -650,6 +710,35 @@ impl ClientBackend {
         self.submit_json_op("/v1/cam/verify", key, &obj)
     }
 
+    pub fn cam_verify_v2(
+        &self,
+        key: &str,
+        program: &[u8],
+        context: &[u8],
+        options_json: Option<&str>,
+    ) -> Result<Vec<u8>, AbiError> {
+        let mut map = match options_json {
+            Some(raw) if !raw.trim().is_empty() => {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Object(m)) => m,
+                    _ => {
+                        return Err(AbiError::new(
+                            StatusCode::InvalidArg,
+                            0,
+                            false,
+                            "bad_policy",
+                            "options_json must be a JSON object",
+                        ));
+                    }
+                }
+            }
+            _ => serde_json::Map::new(),
+        };
+        map.insert("programBase64".into(), json!(base64_encode(program)));
+        map.insert("contextBase64".into(), json!(base64_encode(context)));
+        self.submit_json_op("/v2/cam/verify", key, &Value::Object(map))
+    }
+
     pub fn fdm_slice(
         &self,
         key: &str,
@@ -666,6 +755,48 @@ impl ClientBackend {
                 "planSha256": plan_sha256
             }),
         )
+    }
+
+    pub fn fdm_verify(
+        &self,
+        key: &str,
+        input_kind: &str,
+        input_data: &[u8],
+        policy_json: Option<&str>,
+    ) -> Result<Vec<u8>, AbiError> {
+        let mut obj = serde_json::Map::new();
+        match input_kind {
+            "gcode" => {
+                obj.insert("gcodeBase64".into(), json!(base64_encode(input_data)));
+            }
+            "package" => {
+                obj.insert("packageBase64".into(), json!(base64_encode(input_data)));
+            }
+            _ => {
+                return Err(AbiError::new(
+                    StatusCode::InvalidArg,
+                    0,
+                    false,
+                    "bad_request",
+                    "input_kind must be `gcode` or `package`",
+                ));
+            }
+        }
+        if let Some(raw) = policy_json
+            && !raw.trim().is_empty()
+        {
+            let pol: Value = serde_json::from_str(raw).map_err(|e| {
+                AbiError::new(
+                    StatusCode::InvalidArg,
+                    0,
+                    false,
+                    "bad_policy",
+                    format!("invalid policy_json: {e}"),
+                )
+            })?;
+            obj.insert("policy".into(), pol);
+        }
+        self.submit_json_op("/v1/fdm/verify", key, &Value::Object(obj))
     }
 
     pub fn lookup(&self, key: &str) -> Result<Vec<u8>, AbiError> {

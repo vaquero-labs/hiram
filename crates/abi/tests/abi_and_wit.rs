@@ -78,12 +78,32 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
     let root = repo_root();
     let wit = fs::read_to_string(root.join("wit/hiram.wit")).unwrap();
 
-    // Package declaration and balanced braces
-    assert!(wit.contains("package hiram:toolchain@1.0.0;"));
+    // Package declaration, SPDX license, and balanced braces
+    assert!(wit.contains("SPDX-License-Identifier: AGPL-3.0-only"));
+    assert!(wit.contains("package hiram:toolchain@1.1.0;"));
     let opens = wit.chars().filter(|&c| c == '{').count();
     let closes = wit.chars().filter(|&c| c == '}').count();
     assert_eq!(opens, closes, "unbalanced braces in wit/hiram.wit");
     assert!(opens >= 10);
+
+    // Ensure no WIT identifier contains a digit-leading hyphen segment (wit-parser strict rule)
+    for line in wit.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("package ") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or("");
+        for token in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            if token.len() > 1 && token.contains('-') {
+                for seg in token.split('-') {
+                    assert!(
+                        !seg.is_empty() && seg.as_bytes()[0].is_ascii_lowercase(),
+                        "invalid WIT identifier `{token}` (segment `{seg}` must start with lowercase letter)"
+                    );
+                }
+            }
+        }
+    }
 
     // Required interfaces, resources, and component world
     for required in [
@@ -134,9 +154,13 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         ("file.analyze", "file-analyze: func("),
         ("file.volume", "file-volume: func("),
         ("file.surface_area", "file-surface-area: func("),
+        ("file.mass", "file-mass: func("),
+        ("file.center_of_mass", "file-center-of-mass: func("),
         ("file.convert", "file-convert: func("),
         ("cam.verify", "cam-verify: func("),
+        ("cam.verify.v2", "cam-verify-v2: func("),
         ("fdm.slice", "fdm-slice: func("),
+        ("fdm.verify", "fdm-verify: func("),
         ("operations.lookup", "lookup: func("),
         ("operations.cancel", "cancel: func("),
         ("operations.receipt", "get-receipt: func("),
@@ -150,8 +174,10 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         assert!(wit.contains(wit_sig), "missing WIT method `{wit_sig}` for `{op_id}`");
     }
 
-    // Verify C99 header `sdk/c/hiram.h` exposes matching C ABI symbols for all core operations
+    // Verify C99 header `sdk/c/hiram.h` exposes matching C ABI v1.1 symbols for all core operations
     let header = fs::read_to_string(root.join("sdk/c/hiram.h")).unwrap();
+    assert!(header.contains("SPDX-License-Identifier: AGPL-3.0-only"));
+    assert!(header.contains("#define HIRAM_ABI_VERSION_MINOR 1u"));
     for sym in [
         "hiram_abi_version_major",
         "hiram_abi_version_minor",
@@ -165,9 +191,13 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         "hiram_submit_file_analyze",
         "hiram_submit_file_volume",
         "hiram_submit_file_surface_area",
+        "hiram_submit_file_mass",
+        "hiram_submit_file_center_of_mass",
         "hiram_submit_file_convert",
         "hiram_submit_cam_verify",
+        "hiram_submit_cam_verify_v2",
         "hiram_submit_fdm_slice",
+        "hiram_submit_fdm_verify",
         "hiram_lookup",
         "hiram_cancel",
         "hiram_read_receipt",
@@ -244,6 +274,10 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
         "hiram_client_new_uds",
         "hiram_client_release",
         "hiram_submit_file_volume",
+        "hiram_submit_file_mass",
+        "hiram_submit_file_center_of_mass",
+        "hiram_submit_fdm_verify",
+        "hiram_submit_cam_verify_v2",
         "hiram_lookup",
         "hiram_read_receipt",
         "hiram_read_role",
@@ -294,9 +328,17 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
         );
     }
 
-    // Inspect dynamic dependencies via `otool -L` (macOS) or `ldd` (Linux)
+    // Inspect dynamic dependencies & install_name / SONAME via `otool` (macOS) or `ldd`/`readelf` (Linux)
     #[cfg(target_os = "macos")]
     {
+        let otool_id = Command::new("otool").args(["-D"]).arg(&shared_lib).output().unwrap();
+        assert!(otool_id.status.success());
+        let id_out = String::from_utf8_lossy(&otool_id.stdout);
+        assert!(
+            id_out.contains("@rpath/libhiram_client.dylib"),
+            "expected relocatable @rpath install_name, got:\n{id_out}"
+        );
+
         let otool = Command::new("otool").args(["-L"]).arg(&shared_lib).output().unwrap();
         assert!(otool.status.success());
         let deps = String::from_utf8_lossy(&otool.stdout);
@@ -318,6 +360,13 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
                 "forbidden dynamic dependency `{forbidden}` linked into libhiram_client.so:\n{deps}"
             );
         }
+        let readelf = Command::new("readelf").args(["-d"]).arg(&shared_lib).output().unwrap();
+        assert!(readelf.status.success());
+        let dyn_out = String::from_utf8_lossy(&readelf.stdout);
+        assert!(
+            dyn_out.contains("libhiram_client.so"),
+            "expected SONAME libhiram_client.so, got:\n{dyn_out}"
+        );
     }
 }
 
@@ -368,6 +417,166 @@ fn make_abi_cam_mock(authority: &str) -> Arc<Mutex<MockWorkerState>> {
     )))
 }
 
+fn make_abi_cam_v2_mock(authority: &str) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "brepPackSha256": "2".repeat(64),
+        "occtFpSha256": "3".repeat(64)
+    });
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "analyze.v2",
+        pins,
+        |_key, manifest_bytes, _uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let step_sha = m["step"]["sha256"].as_str().unwrap();
+            let glb = make_minimal_glb();
+            let glb_sha = sha256_hex(&glb);
+            let mut stl = vec![0u8; 84 + 50];
+            stl[80..84].copy_from_slice(&1u32.to_le_bytes());
+            let stl_sha = sha256_hex(&stl);
+            let face_map = serde_json::to_vec(&json!({
+                "stepSha256": step_sha,
+                "glbSha256": glb_sha,
+                "stlSha256": stl_sha,
+                "epsChordMm": 0.005,
+                "faces": [{"id": 0, "solid": 0, "firstTriangle": 0, "triangles": 1}]
+            }))
+            .unwrap();
+            let report = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "analyze.v2",
+                "stepSha256": step_sha,
+                "sourceUnit": "inch",
+                "units": "mm",
+                "summary": {
+                    "volumeMm3": 10000.0,
+                    "areaMm2": 3000.0,
+                    "centroidMm": [5.0, 5.0, 5.0],
+                    "boundsMm": [0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+                    "prototypeCount": 1,
+                    "occurrenceCount": 1,
+                    "faceCount": 6,
+                    "edgeCount": 12,
+                    "allSolidsValid": true,
+                    "openShellCount": 0,
+                    "standaloneOpenShells": 0,
+                    "hasMirroredOccurrences": false
+                },
+                "occurrences": [],
+                "massProperties": {
+                    "schemaVersion": 1,
+                    "kind": "mass-properties.v1",
+                    "unitsMass": "g",
+                    "unitsLength": "mm",
+                    "volumeMm3": 10000.0,
+                    "surfaceAreaMm2": 3000.0,
+                    "geometricCentroidMm": [5.0, 5.0, 5.0],
+                    "massGrams": 27.0,
+                    "centerOfMassMm": [5.0, 5.0, 5.0],
+                    "densitySource": "al6061",
+                    "weightingMode": "uniform",
+                    "coincidentPolicy": "occurrence_sum",
+                    "solidClosed": true,
+                    "openShellCount": 0,
+                    "occurrences": [{
+                        "occurrenceId": 0,
+                        "volumeMm3": 10000.0,
+                        "densityGPerMm3": 0.0027,
+                        "massG": 27.0,
+                        "centerOfMassMm": [5.0, 5.0, 5.0]
+                    }]
+                },
+                "features": {"aag": {}, "bores": {}},
+                "pmi": {},
+                "glbSha256": glb_sha,
+                "faceMapSha256": sha256_hex(&face_map),
+                "stlSha256": stl_sha,
+                "stlChordMm": 0.005,
+                "requiresReview": true
+            }))
+            .unwrap();
+            BTreeMap::from([
+                ("report".into(), report),
+                ("glb".into(), glb),
+                ("face_map".into(), face_map),
+                ("stl".into(), stl),
+            ])
+        },
+    )))
+}
+
+fn make_abi_fdm_verify_mock(authority: &str) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "interpreterSha256": "2".repeat(64),
+        "rulesSha256": "3".repeat(64)
+    });
+    let pins_clone = pins.clone();
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "verify-fdm.v1",
+        pins,
+        move |_key, manifest_bytes, _uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let pol_sha = m["policy"]["sha256"].as_str().unwrap();
+            let g_sha = m["gcode"]["sha256"].as_str().unwrap();
+            let findings = serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "kind": "verify-fdm.findings.v1",
+                "dialect": "marlin",
+                "inputKind": "gcode",
+                "inputSha256": g_sha,
+                "gcodeSha256": g_sha,
+                "policySha256": pol_sha,
+                "pins": pins_clone,
+                "verdict": "pass",
+                "authorizesProduction": false,
+                "checks": {"modal_coverage": "pass"},
+                "findings": []
+            }))
+            .unwrap();
+            let report = serde_json::to_vec(&json!({
+                "v": 1,
+                "schemaVersion": 1,
+                "kind": "verify-fdm.v1",
+                "dialect": "marlin",
+                "inputKind": "gcode",
+                "inputSha256": g_sha,
+                "gcodeSha256": g_sha,
+                "policySha256": pol_sha,
+                "pins": pins_clone,
+                "verdict": "pass",
+                "authorizesProduction": false,
+                "checks": {"modal_coverage": "pass"},
+                "findings": [],
+                "commentZDisagreements": [],
+                "summary": {
+                    "linesParsed": 5,
+                    "depositingSegments": 1,
+                    "arcSegments": 0,
+                    "layerCount": 1,
+                    "layerHeightsMm": [0.2],
+                    "totalDepositedFilamentMm": 1.0,
+                    "totalCommandedVolumeMm3": 2.4,
+                    "peakVolumetricFlowMm3S": 4.0,
+                    "modeledFeedTimeSeconds": 1.0,
+                    "finalRetractionDebtMm": 0.0,
+                    "cellPitchMm": 0.1,
+                    "activeCells": 10,
+                    "positiveExcessMm3": 0.0,
+                    "negativeDeficitMm3": 0.0,
+                    "referenceVolumeMm3": null,
+                    "measuredTemperatureKnown": false,
+                    "physicalDepositionKnown": false
+                }
+            }))
+            .unwrap();
+            BTreeMap::from([("findings".into(), findings), ("report".into(), report)])
+        },
+    )))
+}
+
 #[test]
 fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
     let root = repo_root();
@@ -376,7 +585,11 @@ fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
     let dir = temp_dir("c99-e2e");
     let mock = Arc::new(MockTransport::default());
     let cam = make_abi_cam_mock("abi-cam-auth-1");
+    let cam_v2 = make_abi_cam_v2_mock("abi-cam-v2-auth-1");
+    let fdm_v = make_abi_fdm_verify_mock("abi-orca-verify-auth-1");
     mock.register("mock://cam", cam.clone());
+    mock.register("mock://cam-v2", cam_v2);
+    mock.register("mock://orca-verify", fdm_v);
 
     let token = "abi-secret-token-1234567890";
     let svc = Arc::new(GatewayService::new(
@@ -386,9 +599,13 @@ fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
             principals: vec![PrincipalPolicy {
                 name: "abi-user".into(),
                 token: token.into(),
-                allowed_profiles: ["cam"].into_iter().map(String::from).collect(),
+                allowed_profiles: ["cam", "cam-v2", "orca-verify"].into_iter().map(String::from).collect(),
             }],
-            profile_endpoints: BTreeMap::from([("cam".into(), "mock://cam".into())]),
+            profile_endpoints: BTreeMap::from([
+                ("cam".into(), "mock://cam".into()),
+                ("cam-v2".into(), "mock://cam-v2".into()),
+                ("orca-verify".into(), "mock://orca-verify".into()),
+            ]),
             recovery_endpoints: BTreeMap::new(),
         },
     ));
@@ -528,15 +745,21 @@ fn c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover() {
         {
             let m2 = Arc::new(MockTransport::default());
             m2.register("mock://cam", cam2);
+            m2.register("mock://cam-v2", make_abi_cam_v2_mock("abi-cam-v2-auth-2"));
+            m2.register("mock://orca-verify", make_abi_fdm_verify_mock("abi-orca-verify-auth-2"));
             m2
         },
         GatewayConfig {
             principals: vec![PrincipalPolicy {
                 name: "abi-user".into(),
                 token: token.into(),
-                allowed_profiles: ["cam"].into_iter().map(String::from).collect(),
+                allowed_profiles: ["cam", "cam-v2", "orca-verify"].into_iter().map(String::from).collect(),
             }],
-            profile_endpoints: BTreeMap::from([("cam".into(), "mock://cam".into())]),
+            profile_endpoints: BTreeMap::from([
+                ("cam".into(), "mock://cam".into()),
+                ("cam-v2".into(), "mock://cam-v2".into()),
+                ("orca-verify".into(), "mock://orca-verify".into()),
+            ]),
             recovery_endpoints: BTreeMap::new(),
         },
     ));

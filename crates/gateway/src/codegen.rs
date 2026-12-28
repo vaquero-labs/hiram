@@ -75,20 +75,20 @@ pub fn generate_all(root_dir: &Path) -> io::Result<GeneratedManifest> {
 }
 
 fn generate_rust_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
-    let cargo_toml = format!(
-        r#"# Generated deterministically by hiram-gateway::codegen. Do not edit manually.
+    let cargo_toml = r#"# SPDX-License-Identifier: AGPL-3.0-only
+# Generated deterministically by hiram-gateway::codegen. Do not edit manually.
 [package]
 name = "hiram-client"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 publish.workspace = true
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 "#
-    );
+    .to_string();
 
     let mut op_entries = String::new();
     for op in CATALOG {
@@ -99,7 +99,8 @@ serde_json.workspace = true
     }
 
     let types_rs = format!(
-        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+        r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 // API version: {API_VERSION}
 use serde::{{Deserialize, Serialize}};
 use serde_json::Value;
@@ -210,7 +211,8 @@ pub struct OperationEvent {{
 "#
     );
 
-    let transport_rs = r#"// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
+    let transport_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
 use crate::types::{ApiErrorDetail, OperationEvent};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -570,7 +572,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 "#
     .to_string();
 
-    let client_rs = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+    let client_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
 use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
 use serde_json::{Value, json};
@@ -608,8 +611,31 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn file_mass(&self, key: &str, step_bytes: &[u8], density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        })).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/mass", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_center_of_mass(&self, key: &str, step_bytes: &[u8], density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        })).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/center-of-mass", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn file_convert(&self, key: &str, target_format: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
-        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": "preview-v1"})).unwrap();
+        let policy = if target_format == "stl" { "certified-mesh-v1" } else { "preview-v1" };
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": policy})).unwrap();
         let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
@@ -630,9 +656,34 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn cam_verify_v2(&self, key: &str, program: &[u8], context: &[u8], options: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = options.and_then(Value::as_object).cloned().unwrap_or_default();
+        obj.insert("programBase64".into(), json!(base64_encode(program)));
+        obj.insert("contextBase64".into(), json!(base64_encode(context)));
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v2/cam/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn fdm_slice(&self, key: &str, project: &[u8], plate: u8, plan_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
         let body = serde_json::to_vec(&json!({"projectBase64": base64_encode(project), "plate": plate, "planSha256": plan_sha256})).unwrap();
         let resp = self.transport.send("POST", "/v1/fdm/slice", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn fdm_verify(&self, key: &str, gcode: Option<&[u8]>, package: Option<&[u8]>, policy: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = serde_json::Map::new();
+        if let Some(g) = gcode {
+            obj.insert("gcodeBase64".into(), json!(base64_encode(g)));
+        }
+        if let Some(p) = package {
+            obj.insert("packageBase64".into(), json!(base64_encode(p)));
+        }
+        if let Some(pol) = policy {
+            obj.insert("policy".into(), pol.clone());
+        }
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v1/fdm/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
@@ -728,7 +779,8 @@ fn decode_err(status: u16, e: serde_json::Error) -> ClientError {
 "#
     .to_string();
 
-    let lib_rs = r#"// Generated deterministically by hiram-gateway::codegen.
+    let lib_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen.
 #![forbid(unsafe_code)]
 
 pub mod client;
@@ -741,12 +793,73 @@ pub use types::*;
 "#
     .to_string();
 
-    let test_rs = r#"use hiram_client::{CATALOG_OPERATIONS, Client, parse_sse_events, sha256_hex, verify_bytes};
+    let test_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
+use hiram_client::{CATALOG_OPERATIONS, Client, parse_sse_events, sha256_hex, verify_bytes};
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener};
+use std::thread;
+
+fn spawn_mock_http(
+    responses: Vec<(u16, Vec<(&'static str, String)>, Vec<u8>)>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for (status, hdrs, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len: usize = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut discard = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut discard);
+            }
+            let mut head = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in hdrs {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
 
 #[test]
 fn sdk_metadata_and_byte_verification() {
-    assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "file.volume"));
-    assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "file.convert"));
+    for required in [
+        "file.volume",
+        "file.mass",
+        "file.center_of_mass",
+        "file.convert",
+        "cam.verify",
+        "cam.verify.v2",
+        "fdm.slice",
+        "fdm.verify",
+    ] {
+        assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == required), "missing {required}");
+    }
     assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "operations.events" && op.sse_only));
 
     let payload = b"{\"volumeMm3\":136445.10482466174}";
@@ -761,6 +874,98 @@ fn sdk_metadata_and_byte_verification() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].id, "3");
     assert_eq!(events[0].event, "snapshot");
+}
+
+#[test]
+fn sdk_negative_vectors_headers_descriptors_receipt_bad_density_and_fdm_unavailable() {
+    let artifact_bytes = b"{\"totalMassG\":27.0}".to_vec();
+    let good_receipt = serde_json::to_vec(&json!({
+        "artifacts": [{"role": "report", "sha256": sha256_hex(&artifact_bytes), "bytes": artifact_bytes.len()}]
+    })).unwrap();
+    let good_receipt_sha = sha256_hex(&good_receipt);
+
+    let bad_desc_receipt = serde_json::to_vec(&json!({
+        "artifacts": [{"role": "report", "sha256": sha256_hex(&artifact_bytes), "bytes": 0}]
+    })).unwrap();
+    let bad_desc_sha = sha256_hex(&bad_desc_receipt);
+
+    let altered_desc_receipt = serde_json::to_vec(&json!({
+        "artifacts": [{"role": "report", "sha256": "f".repeat(64), "bytes": artifact_bytes.len()}]
+    })).unwrap();
+    let altered_desc_sha = sha256_hex(&altered_desc_receipt);
+
+    let ok_op = serde_json::to_vec(&json!({
+        "key": "k1",
+        "operation": "file.mass",
+        "profile": "cam-v2",
+        "authority": "cam-v2-1",
+        "workerKey": "gw-1",
+        "manifestSha256": "a".repeat(64),
+        "status": "succeeded",
+        "revision": 3,
+        "execution": 1,
+        "receiptSha256": good_receipt_sha,
+        "pins": {},
+        "options": {},
+        "inputs": [],
+        "artifacts": [],
+        "links": {
+            "selfHref": "/v1/async/operations/k1",
+            "receiptHref": "/v1/async/operations/k1/receipt",
+            "cancelHref": "/v1/async/operations/k1/cancel",
+            "ackHref": "/v1/async/operations/k1/ack",
+            "eventsHref": "/v1/async/operations/k1/events",
+            "artifactHrefs": {}
+        }
+    })).unwrap();
+
+    let bad_density_body = serde_json::to_vec(&json!({
+        "error": {"code": "bad_density", "message": "nonpositive density", "retryable": false, "status": 400}
+    })).unwrap();
+    let fdm_unavail_body = serde_json::to_vec(&json!({
+        "error": {"code": "profile_unavailable", "message": "orca-verify offline", "retryable": true, "status": 503}
+    })).unwrap();
+
+    let (url, handle) = spawn_mock_http(vec![
+        // 1. Missing X-Hiram-Receipt-Sha256 header
+        (200, vec![], good_receipt.clone()),
+        // 2. Wrong expected receipt sha256
+        (200, vec![("X-Hiram-Receipt-Sha256", good_receipt_sha.clone())], good_receipt.clone()),
+        // 3. Incomplete artifact descriptor (bytes=0)
+        (200, vec![("X-Hiram-Receipt-Sha256", bad_desc_sha)], bad_desc_receipt),
+        // 4. Altered artifact descriptor digest mismatch (receipt + artifact)
+        (200, vec![("X-Hiram-Receipt-Sha256", altered_desc_sha)], altered_desc_receipt),
+        (200, vec![], artifact_bytes),
+        // 5. 400 bad_density on file_mass
+        (400, vec![], bad_density_body),
+        // 6. 503 profile_unavailable on fdm_verify
+        (503, vec![], fdm_unavail_body),
+        // 7. Positive file_mass + file_center_of_mass + cam_verify_v2 + file_convert(stl)
+        (200, vec![], ok_op.clone()),
+        (200, vec![], ok_op.clone()),
+        (200, vec![], ok_op.clone()),
+        (200, vec![], ok_op),
+    ]);
+
+    let client = Client::new(&url, "tok").unwrap();
+    assert_eq!(client.get_receipt("k1", None).unwrap_err().code, "digest_mismatch");
+    assert_eq!(client.get_receipt("k1", Some(&"0".repeat(64))).unwrap_err().code, "digest_mismatch");
+    assert_eq!(client.get_artifact("k1", "report").unwrap_err().code, "bad_receipt");
+    assert_eq!(client.get_artifact("k1", "report").unwrap_err().code, "digest_mismatch");
+
+    let bad_rho = json!({"mode": "uniform", "densityGPerMm3": -1.0, "source": "al"});
+    let err_rho = client.file_mass("m-bad", b"STEP", &bad_rho).unwrap_err();
+    assert_eq!((err_rho.status, err_rho.code.as_str(), err_rho.retryable), (400, "bad_density", false));
+
+    let err_fdm = client.fdm_verify("fdm-unavail", Some(b"G1 X1"), None, None).unwrap_err();
+    assert_eq!((err_fdm.status, err_fdm.code.as_str(), err_fdm.retryable), (503, "profile_unavailable", true));
+
+    let good_rho = json!({"mode": "uniform", "densityGPerMm3": 0.0027, "source": "al6061"});
+    assert_eq!(client.file_mass("m-ok", b"STEP", &good_rho).unwrap().status, "succeeded");
+    assert_eq!(client.file_center_of_mass("c-ok", b"STEP", &good_rho).unwrap().status, "succeeded");
+    assert_eq!(client.cam_verify_v2("v2-ok", b"G1 X1", b"{}", None).unwrap().status, "succeeded");
+    assert_eq!(client.file_convert("stl-ok", "stl", b"STEP").unwrap().status, "succeeded");
+    handle.join().unwrap();
 }
 
 #[test]
@@ -797,8 +1002,8 @@ fn live_gateway_replay() {
 }
 
 fn generate_python_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
-    let pyproject = format!(
-        r#"# Generated deterministically by hiram-gateway::codegen.
+    let pyproject = r#"# SPDX-License-Identifier: AGPL-3.0-only
+# Generated deterministically by hiram-gateway::codegen.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
@@ -807,10 +1012,11 @@ build-backend = "setuptools.build_meta"
 name = "hiram-sdk"
 version = "0.0.2b0"
 description = "Hiram Manufacturing Toolchain Python SDK (zero runtime dependencies)"
+license = "AGPL-3.0-only"
 requires-python = ">=3.9"
 dependencies = []
 "#
-    );
+    .to_string();
 
     let mut ops_py = String::new();
     for op in CATALOG {
@@ -824,7 +1030,8 @@ dependencies = []
     }
 
     let types_py = format!(
-        r#""""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
+        r#"# SPDX-License-Identifier: AGPL-3.0-only
+"""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -854,7 +1061,8 @@ class HiramApiError(Exception):
 "#
     );
 
-    let transport_py = r#""""Zero-dependency Python stdlib HTTP, SHA-256 verification, and SSE transport."""
+    let transport_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
+"""Zero-dependency Python stdlib HTTP, SHA-256 verification, and SSE transport."""
 import hashlib
 import json
 import urllib.error
@@ -958,7 +1166,8 @@ class HttpTransport:
 "#
     .to_string();
 
-    let client_py = r#""""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
+    let client_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
+"""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
 import base64
 import json
 from typing import Any, Dict, List, Optional, Tuple
@@ -1016,17 +1225,53 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def file_mass(
+        self, key: str, step_bytes: bytes, density_spec: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/mass",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def file_center_of_mass(
+        self, key: str, step_bytes: bytes, density_spec: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/center-of-mass",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def file_convert(
         self,
         key: str,
         target_format: str = "glb",
         step_bytes: Optional[bytes] = None,
         source_analysis_key: Optional[str] = None,
+        policy: Optional[str] = None,
     ) -> Dict[str, Any]:
+        resolved_policy = policy or ("certified-mesh-v1" if target_format == "stl" else "preview-v1")
         payload: Dict[str, Any] = {
             "sourceFormat": "step",
             "targetFormat": target_format,
-            "policy": "preview-v1",
+            "policy": resolved_policy,
         }
         if step_bytes is not None:
             payload["stepBase64"] = base64.b64encode(step_bytes).decode("ascii")
@@ -1061,6 +1306,24 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def cam_verify_v2(
+        self,
+        key: str,
+        program_bytes: bytes,
+        context_bytes: bytes,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = dict(options or {})
+        payload["programBase64"] = base64.b64encode(program_bytes).decode("ascii")
+        payload["contextBase64"] = base64.b64encode(context_bytes).decode("ascii")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v2/cam/verify",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def fdm_slice(
         self, key: str, project_bytes: bytes, plan_sha256: str, plate: int = 1
     ) -> Dict[str, Any]:
@@ -1072,6 +1335,40 @@ class HiramClient:
         _, _, raw = self._http.request(
             "POST",
             "/v1/fdm/slice",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def fdm_verify(
+        self,
+        key: str,
+        gcode_bytes: Optional[bytes] = None,
+        package_bytes: Optional[bytes] = None,
+        policy: Optional[Dict[str, Any]] = None,
+        dialect: Optional[str] = None,
+        slice_receipt_sha256: Optional[str] = None,
+        expected_gcode_sha256: Optional[str] = None,
+        expected_effective_settings_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if gcode_bytes is not None:
+            payload["gcodeBase64"] = base64.b64encode(gcode_bytes).decode("ascii")
+        if package_bytes is not None:
+            payload["packageBase64"] = base64.b64encode(package_bytes).decode("ascii")
+        if policy is not None:
+            payload["policy"] = policy
+        if dialect is not None:
+            payload["dialect"] = dialect
+        if slice_receipt_sha256 is not None:
+            payload["sliceReceiptSha256"] = slice_receipt_sha256
+        if expected_gcode_sha256 is not None:
+            payload["expectedGcodeSha256"] = expected_gcode_sha256
+        if expected_effective_settings_sha256 is not None:
+            payload["expectedEffectiveSettingsSha256"] = expected_effective_settings_sha256
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/fdm/verify",
             headers={"Content-Type": "application/json", "Idempotency-Key": key},
             body=json.dumps(payload).encode("utf-8"),
         )
@@ -1125,7 +1422,8 @@ class HiramClient:
 "#
     .to_string();
 
-    let init_py = r#""""Hiram Manufacturing Toolchain Python SDK."""
+    let init_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
+"""Hiram Manufacturing Toolchain Python SDK."""
 from .client import HiramClient
 from .transport import parse_sse_events, sha256_hex, verify_bytes
 from .types import (
@@ -1154,8 +1452,11 @@ __all__ = [
 "#
     .to_string();
 
-    let test_py = r#"import json
+    let test_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
+import http.server
+import json
 import os
+import threading
 import unittest
 
 from hiram_sdk import (
@@ -1171,9 +1472,18 @@ from hiram_sdk import (
 class HiramPythonSdkTest(unittest.TestCase):
     def test_catalog_and_byte_verification(self) -> None:
         ids = {op[0] for op in CATALOG_OPERATIONS}
-        self.assertIn("file.volume", ids)
-        self.assertIn("file.convert", ids)
-        self.assertIn("operations.events", ids)
+        for op_id in (
+            "file.volume",
+            "file.mass",
+            "file.center_of_mass",
+            "file.convert",
+            "cam.verify",
+            "cam.verify.v2",
+            "fdm.slice",
+            "fdm.verify",
+            "operations.events",
+        ):
+            self.assertIn(op_id, ids)
 
         raw = b'{"volumeMm3":136445.10482466174}'
         digest = sha256_hex(raw)
@@ -1186,6 +1496,97 @@ class HiramPythonSdkTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].id, "3")
         self.assertEqual(events[0].event, "snapshot")
+
+    def test_negative_and_wave2_vectors_offline(self) -> None:
+        artifact = b'{"totalMassG":27.0}'
+        good_receipt = json.dumps({
+            "artifacts": [{"role": "report", "sha256": sha256_hex(artifact), "bytes": len(artifact)}]
+        }).encode("utf-8")
+        good_sha = sha256_hex(good_receipt)
+        bad_desc_receipt = json.dumps({
+            "artifacts": [{"role": "report", "sha256": sha256_hex(artifact), "bytes": 0}]
+        }).encode("utf-8")
+        altered_desc_receipt = json.dumps({
+            "artifacts": [{"role": "report", "sha256": "f" * 64, "bytes": len(artifact)}]
+        }).encode("utf-8")
+
+        queue = [
+            (200, {}, good_receipt),  # missing receipt header
+            (200, {"X-Hiram-Receipt-Sha256": good_sha}, good_receipt),  # wrong expected receipt
+            (200, {"X-Hiram-Receipt-Sha256": sha256_hex(bad_desc_receipt)}, bad_desc_receipt),  # bytes=0
+            (200, {"X-Hiram-Receipt-Sha256": sha256_hex(altered_desc_receipt)}, altered_desc_receipt),
+            (200, {}, artifact),  # digest mismatch against altered descriptor
+            (400, {}, json.dumps({"error": {"code": "bad_density", "message": "nonpositive", "retryable": False, "status": 400}}).encode("utf-8")),
+            (503, {}, json.dumps({"error": {"code": "profile_unavailable", "message": "offline", "retryable": True, "status": 503}}).encode("utf-8")),
+            (200, {}, json.dumps({"key": "m1", "status": "succeeded"}).encode("utf-8")),
+            (200, {}, json.dumps({"key": "c1", "status": "succeeded"}).encode("utf-8")),
+            (200, {}, json.dumps({"key": "v2", "status": "succeeded"}).encode("utf-8")),
+            (200, {}, json.dumps({"key": "stl1", "status": "succeeded"}).encode("utf-8")),
+        ]
+        idx = [0]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                status, hdrs, body = queue[idx[0]]
+                idx[0] += 1
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._handle()
+
+            def do_POST(self) -> None:
+                self._handle()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = HiramClient(f"http://127.0.0.1:{port}", "tok")
+            with self.assertRaises(HiramApiError) as e1:
+                client.get_receipt("k1")
+            self.assertEqual(e1.exception.code, "digest_mismatch")
+
+            with self.assertRaises(HiramApiError) as e2:
+                client.get_receipt("k1", "0" * 64)
+            self.assertEqual(e2.exception.code, "digest_mismatch")
+
+            with self.assertRaises(HiramApiError) as e3:
+                client.get_artifact("k1", "report")
+            self.assertEqual(e3.exception.code, "bad_receipt")
+
+            with self.assertRaises(HiramApiError) as e4:
+                client.get_artifact("k1", "report")
+            self.assertEqual(e4.exception.code, "digest_mismatch")
+
+            with self.assertRaises(HiramApiError) as e5:
+                client.file_mass("m-bad", b"STEP", {"mode": "uniform", "densityGPerMm3": -1.0, "source": "al"})
+            self.assertEqual((e5.exception.status, e5.exception.code, e5.exception.retryable), (400, "bad_density", False))
+
+            with self.assertRaises(HiramApiError) as e6:
+                client.fdm_verify("f-unavail", gcode_bytes=b"G1 X1")
+            self.assertEqual((e6.exception.status, e6.exception.code, e6.exception.retryable), (503, "profile_unavailable", True))
+
+            good_rho = {"mode": "uniform", "densityGPerMm3": 0.0027, "source": "al6061"}
+            self.assertEqual(client.file_mass("m1", b"STEP", good_rho)["status"], "succeeded")
+            self.assertEqual(client.file_center_of_mass("c1", b"STEP", good_rho)["status"], "succeeded")
+            self.assertEqual(client.cam_verify_v2("v2", b"G1 X1", b"{}")["status"], "succeeded")
+            self.assertEqual(client.file_convert("stl1", target_format="stl", step_bytes=b"STEP")["status"], "succeeded")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_live_replay_if_configured(self) -> None:
         url = os.environ.get("HIRAM_TEST_API_URL")
@@ -1224,7 +1625,8 @@ if __name__ == "__main__":
 }
 
 fn generate_go_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
-    let go_mod = r#"// Generated deterministically by hiram-gateway::codegen.
+    let go_mod = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen.
 module github.com/vaquero-oss/hiram/sdk/go
 
 go 1.22
@@ -1240,7 +1642,8 @@ go 1.22
     }
 
     let types_go = format!(
-        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+        r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 package hiram
 
 import "encoding/json"
@@ -1324,7 +1727,8 @@ type OperationEvent struct {{
 "#
     );
 
-    let transport_go = r#"// Hand-checked stdlib HTTP, SHA-256 verification, and SSE transport for hiram-go.
+    let transport_go = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Hand-checked stdlib HTTP, SHA-256 verification, and SSE transport for hiram-go.
 package hiram
 
 import (
@@ -1475,7 +1879,8 @@ func (t *transport) do(method, path string, headers map[string]string, body []by
 "#
     .to_string();
 
-    let client_go = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+    let client_go = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 package hiram
 
 import (
@@ -1546,12 +1951,34 @@ func (c *Client) FileSurfaceArea(key string, step []byte) (*AsyncOperationRespon
 	})
 }
 
+func (c *Client) FileMass(key string, step []byte, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/mass", key, map[string]any{
+		"stepBase64":       base64.StdEncoding.EncodeToString(step),
+		"sourceFormat":     "step",
+		"densitySpec":      densitySpec,
+		"coincidentPolicy": "occurrence_sum",
+	})
+}
+
+func (c *Client) FileCenterOfMass(key string, step []byte, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/center-of-mass", key, map[string]any{
+		"stepBase64":       base64.StdEncoding.EncodeToString(step),
+		"sourceFormat":     "step",
+		"densitySpec":      densitySpec,
+		"coincidentPolicy": "occurrence_sum",
+	})
+}
+
 func (c *Client) FileConvert(key, targetFormat string, step []byte) (*AsyncOperationResponse, error) {
+	policy := "preview-v1"
+	if targetFormat == "stl" {
+		policy = "certified-mesh-v1"
+	}
 	return c.postOp("/v1/file/convert", key, map[string]any{
 		"sourceFormat": "step",
 		"targetFormat": targetFormat,
 		"stepBase64":   base64.StdEncoding.EncodeToString(step),
-		"policy":       "preview-v1",
+		"policy":       policy,
 	})
 }
 
@@ -1575,12 +2002,36 @@ func (c *Client) CamVerify(key string, program, context, reference []byte) (*Asy
 	return c.postOp("/v1/cam/verify", key, payload)
 }
 
+func (c *Client) CamVerifyV2(key string, program, context []byte, options map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	for k, v := range options {
+		payload[k] = v
+	}
+	payload["programBase64"] = base64.StdEncoding.EncodeToString(program)
+	payload["contextBase64"] = base64.StdEncoding.EncodeToString(context)
+	return c.postOp("/v2/cam/verify", key, payload)
+}
+
 func (c *Client) FdmSlice(key string, project []byte, plate int, planSHA256 string) (*AsyncOperationResponse, error) {
 	return c.postOp("/v1/fdm/slice", key, map[string]any{
 		"projectBase64": base64.StdEncoding.EncodeToString(project),
 		"plate":         plate,
 		"planSha256":    planSHA256,
 	})
+}
+
+func (c *Client) FdmVerify(key string, gcode, pkg []byte, policy map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	if len(gcode) > 0 {
+		payload["gcodeBase64"] = base64.StdEncoding.EncodeToString(gcode)
+	}
+	if len(pkg) > 0 {
+		payload["packageBase64"] = base64.StdEncoding.EncodeToString(pkg)
+	}
+	if policy != nil {
+		payload["policy"] = policy
+	}
+	return c.postOp("/v1/fdm/verify", key, payload)
 }
 
 func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {
@@ -1689,26 +2140,30 @@ func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error)
 "#
     .to_string();
 
-    let test_go = r#"package hiram
+    let test_go = r#"// SPDX-License-Identifier: AGPL-3.0-only
+package hiram
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
 func TestCatalogAndByteVerification(t *testing.T) {
-	foundVolume, foundEvents := false, false
+	found := map[string]bool{}
 	for _, op := range CatalogOperations {
-		if op.ID == "file.volume" {
-			foundVolume = true
-		}
-		if op.ID == "operations.events" && op.SSEOnly {
-			foundEvents = true
+		found[op.ID] = true
+		if op.ID == "operations.events" && !op.SSEOnly {
+			t.Fatal("operations.events must be SSEOnly")
 		}
 	}
-	if !foundVolume || !foundEvents {
-		t.Fatal("missing expected catalog operations")
+	for _, req := range []string{"file.volume", "file.mass", "file.center_of_mass", "file.convert", "cam.verify", "cam.verify.v2", "fdm.slice", "fdm.verify", "operations.events"} {
+		if !found[req] {
+			t.Fatalf("missing expected catalog operation %s", req)
+		}
 	}
 
 	raw := []byte(`{"volumeMm3":136445.10482466174}`)
@@ -1725,6 +2180,84 @@ func TestCatalogAndByteVerification(t *testing.T) {
 	events := ParseSSEEvents(":keepalive\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n")
 	if len(events) != 1 || events[0].ID != "3" || events[0].Event != "snapshot" {
 		t.Fatalf("unexpected SSE events: %+v", events)
+	}
+}
+
+func TestNegativeAndWave2VectorsOffline(t *testing.T) {
+	artifact := []byte(`{"totalMassG":27.0}`)
+	goodReceipt, _ := json.Marshal(map[string]any{
+		"artifacts": []map[string]any{{"role": "report", "sha256": SHA256Hex(artifact), "bytes": len(artifact)}},
+	})
+	goodSHA := SHA256Hex(goodReceipt)
+	badDescReceipt, _ := json.Marshal(map[string]any{
+		"artifacts": []map[string]any{{"role": "report", "sha256": SHA256Hex(artifact), "bytes": 0}},
+	})
+	alteredDescReceipt, _ := json.Marshal(map[string]any{
+		"artifacts": []map[string]any{{"role": "report", "sha256": strings.Repeat("f", 64), "bytes": len(artifact)}},
+	})
+
+	type step struct {
+		status int
+		hdr    string
+		body   []byte
+	}
+	steps := []step{
+		{200, "", goodReceipt},
+		{200, goodSHA, goodReceipt},
+		{200, SHA256Hex(badDescReceipt), badDescReceipt},
+		{200, SHA256Hex(alteredDescReceipt), alteredDescReceipt},
+		{200, "", artifact},
+		{400, "", []byte(`{"error":{"code":"bad_density","message":"nonpositive","retryable":false,"status":400}}`)},
+		{503, "", []byte(`{"error":{"code":"profile_unavailable","message":"offline","retryable":true,"status":503}}`)},
+		{200, "", []byte(`{"key":"m1","status":"succeeded"}`)},
+		{200, "", []byte(`{"key":"c1","status":"succeeded"}`)},
+		{200, "", []byte(`{"key":"v2","status":"succeeded"}`)},
+		{200, "", []byte(`{"key":"stl1","status":"succeeded"}`)},
+	}
+	idx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := steps[idx]
+		idx++
+		w.Header().Set("Content-Type", "application/json")
+		if st.hdr != "" {
+			w.Header().Set("X-Hiram-Receipt-Sha256", st.hdr)
+		}
+		w.WriteHeader(st.status)
+		_, _ = w.Write(st.body)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	if _, err := client.GetReceipt("k1", ""); err == nil || err.(*APIError).Code != "digest_mismatch" {
+		t.Fatalf("missing header must fail digest_mismatch, got %v", err)
+	}
+	if _, err := client.GetReceipt("k1", strings.Repeat("0", 64)); err == nil || err.(*APIError).Code != "digest_mismatch" {
+		t.Fatalf("wrong expected receipt must fail digest_mismatch, got %v", err)
+	}
+	if _, _, err := client.GetArtifact("k1", "report"); err == nil || err.(*APIError).Code != "bad_receipt" {
+		t.Fatalf("incomplete descriptor must fail bad_receipt, got %v", err)
+	}
+	if _, _, err := client.GetArtifact("k1", "report"); err == nil || err.(*APIError).Code != "digest_mismatch" {
+		t.Fatalf("altered descriptor must fail digest_mismatch, got %v", err)
+	}
+	if _, err := client.FileMass("m-bad", []byte("STEP"), map[string]any{"mode": "uniform", "densityGPerMm3": -1.0, "source": "al"}); err == nil || err.(*APIError).Status != 400 || err.(*APIError).Code != "bad_density" {
+		t.Fatalf("expected 400 bad_density, got %v", err)
+	}
+	if _, err := client.FdmVerify("f-unavail", []byte("G1 X1"), nil, nil); err == nil || err.(*APIError).Status != 503 || err.(*APIError).Code != "profile_unavailable" || !err.(*APIError).Retryable {
+		t.Fatalf("expected retryable 503 profile_unavailable, got %v", err)
+	}
+	goodRho := map[string]any{"mode": "uniform", "densityGPerMm3": 0.0027, "source": "al6061"}
+	if op, err := client.FileMass("m1", []byte("STEP"), goodRho); err != nil || op.Status != "succeeded" {
+		t.Fatalf("FileMass failed: %v %+v", err, op)
+	}
+	if op, err := client.FileCenterOfMass("c1", []byte("STEP"), goodRho); err != nil || op.Status != "succeeded" {
+		t.Fatalf("FileCenterOfMass failed: %v %+v", err, op)
+	}
+	if op, err := client.CamVerifyV2("v2", []byte("G1 X1"), []byte("{}"), nil); err != nil || op.Status != "succeeded" {
+		t.Fatalf("CamVerifyV2 failed: %v %+v", err, op)
+	}
+	if op, err := client.FileConvert("stl1", "stl", []byte("STEP")); err != nil || op.Status != "succeeded" {
+		t.Fatalf("FileConvert stl failed: %v %+v", err, op)
 	}
 }
 
@@ -1784,6 +2317,7 @@ fn generate_ts_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static
   "name": "@hiram/sdk",
   "version": "0.0.2-beta",
   "description": "Hiram Manufacturing Toolchain TypeScript SDK (zero runtime dependencies)",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -1819,7 +2353,8 @@ fn generate_ts_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static
     }
 
     let types_ts = format!(
-        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+        r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 export const API_VERSION = {API_VERSION:?} as const;
 export const OPENAPI_31_SHA256 = {o31_sha:?} as const;
 export const OPENAPI_32_SHA256 = {o32_sha:?} as const;
@@ -1897,7 +2432,8 @@ export interface OperationEvent {{
 "#
     );
 
-    let transport_ts = r#"// Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
+    let transport_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
 import { createHash } from "node:crypto";
 import type { OperationEvent } from "./types.ts";
 
@@ -2025,7 +2561,8 @@ export class HttpTransport {
 "#
     .to_string();
 
-    let client_ts = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+    let client_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
 import type {
   ArtifactDescriptor,
@@ -2091,15 +2628,43 @@ export class HiramClient {
     });
   }
 
+  fileMass(
+    key: string,
+    stepBytes: Uint8Array,
+    densitySpec: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/mass", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      densitySpec,
+      coincidentPolicy: "occurrence_sum",
+    });
+  }
+
+  fileCenterOfMass(
+    key: string,
+    stepBytes: Uint8Array,
+    densitySpec: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/center-of-mass", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      densitySpec,
+      coincidentPolicy: "occurrence_sum",
+    });
+  }
+
   fileConvert(
     key: string,
     targetFormat: string,
-    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string },
+    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string; policy?: string },
   ): Promise<AsyncOperationResponse> {
+    const policy =
+      options.policy ?? (targetFormat === "stl" ? "certified-mesh-v1" : "preview-v1");
     const payload: Record<string, unknown> = {
       sourceFormat: "step",
       targetFormat,
-      policy: "preview-v1",
+      policy,
     };
     if (options.stepBytes) payload["stepBase64"] = toBase64(options.stepBytes);
     if (options.sourceAnalysisKey) payload["sourceAnalysisKey"] = options.sourceAnalysisKey;
@@ -2120,6 +2685,20 @@ export class HiramClient {
     return this.postOp("/v1/cam/verify", key, payload);
   }
 
+  camVerifyV2(
+    key: string,
+    programBytes: Uint8Array,
+    contextBytes: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      ...(options ?? {}),
+      programBase64: toBase64(programBytes),
+      contextBase64: toBase64(contextBytes),
+    };
+    return this.postOp("/v2/cam/verify", key, payload);
+  }
+
   fdmSlice(
     key: string,
     projectBytes: Uint8Array,
@@ -2131,6 +2710,23 @@ export class HiramClient {
       plate,
       planSha256,
     });
+  }
+
+  fdmVerify(
+    key: string,
+    options: {
+      gcodeBytes?: Uint8Array;
+      packageBytes?: Uint8Array;
+      policy?: Record<string, unknown>;
+      dialect?: string;
+    },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {};
+    if (options.gcodeBytes) payload["gcodeBase64"] = toBase64(options.gcodeBytes);
+    if (options.packageBytes) payload["packageBase64"] = toBase64(options.packageBytes);
+    if (options.policy) payload["policy"] = options.policy;
+    if (options.dialect) payload["dialect"] = options.dialect;
+    return this.postOp("/v1/fdm/verify", key, payload);
   }
 
   async lookupOperation(key: string): Promise<AsyncOperationResponse> {
@@ -2190,7 +2786,8 @@ export class HiramClient {
 "#
     .to_string();
 
-    let index_ts = r#"// Generated deterministically by hiram-gateway::codegen.
+    let index_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
+// Generated deterministically by hiram-gateway::codegen.
 export { HiramClient } from "./client.ts";
 export { HiramApiError, parseSseEvents, sha256Hex, verifyBytes } from "./transport.ts";
 export {
@@ -2212,7 +2809,10 @@ export type {
 "#
     .to_string();
 
-    let test_mts = r#"import assert from "node:assert/strict";
+    let test_mts = r#"// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
   CATALOG_OPERATIONS,
@@ -2225,9 +2825,19 @@ import {
 
 test("catalog metadata and byte verification", () => {
   const ids = new Set(CATALOG_OPERATIONS.map((op) => op.id));
-  assert.ok(ids.has("file.volume"));
-  assert.ok(ids.has("file.convert"));
-  assert.ok(ids.has("operations.events"));
+  for (const required of [
+    "file.volume",
+    "file.mass",
+    "file.center_of_mass",
+    "file.convert",
+    "cam.verify",
+    "cam.verify.v2",
+    "fdm.slice",
+    "fdm.verify",
+    "operations.events",
+  ]) {
+    assert.ok(ids.has(required), `missing ${required}`);
+  }
 
   const raw = new TextEncoder().encode('{"volumeMm3":136445.10482466174}');
   const digest = sha256Hex(raw);
@@ -2244,6 +2854,88 @@ test("catalog metadata and byte verification", () => {
   assert.equal(events.length, 1);
   assert.equal(events[0].id, "3");
   assert.equal(events[0].event, "snapshot");
+});
+
+test("negative and wave 2 vectors offline", async () => {
+  const enc = new TextEncoder();
+  const artifact = enc.encode('{"totalMassG":27.0}');
+  const goodReceipt = enc.encode(
+    JSON.stringify({
+      artifacts: [{ role: "report", sha256: sha256Hex(artifact), bytes: artifact.byteLength }],
+    }),
+  );
+  const goodSha = sha256Hex(goodReceipt);
+  const badDescReceipt = enc.encode(
+    JSON.stringify({
+      artifacts: [{ role: "report", sha256: sha256Hex(artifact), bytes: 0 }],
+    }),
+  );
+  const alteredDescReceipt = enc.encode(
+    JSON.stringify({
+      artifacts: [{ role: "report", sha256: "f".repeat(64), bytes: artifact.byteLength }],
+    }),
+  );
+
+  const queue: Array<{ status: number; hdr?: string; body: Uint8Array }> = [
+    { status: 200, body: goodReceipt },
+    { status: 200, hdr: goodSha, body: goodReceipt },
+    { status: 200, hdr: sha256Hex(badDescReceipt), body: badDescReceipt },
+    { status: 200, hdr: sha256Hex(alteredDescReceipt), body: alteredDescReceipt },
+    { status: 200, body: artifact },
+    {
+      status: 400,
+      body: enc.encode(
+        JSON.stringify({ error: { code: "bad_density", message: "nonpositive", retryable: false, status: 400 } }),
+      ),
+    },
+    {
+      status: 503,
+      body: enc.encode(
+        JSON.stringify({ error: { code: "profile_unavailable", message: "offline", retryable: true, status: 503 } }),
+      ),
+    },
+    { status: 200, body: enc.encode(JSON.stringify({ key: "m1", status: "succeeded" })) },
+    { status: 200, body: enc.encode(JSON.stringify({ key: "c1", status: "succeeded" })) },
+    { status: 200, body: enc.encode(JSON.stringify({ key: "v2", status: "succeeded" })) },
+    { status: 200, body: enc.encode(JSON.stringify({ key: "stl1", status: "succeeded" })) },
+  ];
+  let idx = 0;
+  const server = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      const step = queue[idx++]!;
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (step.hdr) headers["X-Hiram-Receipt-Sha256"] = step.hdr;
+      res.writeHead(step.status, headers);
+      res.end(step.body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const client = new HiramClient(`http://127.0.0.1:${port}`, "tok");
+    await assert.rejects(client.getReceipt("k1"), { code: "digest_mismatch" });
+    await assert.rejects(client.getReceipt("k1", "0".repeat(64)), { code: "digest_mismatch" });
+    await assert.rejects(client.getArtifact("k1", "report"), { code: "bad_receipt" });
+    await assert.rejects(client.getArtifact("k1", "report"), { code: "digest_mismatch" });
+    await assert.rejects(
+      client.fileMass("m-bad", enc.encode("STEP"), { mode: "uniform", densityGPerMm3: -1.0, source: "al" }),
+      (err: unknown) =>
+        err instanceof HiramApiError && err.status === 400 && err.code === "bad_density" && !err.retryable,
+    );
+    await assert.rejects(
+      client.fdmVerify("f-unavail", { gcodeBytes: enc.encode("G1 X1") }),
+      (err: unknown) =>
+        err instanceof HiramApiError && err.status === 503 && err.code === "profile_unavailable" && err.retryable,
+    );
+    const goodRho = { mode: "uniform", densityGPerMm3: 0.0027, source: "al6061" };
+    assert.equal((await client.fileMass("m1", enc.encode("STEP"), goodRho)).status, "succeeded");
+    assert.equal((await client.fileCenterOfMass("c1", enc.encode("STEP"), goodRho)).status, "succeeded");
+    assert.equal((await client.camVerifyV2("v2", enc.encode("G1 X1"), enc.encode("{}"))).status, "succeeded");
+    assert.equal((await client.fileConvert("stl1", "stl", { stepBytes: enc.encode("STEP") })).status, "succeeded");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("live gateway replay if configured", async (t) => {

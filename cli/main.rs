@@ -9,16 +9,17 @@ use std::{
 
 const HELP: &str = "Hiram · local manufacturing toolchain
 
-  hiram serve [options]   Start authenticated loopback REST API over local workers
-  hiram api <M> <PATH>    Send authenticated API discovery or raw requests
-  hiram file <command>    Analyze, measure, or convert approved CAD files
-  hiram fdm <command>     Slice approved 3MF plates via the unified API
-  hiram mcp serve         Run scoped stdio JSON-RPC MCP tool server
-  hiram orca <command>    Direct Orca worker (demo, slice, doctor, serve)
-  hiram cam <command>     Direct CAM worker (demo, doctor, serve, verify)
-  hiram cam verify <cmd>  Verify NC programs (worker serve/doctor or API --program)
-  hiram perf              Show verified benchmark results
-  hiram notices           Show license and dependency notices
+  hiram serve [options]       Start authenticated loopback REST API over local workers
+  hiram api <M> <PATH>        Send authenticated API discovery or raw requests
+  hiram file <command>        Analyze, measure (volume/area/mass/center-of-mass), or convert CAD files
+  hiram fdm <command>         Slice 3MF plates or independently verify FDM G-code/packages via API
+  hiram mcp serve             Run scoped stdio JSON-RPC MCP tool server
+  hiram orca <command>        Direct Orca worker (demo, slice, doctor, serve, verify)
+  hiram cam <command>         Direct CAM worker (demo, doctor, serve, analyze-v2, verify, verify-v2)
+  hiram cam verify <cmd>      Verify NC v1 programs (worker serve/doctor or API --program)
+  hiram cam verify-v2 <cmd>   Verify NC v2 programs (worker serve/doctor or API --program)
+  hiram perf                  Show verified benchmark results
+  hiram notices               Show license and dependency notices
 
 Use hiram <subcommand> --help for command options.";
 
@@ -114,13 +115,16 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
 
-    // Route `hiram cam verify --program ... --context ...` to the unified API client,
-    // while strictly preserving `hiram cam verify serve` and `hiram cam verify doctor`.
-    if name == "cam"
-        && argv.first().map(String::as_str) == Some("verify")
-        && argv.iter().any(|a| a == "--program")
-    {
-        return hiram_gateway::cli::cam_verify_api_entry(&argv[1..]);
+    // Route `hiram cam verify --program ...` and `hiram cam verify-v2 --program ...`
+    // to the unified API client, while strictly forwarding `hiram cam analyze-v2 ...`,
+    // `hiram cam verify {serve|doctor}`, `hiram cam verify-v2 {serve|doctor}`, and
+    // `hiram orca verify {serve|doctor}` directly to their isolated worker binaries.
+    if name == "cam" && argv.iter().any(|a| a == "--program") {
+        match argv.first().map(String::as_str) {
+            Some("verify") => return hiram_gateway::cli::cam_verify_api_entry(&argv[1..]),
+            Some("verify-v2") => return hiram_gateway::cli::cam_verify_v2_api_entry(&argv[1..]),
+            _ => {}
+        }
     }
 
     // Explicit source overrides preserve checkout pinning. By default run the

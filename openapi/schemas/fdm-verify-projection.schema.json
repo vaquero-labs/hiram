@@ -1,0 +1,96 @@
+{
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/fdm-verify-projection.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "authorizesProduction": {
+      "const": false,
+      "type": "boolean"
+    },
+    "checks": {
+      "type": "object"
+    },
+    "dialect": {
+      "enum": [
+        "marlin",
+        "klipper"
+      ],
+      "type": "string"
+    },
+    "findingsCount": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "findingsRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "gcodeSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "inputKind": {
+      "enum": [
+        "gcode",
+        "package"
+      ],
+      "type": "string"
+    },
+    "inputSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "kind": {
+      "const": "fdm_verify",
+      "type": "string"
+    },
+    "measuredTemperatureKnown": {
+      "const": false,
+      "type": "boolean"
+    },
+    "peakVolumetricFlowMm3S": {
+      "type": "number"
+    },
+    "physicalDepositionKnown": {
+      "const": false,
+      "type": "boolean"
+    },
+    "receiptSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "reportRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail",
+        "unknown"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "verdict",
+    "dialect",
+    "inputKind",
+    "inputSha256",
+    "gcodeSha256",
+    "checks",
+    "findingsCount",
+    "peakVolumetricFlowMm3S",
+    "measuredTemperatureKnown",
+    "physicalDepositionKnown",
+    "authorizesProduction",
+    "findingsRoleSha256",
+    "reportRoleSha256",
+    "receiptSha256"
+  ],
+  "title": "FdmVerifyProjection",
+  "type": "object"
+}

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
 use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
@@ -36,8 +37,31 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn file_mass(&self, key: &str, step_bytes: &[u8], density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        })).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/mass", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_center_of_mass(&self, key: &str, step_bytes: &[u8], density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({
+            "stepBase64": base64_encode(step_bytes),
+            "sourceFormat": "step",
+            "densitySpec": density_spec,
+            "coincidentPolicy": "occurrence_sum"
+        })).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/center-of-mass", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn file_convert(&self, key: &str, target_format: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
-        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": "preview-v1"})).unwrap();
+        let policy = if target_format == "stl" { "certified-mesh-v1" } else { "preview-v1" };
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": policy})).unwrap();
         let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
@@ -58,9 +82,34 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn cam_verify_v2(&self, key: &str, program: &[u8], context: &[u8], options: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = options.and_then(Value::as_object).cloned().unwrap_or_default();
+        obj.insert("programBase64".into(), json!(base64_encode(program)));
+        obj.insert("contextBase64".into(), json!(base64_encode(context)));
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v2/cam/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn fdm_slice(&self, key: &str, project: &[u8], plate: u8, plan_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
         let body = serde_json::to_vec(&json!({"projectBase64": base64_encode(project), "plate": plate, "planSha256": plan_sha256})).unwrap();
         let resp = self.transport.send("POST", "/v1/fdm/slice", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn fdm_verify(&self, key: &str, gcode: Option<&[u8]>, package: Option<&[u8]>, policy: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = serde_json::Map::new();
+        if let Some(g) = gcode {
+            obj.insert("gcodeBase64".into(), json!(base64_encode(g)));
+        }
+        if let Some(p) = package {
+            obj.insert("packageBase64".into(), json!(base64_encode(p)));
+        }
+        if let Some(pol) = policy {
+            obj.insert("policy".into(), pol.clone());
+        }
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v1/fdm/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 

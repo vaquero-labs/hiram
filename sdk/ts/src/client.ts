@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
 import type {
@@ -64,15 +65,43 @@ export class HiramClient {
     });
   }
 
+  fileMass(
+    key: string,
+    stepBytes: Uint8Array,
+    densitySpec: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/mass", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      densitySpec,
+      coincidentPolicy: "occurrence_sum",
+    });
+  }
+
+  fileCenterOfMass(
+    key: string,
+    stepBytes: Uint8Array,
+    densitySpec: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/center-of-mass", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      densitySpec,
+      coincidentPolicy: "occurrence_sum",
+    });
+  }
+
   fileConvert(
     key: string,
     targetFormat: string,
-    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string },
+    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string; policy?: string },
   ): Promise<AsyncOperationResponse> {
+    const policy =
+      options.policy ?? (targetFormat === "stl" ? "certified-mesh-v1" : "preview-v1");
     const payload: Record<string, unknown> = {
       sourceFormat: "step",
       targetFormat,
-      policy: "preview-v1",
+      policy,
     };
     if (options.stepBytes) payload["stepBase64"] = toBase64(options.stepBytes);
     if (options.sourceAnalysisKey) payload["sourceAnalysisKey"] = options.sourceAnalysisKey;
@@ -93,6 +122,20 @@ export class HiramClient {
     return this.postOp("/v1/cam/verify", key, payload);
   }
 
+  camVerifyV2(
+    key: string,
+    programBytes: Uint8Array,
+    contextBytes: Uint8Array,
+    options?: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      ...(options ?? {}),
+      programBase64: toBase64(programBytes),
+      contextBase64: toBase64(contextBytes),
+    };
+    return this.postOp("/v2/cam/verify", key, payload);
+  }
+
   fdmSlice(
     key: string,
     projectBytes: Uint8Array,
@@ -104,6 +147,23 @@ export class HiramClient {
       plate,
       planSha256,
     });
+  }
+
+  fdmVerify(
+    key: string,
+    options: {
+      gcodeBytes?: Uint8Array;
+      packageBytes?: Uint8Array;
+      policy?: Record<string, unknown>;
+      dialect?: string;
+    },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {};
+    if (options.gcodeBytes) payload["gcodeBase64"] = toBase64(options.gcodeBytes);
+    if (options.packageBytes) payload["packageBase64"] = toBase64(options.packageBytes);
+    if (options.policy) payload["policy"] = options.policy;
+    if (options.dialect) payload["dialect"] = options.dialect;
+    return this.postOp("/v1/fdm/verify", key, payload);
   }
 
   async lookupOperation(key: string): Promise<AsyncOperationResponse> {

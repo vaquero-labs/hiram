@@ -20,6 +20,9 @@
     "coordinateConvention": {
       "type": "string"
     },
+    "epsChordMm": {
+      "type": "number"
+    },
     "faceMapBytes": {
       "minimum": 1,
       "type": "integer"
@@ -47,6 +50,9 @@
       },
       "type": "array"
     },
+    "policy": {
+      "type": "string"
+    },
     "receiptSha256": {
       "$ref": "#/$defs/Sha256Hex"
     },
@@ -57,6 +63,13 @@
       "type": "string"
     },
     "sourceSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "stlBytes": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "stlSha256": {
       "$ref": "#/$defs/Sha256Hex"
     },
     "targetFormat": {

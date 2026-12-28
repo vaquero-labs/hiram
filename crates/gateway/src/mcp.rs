@@ -139,9 +139,12 @@ impl McpServer {
                 "file.analyze" if op.ready => Some("hiram_file_analyze"),
                 "file.volume" if op.ready => Some("hiram_file_volume"),
                 "file.surface_area" if op.ready => Some("hiram_file_surface_area"),
+                "file.mass" if op.ready => Some("hiram_file_mass"),
+                "file.center_of_mass" if op.ready => Some("hiram_file_center_of_mass"),
                 "file.convert" if op.ready => Some("hiram_file_convert"),
                 "cam.verify" if op.ready => Some("hiram_cam_verify"),
                 "fdm.slice" if op.ready => Some("hiram_fdm_slice"),
+                "fdm.verify" if op.ready => Some("hiram_fdm_verify"),
                 "operations.lookup" => Some("hiram_operation_lookup"),
                 "operations.receipt" => Some("hiram_operation_receipt"),
                 "operations.cancel" => Some("hiram_operation_cancel"),
@@ -208,15 +211,48 @@ impl McpServer {
                 }),
             ),
             (
+                "hiram_file_mass",
+                "Compute density-weighted mass (g) for a closed STEP solid via analyze.v2. Fails closed on missing/nonpositive density or open shells.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key", "densitySpec"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "handle": { "type": "string", "description": "Relative file handle within allow-root" },
+                        "stepBase64": { "type": "string" },
+                        "densitySpec": { "type": "object" },
+                        "wait": { "type": "boolean", "default": true }
+                    }
+                }),
+            ),
+            (
+                "hiram_file_center_of_mass",
+                "Compute density-weighted center of mass (mm) for a closed STEP solid via analyze.v2 with explicit frame and weighting.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key", "densitySpec"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "handle": { "type": "string", "description": "Relative file handle within allow-root" },
+                        "stepBase64": { "type": "string" },
+                        "densitySpec": { "type": "object" },
+                        "wait": { "type": "boolean", "default": true }
+                    }
+                }),
+            ),
+            (
                 "hiram_file_convert",
-                "Export an approved STEP model to a traceable GLB preview (or reuse an existing analysis key). Never writes arbitrary paths.",
+                "Export a STEP model to a traceable GLB preview or certified binary STL (or reuse an existing analysis key). Never writes arbitrary paths.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["key", "targetFormat"],
                     "properties": {
                         "key": { "type": "string" },
-                        "targetFormat": { "type": "string", "enum": ["glb"] },
+                        "targetFormat": { "type": "string", "enum": ["glb", "stl"] },
+                        "policy": { "type": "string", "enum": ["preview-v1", "certified-mesh-v1"] },
                         "handle": { "type": "string" },
                         "stepBase64": { "type": "string" },
                         "sourceAnalysisKey": { "type": "string" },
@@ -256,6 +292,30 @@ impl McpServer {
                         "projectBase64": { "type": "string" },
                         "plate": { "type": "integer", "const": 1 },
                         "planSha256": { "type": "string" },
+                        "wait": { "type": "boolean", "default": true }
+                    }
+                }),
+            ),
+            (
+                "hiram_fdm_verify",
+                "Independently verify FDM G-code or a .gcode.3mf package without trusting slicer statistics. Never authorizes unattended production.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "gcodeHandle": { "type": "string" },
+                        "gcodeBase64": { "type": "string" },
+                        "packageHandle": { "type": "string" },
+                        "packageBase64": { "type": "string" },
+                        "referenceHandle": { "type": "string" },
+                        "referenceBase64": { "type": "string" },
+                        "policy": { "type": "object" },
+                        "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                        "sliceReceiptSha256": { "type": "string" },
+                        "expectedGcodeSha256": { "type": "string" },
+                        "expectedEffectiveSettingsSha256": { "type": "string" },
                         "wait": { "type": "boolean", "default": true }
                     }
                 }),
@@ -457,15 +517,29 @@ impl McpServer {
                 let bytes = self.resolve_bytes(args, "handle", "stepBase64", hiram_wire::CAM_MAX_INPUT)?;
                 finish(self.client.file_surface_area(key, &bytes)?)
             }
+            "hiram_file_mass" => {
+                let key = args["key"].as_str().ok_or("missing `key`")?;
+                let density_spec = args.get("densitySpec").ok_or("missing `densitySpec`")?;
+                let bytes = self.resolve_bytes(args, "handle", "stepBase64", hiram_wire::CAM_MAX_INPUT)?;
+                finish(self.client.file_mass(key, &bytes, density_spec)?)
+            }
+            "hiram_file_center_of_mass" => {
+                let key = args["key"].as_str().ok_or("missing `key`")?;
+                let density_spec = args.get("densitySpec").ok_or("missing `densitySpec`")?;
+                let bytes = self.resolve_bytes(args, "handle", "stepBase64", hiram_wire::CAM_MAX_INPUT)?;
+                finish(self.client.file_center_of_mass(key, &bytes, density_spec)?)
+            }
             "hiram_file_convert" => {
                 let key = args["key"].as_str().ok_or("missing `key`")?;
                 let target = args["targetFormat"].as_str().unwrap_or("glb");
+                let default_policy = if target == "stl" { "certified-mesh-v1" } else { "preview-v1" };
+                let policy = args.get("policy").and_then(Value::as_str).unwrap_or(default_policy);
                 if let Some(src_key) = args.get("sourceAnalysisKey").and_then(Value::as_str) {
-                    finish(self.client.file_convert(key, target, None, Some(src_key))?)
+                    finish(self.client.file_convert_with_policy(key, target, policy, None, Some(src_key))?)
                 } else {
                     let bytes =
                         self.resolve_bytes(args, "handle", "stepBase64", hiram_wire::CAM_MAX_INPUT)?;
-                    finish(self.client.file_convert(key, target, Some(&bytes), None)?)
+                    finish(self.client.file_convert_with_policy(key, target, policy, Some(&bytes), None)?)
                 }
             }
             "hiram_cam_verify" => {
@@ -507,6 +581,61 @@ impl McpServer {
                     hiram_wire::SLICE_MAX_INPUT,
                 )?;
                 finish(self.client.fdm_slice(key, &bytes, plate, plan)?)
+            }
+            "hiram_fdm_verify" => {
+                let key = args["key"].as_str().ok_or("missing `key`")?;
+                let has_gcode = args.get("gcodeHandle").is_some() || args.get("gcodeBase64").is_some();
+                let has_pkg = args.get("packageHandle").is_some() || args.get("packageBase64").is_some();
+                let gcode = if has_gcode {
+                    Some(self.resolve_bytes(
+                        args,
+                        "gcodeHandle",
+                        "gcodeBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let package = if has_pkg {
+                    Some(self.resolve_bytes(
+                        args,
+                        "packageHandle",
+                        "packageBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let reference = if args.get("referenceHandle").is_some()
+                    || args.get("referenceBase64").is_some()
+                {
+                    Some(self.resolve_bytes(
+                        args,
+                        "referenceHandle",
+                        "referenceBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let policy = args.get("policy");
+                let dialect = args.get("dialect").and_then(Value::as_str);
+                let slice_rcpt = args.get("sliceReceiptSha256").and_then(Value::as_str);
+                let exp_gcode = args.get("expectedGcodeSha256").and_then(Value::as_str);
+                let exp_settings = args
+                    .get("expectedEffectiveSettingsSha256")
+                    .and_then(Value::as_str);
+                finish(self.client.fdm_verify(
+                    key,
+                    gcode.as_deref(),
+                    package.as_deref(),
+                    reference.as_deref(),
+                    policy,
+                    dialect,
+                    slice_rcpt,
+                    exp_gcode,
+                    exp_settings,
+                )?)
             }
             "hiram_operation_lookup" => {
                 let key = args["key"].as_str().ok_or("missing `key`")?;

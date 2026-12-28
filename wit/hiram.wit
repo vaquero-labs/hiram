@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Hiram WASI 0.2 Component Model WIT Interface (`FR-API-4`, `G13`).
 //
 // Defines process-isolated manufacturing operation resources, immutable receipt
@@ -9,7 +10,7 @@
 //   resource releases ONLY local handle state. It MUST NEVER cancel or acknowledge
 //   a durable operation on the server or worker authority.
 
-package hiram:toolchain@1.0.0;
+package hiram:toolchain@1.1.0;
 
 interface types {
     /// Lowercase 64-character hexadecimal SHA-256 digest.
@@ -21,6 +22,14 @@ interface types {
     /// Canonical error vocabulary aligned 1-to-1 with `hiram_wire::CATALOG`.
     enum error-code {
         bad-request,
+        bad-density,
+        bad-policy,
+        invalid-geometry,
+        preview-only-model,
+        stale-geometry,
+        open-mesh-gap,
+        invalid-mesh,
+        invalid-archive,
         unauthorized,
         forbidden,
         not-found,
@@ -155,6 +164,44 @@ interface types {
         labels: labels,
     }
 
+    record occurrence-density {
+        occurrence-id: u32,
+        density-g-per-mm3: f64,
+    }
+
+    record uniform-density {
+        density-g-per-mm3: f64,
+        source: string,
+    }
+
+    record per-occurrence-density {
+        occurrences: list<occurrence-density>,
+        source: string,
+    }
+
+    variant density-spec {
+        uniform(uniform-density),
+        per-occurrence(per-occurrence-density),
+    }
+
+    record file-mass-request {
+        key: identifier,
+        step-bytes: list<u8>,
+        source-format: string,
+        density-spec: density-spec,
+        coincident-policy: string,
+        labels: labels,
+    }
+
+    record file-center-of-mass-request {
+        key: identifier,
+        step-bytes: list<u8>,
+        source-format: string,
+        density-spec: density-spec,
+        coincident-policy: string,
+        labels: labels,
+    }
+
     record file-convert-request {
         key: identifier,
         source-format: string,
@@ -173,11 +220,38 @@ interface types {
         labels: labels,
     }
 
+    record cam-verify-v2-request {
+        key: identifier,
+        program-bytes: list<u8>,
+        context-bytes: list<u8>,
+        controller-dialect: option<string>,
+        controller-policy-json: option<string>,
+        mesh-bytes: option<list<u8>>,
+        face-map-bytes: option<list<u8>>,
+        model-reference-json: option<string>,
+        dexel-pitch-mm: option<f64>,
+        reference-bytes: option<list<u8>>,
+        labels: labels,
+    }
+
     record fdm-slice-request {
         key: identifier,
         project-bytes: list<u8>,
         plate: u8,
         plan-sha256: sha256-hex,
+        labels: labels,
+    }
+
+    record fdm-verify-request {
+        key: identifier,
+        gcode-bytes: option<list<u8>>,
+        package-bytes: option<list<u8>>,
+        reference-bytes: option<list<u8>>,
+        policy-json: option<string>,
+        dialect: option<string>,
+        slice-receipt-sha256: option<sha256-hex>,
+        expected-gcode-sha256: option<sha256-hex>,
+        expected-effective-settings-sha256: option<sha256-hex>,
         labels: labels,
     }
 
@@ -236,10 +310,14 @@ interface jobs {
         api-error,
         artifact-descriptor,
         cam-verify-request,
+        cam-verify-v2-request,
         capabilities,
         fdm-slice-request,
+        fdm-verify-request,
         file-analyze-request,
+        file-center-of-mass-request,
         file-convert-request,
+        file-mass-request,
         file-measure-request,
         identifier,
         operation-snapshot,
@@ -298,14 +376,26 @@ interface jobs {
         /// `file.surface_area` (`POST /v1/file/surface-area`)
         file-surface-area: func(req: file-measure-request) -> result<operation, api-error>;
 
+        /// `file.mass` (`POST /v1/file/mass`)
+        file-mass: func(req: file-mass-request) -> result<operation, api-error>;
+
+        /// `file.center_of_mass` (`POST /v1/file/center-of-mass`)
+        file-center-of-mass: func(req: file-center-of-mass-request) -> result<operation, api-error>;
+
         /// `file.convert` (`POST /v1/file/convert`)
         file-convert: func(req: file-convert-request) -> result<operation, api-error>;
 
         /// `cam.verify` (`POST /v1/cam/verify`)
         cam-verify: func(req: cam-verify-request) -> result<operation, api-error>;
 
+        /// `cam.verify.v2` (`POST /v2/cam/verify`)
+        cam-verify-v2: func(req: cam-verify-v2-request) -> result<operation, api-error>;
+
         /// `fdm.slice` (`POST /v1/fdm/slice`)
         fdm-slice: func(req: fdm-slice-request) -> result<operation, api-error>;
+
+        /// `fdm.verify` (`POST /v1/fdm/verify`)
+        fdm-verify: func(req: fdm-verify-request) -> result<operation, api-error>;
 
         /// Re-attach to an existing caller-scoped durable binding by external key.
         open-operation: func(key: identifier) -> result<operation, api-error>;
