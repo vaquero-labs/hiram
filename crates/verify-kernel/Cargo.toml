@@ -1,0 +1,11 @@
+[workspace] # removed at M2C merge
+
+[package]
+name = "hiram-verify-kernel"
+version = "0.0.2-beta"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Pure-Rust, zero-OS, zero-FFI bounded verification kernel for Hiram (wasm32-clean, G8)"
+
+[dependencies]
