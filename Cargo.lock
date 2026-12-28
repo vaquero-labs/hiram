@@ -66,6 +66,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiram-gpu-exec"
+version = "0.0.2-beta"
+
+[[package]]
 name = "hiram-orca"
 version = "0.0.2-beta"
 dependencies = [

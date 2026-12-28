@@ -1,26 +1,17 @@
 //! Integration & adversarial `G9` verification tests for `workers/cam/src/verifier/{gpu_proof.rs,canonical.rs}`
 //! and supervised headless `hiram-gpu-exec`.
-//!
-//! Loads `canonical.rs` and `gpu_proof.rs` via `#[path = ...]` inside an explicit mirror of
-//! `hiram_cam_contract::verifier` so `workers/cam/src/verifier.rs` remains untouched until `M2B`
-//! merge while compiling identically both before and after `M2B`.
 
-pub use hiram_cam_contract::{
-    BoundsMm, ContextTool, VerifyCheckResult, VerifyContext, VerifyVerdict,
+use hiram_cam_contract::{BoundsMm, VerifyContext, VerifyVerdict};
+use hiram_cam_contract::verifier::canonical::{
+    CanonicalInputs, VerifyCanonicalV2, canonical_f64, validate_no_non_canonical_keys,
 };
-
-#[path = "."]
-mod verifier_harness {
-    pub use hiram_cam_contract::verifier::{arc_machine_axis_bounds, dialect, model};
-
-    #[path = "../src/verifier/canonical.rs"]
-    pub mod canonical;
-
-    #[path = "../src/verifier/gpu_proof.rs"]
-    pub mod gpu_proof;
-}
-
 use hiram_cam_contract::verifier::dialect::{ControllerPolicy, verify_cvm_with_model};
+use hiram_cam_contract::verifier::gpu_proof::{
+    CausalStockVerdict, GpuExecMode, GpuFallbackPolicy, GpuFaultSpec, GpuProofAccelerator,
+    MAX_VRAM_BUDGET_BYTES, PackedStockCell, SegmentBvh, SubprocessGpuConfig,
+    coalesce_collinear_queries, encode_z_hi_10nm, encode_z_lo_10nm, pack_stock_cell, plan_z_bands,
+    schedule_adaptive_tiles, verify_causal_stock_cut, verify_cvm_with_gpu_proof,
+};
 use hiram_cam_contract::verifier::model::{
     BroadPhaseAccelerator, BroadPhaseDecision, BroadPhaseOpQuery, DexelStock, ModelReference,
     SurfaceFidelity, VerifiedMesh, recheck_mesh_witness,
@@ -29,15 +20,6 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use verifier_harness::canonical::{
-    CanonicalInputs, VerifyCanonicalV2, canonical_f64, validate_no_non_canonical_keys,
-};
-use verifier_harness::gpu_proof::{
-    CausalStockVerdict, GpuExecMode, GpuFallbackPolicy, GpuFaultSpec, GpuProofAccelerator,
-    MAX_VRAM_BUDGET_BYTES, PackedStockCell, SegmentBvh, SubprocessGpuConfig,
-    coalesce_collinear_queries, encode_z_hi_10nm, encode_z_lo_10nm, pack_stock_cell, plan_z_bands,
-    schedule_adaptive_tiles, verify_causal_stock_cut, verify_cvm_with_gpu_proof,
-};
 
 const IDENTITY_4X4: [f64; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -48,8 +30,8 @@ fn ensure_gpu_exec_binary() -> PathBuf {
     BIN.get_or_init(|| {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let candidates = [
-            repo_root.join("crates/gpu-exec/target/debug/hiram-gpu-exec"),
             repo_root.join("target/debug/hiram-gpu-exec"),
+            repo_root.join("crates/gpu-exec/target/debug/hiram-gpu-exec"),
         ];
         for c in &candidates {
             if c.is_file() {

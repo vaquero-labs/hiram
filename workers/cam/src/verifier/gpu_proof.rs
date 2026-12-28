@@ -32,6 +32,7 @@ use super::model::{
     verify_op_separating_plane,
 };
 use crate::{BoundsMm, VerifyContext, VerifyVerdict};
+use hiram_verify_math::cr_hypot;
 use hiram_runtime::platform::{MonitorOptions, OutputCapture, ProcessLimits, run_monitored_with_options};
 use hiram_runtime::{Result, sha256};
 use std::collections::BTreeSet;
@@ -338,7 +339,7 @@ pub fn coalesce_collinear_queries(
         let dx0 = first.end_setup_mm[0] - first.start_setup_mm[0];
         let dy0 = first.end_setup_mm[1] - first.start_setup_mm[1];
         let dz0 = first.end_setup_mm[2] - first.start_setup_mm[2];
-        let len0 = dx0.hypot(dy0).hypot(dz0);
+        let len0 = cr_hypot(cr_hypot(dx0, dy0), dz0);
 
         if can_start && len0 > 1e-9 && len0 <= MAX_COALESCED_LEN_MM {
             let ux = dx0 / len0;
@@ -359,16 +360,20 @@ pub fn coalesce_collinear_queries(
                     break;
                 }
                 // Contiguous endpoint check (<= 10 nm gap).
-                let gap = (next.start_setup_mm[0] - rep.end_setup_mm[0])
-                    .hypot(next.start_setup_mm[1] - rep.end_setup_mm[1])
-                    .hypot(next.start_setup_mm[2] - rep.end_setup_mm[2]);
+                let gap = cr_hypot(
+                    cr_hypot(
+                        next.start_setup_mm[0] - rep.end_setup_mm[0],
+                        next.start_setup_mm[1] - rep.end_setup_mm[1],
+                    ),
+                    next.start_setup_mm[2] - rep.end_setup_mm[2],
+                );
                 if gap > 1e-5 {
                     break;
                 }
                 let vx = next.end_setup_mm[0] - next.start_setup_mm[0];
                 let vy = next.end_setup_mm[1] - next.start_setup_mm[1];
                 let vz = next.end_setup_mm[2] - next.start_setup_mm[2];
-                let vlen = vx.hypot(vy).hypot(vz);
+                let vlen = cr_hypot(cr_hypot(vx, vy), vz);
                 if vlen <= 1e-9 {
                     break;
                 }
@@ -379,7 +384,7 @@ pub fn coalesce_collinear_queries(
                 let cx = uy * vuz - uz * vuy;
                 let cy = uz * vux - ux * vuz;
                 let cz = ux * vuy - uy * vux;
-                let cross_len = cx.hypot(cy).hypot(cz);
+                let cross_len = cr_hypot(cr_hypot(cx, cy), cz);
                 if dot <= 0.0 || cross_len > MAX_ANGLE_SIN {
                     break;
                 }
@@ -394,7 +399,7 @@ pub fn coalesce_collinear_queries(
                 let tx = rx - proj * ux;
                 let ty = ry - proj * uy;
                 let tz = rz - proj * uz;
-                if tx.hypot(ty).hypot(tz) > MAX_TRANSVERSE_MM {
+                if cr_hypot(cr_hypot(tx, ty), tz) > MAX_TRANSVERSE_MM {
                     break;
                 }
                 rep.end_setup_mm = next.end_setup_mm;
@@ -790,9 +795,9 @@ pub fn verify_causal_stock_cut(
             let dx = xc - (seg.start_setup_mm[0] + t * vx);
             let dy = yc - (seg.start_setup_mm[1] + t * vy);
             let z_t = seg.start_setup_mm[2] + t * (seg.end_setup_mm[2] - seg.start_setup_mm[2]);
-            (dx.hypot(dy), z_t, 0.0, 0.0)
+            (cr_hypot(dx, dy), z_t, 0.0, 0.0)
         } else {
-            let d = (xc - seg.start_setup_mm[0]).hypot(yc - seg.start_setup_mm[1]);
+            let d = cr_hypot(xc - seg.start_setup_mm[0], yc - seg.start_setup_mm[1]);
             (d, seg.start_setup_mm[2].min(seg.end_setup_mm[2]), 0.0, 0.0)
         }
     };
@@ -1029,10 +1034,10 @@ impl GpuProofAccelerator {
                                     .clamp(0.0, 1.0);
                                 let dx = xc - (q.start_setup_mm[0] + t * vx);
                                 let dy = yc - (q.start_setup_mm[1] + t * vy);
-                                (dx.hypot(dy), q.start_setup_mm[2] + t * (q.end_setup_mm[2] - q.start_setup_mm[2]))
+                                (cr_hypot(dx, dy), q.start_setup_mm[2] + t * (q.end_setup_mm[2] - q.start_setup_mm[2]))
                             } else {
                                 (
-                                    (xc - q.start_setup_mm[0]).hypot(yc - q.start_setup_mm[1]),
+                                    cr_hypot(xc - q.start_setup_mm[0], yc - q.start_setup_mm[1]),
                                     q.start_setup_mm[2].min(q.end_setup_mm[2]),
                                 )
                             };

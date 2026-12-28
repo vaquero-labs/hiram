@@ -1,5 +1,3 @@
-[workspace] # removed at M2B merge
-
 [package]
 name = "hiram-gpu-exec"
 version = "0.0.2-beta"

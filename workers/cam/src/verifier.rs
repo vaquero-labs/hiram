@@ -1,6 +1,8 @@
 //! Bounded offline RS-274 (LinuxCNC 3-axis subset) interpreter (`PARSE`)
 //! and continuous analytical travel/clearance/retract/gouge checker (`SWEEP`).
+pub mod canonical;
 pub mod dialect;
+pub mod gpu_proof;
 pub mod model;
 
 use crate::{
