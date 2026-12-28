@@ -1,14 +1,24 @@
-.PHONY: build build-cam setup-cam check check-cam install check-web package prove prove-stdio offline bench perf
+.PHONY: build build-embedded build-slim build-slim-orca build-cam setup-cam check check-cam install check-web package prove prove-stdio offline bench perf
 JOBS ?= 48
 BENCH_OUT = $(or $(OUT),benchmarks/local.json)
 BENCH_GRAPH = $(basename $(BENCH_OUT)).svg
 
-build:
+# Explicit offline-embedded release bundle (stages & embeds reviewed OrcaSlicer image).
+build: build-embedded
+
+build-embedded:
 	sh scripts/vendor-orca.sh "$(IMAGE)"
 	HIRAM_ORCA_EMBED_IMAGE=vendored cargo build --release --frozen -p hiram -p hiram-orca -p hiram-cam
 
+# Explicit slim builds in a disjoint staging root (never embeds cached OrcaSlicer images).
+build-slim:
+	HIRAM_ORCA_EMBED_IMAGE=none cargo build --release --frozen --target-dir target/slim -p hiram -p hiram-orca -p hiram-cam
+
+build-slim-orca:
+	HIRAM_ORCA_EMBED_IMAGE=none cargo build --release --frozen --target-dir target/slim -p hiram-orca
+
 build-cam:
-	cargo build --release --frozen -p hiram-cam
+	HIRAM_ORCA_EMBED_IMAGE=none cargo build --release --frozen -p hiram-cam
 
 setup-cam: build-cam
 	HIRAM_HOME="$(CURDIR)/.hiram" target/release/hiram-cam doctor

@@ -331,7 +331,7 @@ pub(super) fn run(home: &Path, args: &[String]) -> Result<()> {
     if let Some(folder) = &opt.save {
         new_dir(folder)?;
         if opt.examples {
-            save(&folder.join("NOTICES.txt"), super::NOTICES)?;
+            save(&folder.join("NOTICES.txt"), super::model_notices())?;
         }
     }
     let mut report = json!({"platform":super::SYSTEM,"osVersion":metrics::version()?,

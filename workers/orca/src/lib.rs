@@ -1,10 +1,15 @@
 //! Durable local supervisor for prepared OrcaSlicer work.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod archive;
-mod inspect;
-mod platform;
-mod project;
+#[forbid(unsafe_code)]
+pub mod archive;
+#[forbid(unsafe_code)]
+pub mod inspect;
+pub mod platform;
+#[forbid(unsafe_code)]
+pub mod project;
+#[forbid(unsafe_code)]
+pub mod verify;
 use hiram_runtime::sqlite;
 
 pub mod client;

@@ -1,0 +1,2971 @@
+//! Independent pure-Rust `verify-fdm.v1` Marlin/Klipper-subset modal G-code
+//! interpreter and 2D per-layer spatial deposition verifier.
+//!
+//! Completely independent of OrcaSlicer statistics and comments: modal Z,
+//! extrusion mode, retraction debt, volumetric flow, thermal command order,
+//! bore clearance, build volume, layer support, and localized deposition are
+//! derived exclusively from the commanded motion stream.
+
+use crate::{Result, archive, protocol::MAX_OUTPUT, sha256};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::hash::{BuildHasher, Hasher};
+
+// ---------- Fast deterministic u64 FxHasher for spatial cell maps ----------
+
+#[derive(Default, Clone, Copy)]
+struct FxU64Hasher(u64);
+
+impl Hasher for FxU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Full 64-bit avalanche (SplitMix64 finalizer) so both low bits (bucket index)
+        // and high bits (hashbrown H2 tag) mix both packed `ix` (high 32) and `iy` (low 32).
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FxU64BuildHasher;
+
+impl BuildHasher for FxU64BuildHasher {
+    type Hasher = FxU64Hasher;
+    #[inline]
+    fn build_hasher(&self) -> FxU64Hasher {
+        FxU64Hasher(0)
+    }
+}
+
+type FastCellMap<V> = HashMap<u64, V, FxU64BuildHasher>;
+type FastCellSet = HashSet<u64, FxU64BuildHasher>;
+
+#[inline]
+fn pack_cell(ix: i32, iy: i32) -> u64 {
+    ((ix as u32 as u64) << 32) | (iy as u32 as u64)
+}
+
+#[inline]
+fn unpack_cell(key: u64) -> (i32, i32) {
+    ((key >> 32) as u32 as i32, key as u32 as i32)
+}
+
+// ---------- Public Contract Types (`verify-fdm.v1`) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dialect {
+    Marlin,
+    Klipper,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckId {
+    ModalCoverage,
+    ZHeightIntegrity,
+    LocalizedDeposition,
+    CompensatingDeposition,
+    VolumetricFlow,
+    ThermalSequence,
+    BoreClearance,
+    LayerSupport,
+    BuildVolume,
+    ExtrusionMode,
+    RetractionReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildVolume {
+    pub x_min_mm: f64,
+    pub x_max_mm: f64,
+    pub y_min_mm: f64,
+    pub y_max_mm: f64,
+    pub z_min_mm: f64,
+    pub z_max_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepOutBore {
+    pub id: String,
+    pub center_xy_mm: [f64; 2],
+    pub radius_mm: f64,
+    pub z_min_mm: f64,
+    pub z_max_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyPolicy {
+    pub dialect: Dialect,
+    pub filament_diameter_mm: f64,
+    pub nozzle_diameter_mm: f64,
+    pub nominal_layer_height_mm: f64,
+    pub layer_height_tolerance_mm: f64,
+    pub min_first_layer_z_mm: f64,
+    pub max_first_layer_z_mm: f64,
+    pub min_layer_height_mm: f64,
+    pub max_layer_height_mm: f64,
+    pub max_planar_z_ramp_mm: f64,
+    pub planar_layers_only: bool,
+    pub allow_z_decrease: bool,
+    pub cell_pitch_mm: f64,
+    pub max_local_excess_ratio: f64,
+    pub min_local_ratio: f64,
+    pub min_cell_excess_mm3: f64,
+    pub max_total_excess_mm3: f64,
+    pub max_total_deficit_mm3: f64,
+    pub min_bead_area_mm2: f64,
+    pub max_bead_area_mm2: f64,
+    pub max_cell_overlap_volume_mm3: f64,
+    pub max_volumetric_flow_mm3_s: f64,
+    pub min_extrusion_temp_c: f64,
+    pub max_nozzle_temp_c: f64,
+    pub min_bed_temp_c: Option<f64>,
+    pub max_retraction_mm: f64,
+    pub max_repay_during_xy_move_mm: f64,
+    pub max_stationary_extrusion_mm: f64,
+    pub require_explicit_extrusion_mode: bool,
+    pub forbid_mid_print_e_mode_switch: bool,
+    pub support_grid_pitch_mm: f64,
+    pub max_overhang_mm: f64,
+    pub min_island_support_ratio: f64,
+    pub build_volume: BuildVolume,
+    pub check_travel_in_build_volume: bool,
+    pub keep_out_bores: Vec<KeepOutBore>,
+    pub max_findings: usize,
+}
+
+impl VerifyPolicy {
+    /// Pinned default policy for the Bambu Lab A1 mini 0.4 mm nozzle, 0.20 mm PLA profile.
+    pub fn a1_mini_pla() -> Self {
+        Self {
+            dialect: Dialect::Marlin,
+            filament_diameter_mm: 1.75,
+            nozzle_diameter_mm: 0.4,
+            nominal_layer_height_mm: 0.20,
+            layer_height_tolerance_mm: 0.05,
+            min_first_layer_z_mm: 0.05,
+            max_first_layer_z_mm: 0.35,
+            min_layer_height_mm: 0.04,
+            max_layer_height_mm: 0.32,
+            max_planar_z_ramp_mm: 0.02,
+            planar_layers_only: true,
+            allow_z_decrease: false,
+            cell_pitch_mm: 0.1,
+            max_local_excess_ratio: 1.15,
+            min_local_ratio: 0.85,
+            min_cell_excess_mm3: 5e-4,
+            max_total_excess_mm3: 0.02,
+            max_total_deficit_mm3: 0.02,
+            min_bead_area_mm2: 0.050,
+            max_bead_area_mm2: 0.112,
+            max_cell_overlap_volume_mm3: 0.0145,
+            max_volumetric_flow_mm3_s: 18.0,
+            min_extrusion_temp_c: 170.0,
+            max_nozzle_temp_c: 300.0,
+            min_bed_temp_c: None,
+            max_retraction_mm: 8.0,
+            max_repay_during_xy_move_mm: 0.05,
+            max_stationary_extrusion_mm: 0.50,
+            require_explicit_extrusion_mode: true,
+            forbid_mid_print_e_mode_switch: true,
+            support_grid_pitch_mm: 0.5,
+            max_overhang_mm: 1.2,
+            min_island_support_ratio: 0.05,
+            build_volume: BuildVolume {
+                x_min_mm: 0.0,
+                x_max_mm: 180.0,
+                y_min_mm: 0.0,
+                y_max_mm: 180.0,
+                z_min_mm: 0.0,
+                z_max_mm: 180.0,
+            },
+            check_travel_in_build_volume: true,
+            keep_out_bores: Vec::new(),
+            max_findings: 64,
+        }
+    }
+
+    /// Pinned A1 mini PLA policy with the baseline/reinforced annulus bore keep-out at (90, 90).
+    pub fn a1_mini_pla_annulus_fixture() -> Self {
+        let mut policy = Self::a1_mini_pla();
+        policy.keep_out_bores.push(KeepOutBore {
+            id: "central_bore".to_owned(),
+            center_xy_mm: [90.0, 90.0],
+            radius_mm: 3.8,
+            z_min_mm: 0.0,
+            z_max_mm: 6.5,
+        });
+        policy
+    }
+
+    pub fn filament_area_mm2(&self) -> f64 {
+        let r = 0.5 * self.filament_diameter_mm;
+        PI * r * r
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    pub check: CheckId,
+    pub severity: Verdict,
+    pub code: String,
+    pub line: usize,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_xyz_mm: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentZDisagreement {
+    pub line: usize,
+    pub annotated_z_mm: f64,
+    pub actual_z_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySummary {
+    pub lines_parsed: usize,
+    pub depositing_segments: usize,
+    pub arc_segments: usize,
+    pub layer_count: usize,
+    pub layer_heights_mm: Vec<f64>,
+    pub total_deposited_filament_mm: f64,
+    pub total_commanded_volume_mm3: f64,
+    pub peak_volumetric_flow_mm3_s: f64,
+    pub modeled_feed_time_seconds: f64,
+    pub final_retraction_debt_mm: f64,
+    pub cell_pitch_mm: f64,
+    pub active_cells: usize,
+    pub positive_excess_mm3: f64,
+    pub negative_deficit_mm3: f64,
+    pub reference_volume_mm3: Option<f64>,
+    pub measured_temperature_known: bool,
+    pub physical_deposition_known: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub v: u32,
+    pub kind: String,
+    pub dialect: Dialect,
+    pub gcode_sha256: String,
+    pub verdict: Verdict,
+    pub checks: BTreeMap<CheckId, Verdict>,
+    pub findings: Vec<Finding>,
+    pub comment_z_disagreements: Vec<CommentZDisagreement>,
+    pub summary: VerifySummary,
+}
+
+impl VerifyReport {
+    pub fn to_canonical_json(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| "invalid_output")
+    }
+}
+
+/// Independent expected per-layer 2D deposition field derived from a clean reference program.
+#[derive(Clone, Debug)]
+pub struct ReferenceField {
+    pub cell_pitch_mm: f64,
+    layers: BTreeMap<i64, FastCellMap<f64>>,
+    pub total_volume_mm3: f64,
+    pub source_sha256: String,
+}
+
+impl ReferenceField {
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn cell_volume_mm3(&self, z_um: i64, ix: i32, iy: i32) -> f64 {
+        self.layers
+            .get(&z_um)
+            .and_then(|m| m.get(&pack_cell(ix, iy)))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    pub fn from_gcode(gcode: &str, policy: &VerifyPolicy) -> Result<Self> {
+        let (report, layers) = run_verifier(gcode, policy, None, true)?;
+        if report.verdict != Verdict::Pass {
+            return Err("invalid_reference");
+        }
+        let mut field = BTreeMap::new();
+        for (z_um, layer_map) in layers {
+            let mut vols = FastCellMap::with_capacity_and_hasher(layer_map.len(), FxU64BuildHasher);
+            for (k, accum) in layer_map {
+                vols.insert(k, accum.volume_mm3);
+            }
+            field.insert(z_um, vols);
+        }
+        Ok(Self {
+            cell_pitch_mm: policy.cell_pitch_mm,
+            layers: field,
+            total_volume_mm3: report.summary.total_commanded_volume_mm3,
+            source_sha256: report.gcode_sha256,
+        })
+    }
+}
+
+// ---------- Exact Deposition Primitives (Parity with `spec/models/deposition.py`) ----------
+
+/// Carry physical retraction debt through resets (`G92`). Positive advance first repays debt.
+/// Returns `(new_debt, deposited_advance)`.
+pub fn consume_retraction(debt: f64, delta: f64) -> Result<(f64, f64)> {
+    if !debt.is_finite() || !delta.is_finite() || debt < 0.0 {
+        return Err("invalid_retraction");
+    }
+    let new_debt = (debt - delta).max(0.0);
+    let deposited = (delta - debt).max(0.0);
+    Ok((new_debt, deposited))
+}
+
+struct AxisCrossings {
+    start: f64,
+    inv_delta: f64,
+    pitch: f64,
+    idx: i64,
+    end_idx: i64,
+    step: i64,
+}
+
+impl AxisCrossings {
+    #[inline]
+    fn new(a: f64, b: f64, pitch: f64, inv_pitch: f64) -> Result<Self> {
+        let delta = b - a;
+        if delta == 0.0 {
+            return Ok(Self { start: a, inv_delta: 0.0, pitch, idx: 0, end_idx: 0, step: 0 });
+        }
+        let (idx, end_idx, step) = if delta > 0.0 {
+            let lo = (a * inv_pitch).floor() as i64 + 1;
+            let hi = (b * inv_pitch).ceil() as i64;
+            (lo, hi, 1)
+        } else {
+            let hi = (a * inv_pitch).ceil() as i64 - 1;
+            let lo = (b * inv_pitch).floor() as i64;
+            (hi, lo, -1)
+        };
+        let count = (end_idx - idx).unsigned_abs();
+        if count > 20_000 {
+            return Err("crossing_budget_exceeded");
+        }
+        Ok(Self { start: a, inv_delta: 1.0 / delta, pitch, idx, end_idx, step })
+    }
+
+    #[inline]
+    fn peek_t(&self) -> f64 {
+        if self.step == 0 || (self.step > 0 && self.idx >= self.end_idx)
+            || (self.step < 0 && self.idx <= self.end_idx)
+        {
+            return f64::INFINITY;
+        }
+        ((self.idx as f64) * self.pitch - self.start) * self.inv_delta
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        self.idx += self.step;
+    }
+}
+
+/// O(k) zero-allocation streaming grid traversal partitioning a depositing chord
+/// across half-open `[ix*p, (ix+1)*p) x [iy*p, (iy+1)*p)` cells with exact conservation.
+#[inline]
+fn traverse_chord_cells<F>(
+    start: [f64; 2],
+    end: [f64; 2],
+    pitch: f64,
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(i32, i32, f64),
+{
+    if !pitch.is_finite()
+        || pitch <= 0.0
+        || !start[0].is_finite()
+        || !start[1].is_finite()
+        || !end[0].is_finite()
+        || !end[1].is_finite()
+        || start == end
+    {
+        return Err("invalid_chord");
+    }
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let inv_pitch = 1.0 / pitch;
+
+    // Fast path for axis-aligned horizontal or vertical moves (zero 2-axis merge overhead).
+    if dy == 0.0 {
+        let iy = (start[1] * inv_pitch).floor() as i32;
+        let mut x_iter = AxisCrossings::new(start[0], end[0], pitch, inv_pitch)?;
+        let mut t_prev = 0.0_f64;
+        loop {
+            let tx = x_iter.peek_t();
+            let t_next = tx.min(1.0);
+            if t_next > t_prev + 1e-15 {
+                let t_mid = 0.5 * (t_prev + t_next);
+                let ix = ((start[0] + t_mid * dx) * inv_pitch).floor() as i32;
+                visit(ix, iy, t_next - t_prev);
+                t_prev = t_next;
+            }
+            if t_next >= 1.0 {
+                break;
+            }
+            x_iter.advance();
+        }
+        return Ok(());
+    }
+    if dx == 0.0 {
+        let ix = (start[0] * inv_pitch).floor() as i32;
+        let mut y_iter = AxisCrossings::new(start[1], end[1], pitch, inv_pitch)?;
+        let mut t_prev = 0.0_f64;
+        loop {
+            let ty = y_iter.peek_t();
+            let t_next = ty.min(1.0);
+            if t_next > t_prev + 1e-15 {
+                let t_mid = 0.5 * (t_prev + t_next);
+                let iy = ((start[1] + t_mid * dy) * inv_pitch).floor() as i32;
+                visit(ix, iy, t_next - t_prev);
+                t_prev = t_next;
+            }
+            if t_next >= 1.0 {
+                break;
+            }
+            y_iter.advance();
+        }
+        return Ok(());
+    }
+
+    let mut x_iter = AxisCrossings::new(start[0], end[0], pitch, inv_pitch)?;
+    let mut y_iter = AxisCrossings::new(start[1], end[1], pitch, inv_pitch)?;
+    let mut t_prev = 0.0_f64;
+    loop {
+        let tx = x_iter.peek_t();
+        let ty = y_iter.peek_t();
+        let t_next = tx.min(ty).min(1.0);
+        if t_next > t_prev + 1e-15 {
+            let t_mid = 0.5 * (t_prev + t_next);
+            let ix = ((start[0] + t_mid * dx) * inv_pitch).floor() as i32;
+            let iy = ((start[1] + t_mid * dy) * inv_pitch).floor() as i32;
+            visit(ix, iy, t_next - t_prev);
+            t_prev = t_next;
+        }
+        if t_next >= 1.0 {
+            break;
+        }
+        if tx <= t_next + 1e-15 {
+            x_iter.advance();
+        }
+        if ty <= t_next + 1e-15 {
+            y_iter.advance();
+        }
+    }
+    Ok(())
+}
+
+/// Allocate uniform positive extrusion on one XY chord to half-open grid cells.
+/// Matches `spec/models/deposition.py::allocate` in conservation and directional symmetry.
+pub fn allocate_chord_cells(
+    start: [f64; 2],
+    end: [f64; 2],
+    extrusion: f64,
+    pitch: f64,
+) -> Result<BTreeMap<(i32, i32), f64>> {
+    if !extrusion.is_finite() || extrusion < 0.0 {
+        return Err("invalid_chord");
+    }
+    let mut out = BTreeMap::new();
+    traverse_chord_cells(start, end, pitch, |ix, iy, frac| {
+        *out.entry((ix, iy)).or_insert(0.0) += frac * extrusion;
+    })?;
+    Ok(out)
+}
+
+/// Sum positive excess and negative deficit separately so neighboring errors never cancel.
+pub fn field_deviations(
+    expected: &BTreeMap<(i32, i32), f64>,
+    actual: &BTreeMap<(i32, i32), f64>,
+) -> (f64, f64) {
+    let mut excess = 0.0_f64;
+    let mut deficit = 0.0_f64;
+    for (k, &act) in actual {
+        let exp = expected.get(k).copied().unwrap_or(0.0);
+        let diff = act - exp;
+        if diff > 0.0 {
+            excess += diff;
+        } else {
+            deficit += -diff;
+        }
+    }
+    for (k, &exp) in expected {
+        if !actual.contains_key(k) && exp > 0.0 {
+            deficit += exp;
+        }
+    }
+    (excess, deficit)
+}
+
+// ---------- Public Entry Points ----------
+
+/// Independently verify raw Marlin/Klipper-subset G-code without trusting slicer stats.
+pub fn verify_gcode(
+    gcode: &str,
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> VerifyReport {
+    match run_verifier(gcode, policy, reference, false) {
+        Ok((report, _)) => report,
+        Err(code) => fail_closed_report(gcode, policy, code),
+    }
+}
+
+/// Independently verify a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader,
+/// optionally checking `expected_gcode_sha256` against the extracted `Metadata/plate_1.gcode`.
+pub fn verify_package(
+    package: &[u8],
+    expected_gcode_sha256: Option<&str>,
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> Result<VerifyReport> {
+    let files = archive::unpack_isolated(package, MAX_OUTPUT * 3)?;
+    if files
+        .keys()
+        .filter(|s| s.ends_with(".gcode") || s.ends_with(".bgcode"))
+        .count()
+        != 1
+    {
+        return Err("invalid_output");
+    }
+    let gcode_bytes = files.get("metadata/plate_1.gcode").ok_or("invalid_output")?;
+    if gcode_bytes.contains(&0) {
+        return Err("invalid_output");
+    }
+    if let Some(expected) = expected_gcode_sha256 {
+        if sha256(gcode_bytes) != expected {
+            return Err("digest_mismatch");
+        }
+    }
+    if let Some(md5_bytes) = files.get("metadata/plate_1.gcode.md5") {
+        let declared = std::str::from_utf8(md5_bytes).map_err(|_| "invalid_output")?.trim();
+        if declared.len() != 32 || !declared.eq_ignore_ascii_case(&archive::md5_hex(gcode_bytes)) {
+            return Err("invalid_output");
+        }
+    }
+    let text = std::str::from_utf8(gcode_bytes).map_err(|_| "invalid_output")?;
+    Ok(verify_gcode(text, policy, reference))
+}
+
+fn fail_closed_report(gcode: &str, policy: &VerifyPolicy, code: &str) -> VerifyReport {
+    let mut checks = default_checks(Verdict::Unknown);
+    checks.insert(CheckId::ModalCoverage, Verdict::Fail);
+    VerifyReport {
+        v: 1,
+        kind: "verify-fdm.v1".to_owned(),
+        dialect: policy.dialect,
+        gcode_sha256: sha256(gcode.as_bytes()),
+        verdict: Verdict::Fail,
+        checks,
+        findings: vec![Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: code.to_owned(),
+            line: 0,
+            message: format!("Verification failed closed: {code}"),
+            position_xyz_mm: None,
+            observed: None,
+            limit: None,
+        }],
+        comment_z_disagreements: Vec::new(),
+        summary: VerifySummary {
+            lines_parsed: 0,
+            depositing_segments: 0,
+            arc_segments: 0,
+            layer_count: 0,
+            layer_heights_mm: Vec::new(),
+            total_deposited_filament_mm: 0.0,
+            total_commanded_volume_mm3: 0.0,
+            peak_volumetric_flow_mm3_s: 0.0,
+            modeled_feed_time_seconds: 0.0,
+            final_retraction_debt_mm: 0.0,
+            cell_pitch_mm: policy.cell_pitch_mm,
+            active_cells: 0,
+            positive_excess_mm3: 0.0,
+            negative_deficit_mm3: 0.0,
+            reference_volume_mm3: None,
+            measured_temperature_known: false,
+            physical_deposition_known: false,
+        },
+    }
+}
+
+fn default_checks(initial: Verdict) -> BTreeMap<CheckId, Verdict> {
+    let mut map = BTreeMap::new();
+    for check in [
+        CheckId::ModalCoverage,
+        CheckId::ZHeightIntegrity,
+        CheckId::LocalizedDeposition,
+        CheckId::CompensatingDeposition,
+        CheckId::VolumetricFlow,
+        CheckId::ThermalSequence,
+        CheckId::BoreClearance,
+        CheckId::LayerSupport,
+        CheckId::BuildVolume,
+        CheckId::ExtrusionMode,
+        CheckId::RetractionReset,
+    ] {
+        map.insert(check, initial);
+    }
+    map
+}
+
+// ---------- Core Modal Interpreter + 2D Spatial Deposition Verifier ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisMode {
+    Absolute,
+    Relative,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CellAccum {
+    volume_mm3: f64,
+    last_seg_id: u32,
+    first_line: u32,
+    has_non_adjacent_overlap: bool,
+}
+
+struct ModalState {
+    x: f64,
+    y: f64,
+    z: f64,
+    e: f64,
+    feed_mm_min: Option<f64>,
+    xyz_mode: AxisMode,
+    e_mode: Option<AxisMode>,
+    explicit_e_mode: Option<AxisMode>,
+    e_mode_drifted_by_g90_g91: bool,
+    e_mode_switched_mid_print: bool,
+    e_reset_after_mode_switch: bool,
+    debt_mm: f64,
+    nozzle_target_c: Option<f64>,
+    nozzle_waited_c: Option<f64>,
+    bed_target_c: Option<f64>,
+    bed_waited_c: Option<f64>,
+    fan_pwm: f64,
+    annotated_z_mm: Option<f64>,
+    has_deposited: bool,
+    first_layer_z: Option<f64>,
+    last_deposited_z: Option<f64>,
+    max_deposited_z: Option<f64>,
+    extruding_seg_id: u32,
+    arc_segments: usize,
+    total_deposited_e: f64,
+    total_volume_mm3: f64,
+    peak_flow_mm3_s: f64,
+    modeled_time_s: f64,
+    saw_intrinsic_excess: bool,
+    saw_intrinsic_deficit: bool,
+    first_excess_line: Option<usize>,
+    first_deficit_line: Option<usize>,
+}
+
+impl Default for ModalState {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            e: 0.0,
+            feed_mm_min: None,
+            xyz_mode: AxisMode::Absolute,
+            e_mode: None,
+            explicit_e_mode: None,
+            e_mode_drifted_by_g90_g91: false,
+            e_mode_switched_mid_print: false,
+            e_reset_after_mode_switch: false,
+            debt_mm: 0.0,
+            nozzle_target_c: None,
+            nozzle_waited_c: None,
+            bed_target_c: None,
+            bed_waited_c: None,
+            fan_pwm: 0.0,
+            annotated_z_mm: None,
+            has_deposited: false,
+            first_layer_z: None,
+            last_deposited_z: None,
+            max_deposited_z: None,
+            extruding_seg_id: 0,
+            arc_segments: 0,
+            total_deposited_e: 0.0,
+            total_volume_mm3: 0.0,
+            peak_flow_mm3_s: 0.0,
+            modeled_time_s: 0.0,
+            saw_intrinsic_excess: false,
+            saw_intrinsic_deficit: false,
+            first_excess_line: None,
+            first_deficit_line: None,
+        }
+    }
+}
+
+struct VerifierCtx<'a> {
+    policy: &'a VerifyPolicy,
+    checks: BTreeMap<CheckId, Verdict>,
+    findings: Vec<Finding>,
+    comment_disagreements: Vec<CommentZDisagreement>,
+    comment_disagreement_layers: HashSet<i64>,
+    active_z_um: Option<i64>,
+    active_layer: FastCellMap<CellAccum>,
+    layers: BTreeMap<i64, FastCellMap<CellAccum>>,
+    streaming: bool,
+    streamed_layers: Vec<i64>,
+    streamed_active_cells: usize,
+    prev_coarse_z_um: Option<i64>,
+    prev_coarse: FastCellSet,
+    curr_coarse: FastCellMap<u32>,
+    visited_coarse: FastCellSet,
+    bfs_queue: VecDeque<u64>,
+}
+
+impl<'a> VerifierCtx<'a> {
+    fn new(policy: &'a VerifyPolicy, streaming: bool) -> Self {
+        Self {
+            policy,
+            checks: default_checks(Verdict::Pass),
+            findings: Vec::new(),
+            comment_disagreements: Vec::new(),
+            comment_disagreement_layers: HashSet::new(),
+            active_z_um: None,
+            active_layer: FastCellMap::with_capacity_and_hasher(4096, FxU64BuildHasher),
+            layers: BTreeMap::new(),
+            streaming,
+            streamed_layers: Vec::new(),
+            streamed_active_cells: 0,
+            prev_coarse_z_um: None,
+            prev_coarse: FastCellSet::with_capacity_and_hasher(1024, FxU64BuildHasher),
+            curr_coarse: FastCellMap::with_capacity_and_hasher(1024, FxU64BuildHasher),
+            visited_coarse: FastCellSet::with_capacity_and_hasher(1024, FxU64BuildHasher),
+            bfs_queue: VecDeque::with_capacity(256),
+        }
+    }
+
+    fn switch_active_layer(&mut self, next_z_um: i64) {
+        if self.active_z_um == Some(next_z_um) {
+            return;
+        }
+        if let Some(prev_z) = self.active_z_um.take() {
+            if self.streaming {
+                self.flush_streaming_layer(prev_z);
+            } else {
+                let mut taken = FastCellMap::with_capacity_and_hasher(
+                    self.active_layer.len().max(1024),
+                    FxU64BuildHasher,
+                );
+                std::mem::swap(&mut taken, &mut self.active_layer);
+                if let Some(existing) = self.layers.get_mut(&prev_z) {
+                    for (k, v) in taken {
+                        existing
+                            .entry(k)
+                            .and_modify(|c| {
+                                c.volume_mm3 += v.volume_mm3;
+                                if v.has_non_adjacent_overlap
+                                    || v.last_seg_id > c.last_seg_id.saturating_add(1)
+                                {
+                                    c.has_non_adjacent_overlap = true;
+                                }
+                                c.last_seg_id = c.last_seg_id.max(v.last_seg_id);
+                                c.first_line = c.first_line.min(v.first_line);
+                            })
+                            .or_insert(v);
+                    }
+                } else {
+                    self.layers.insert(prev_z, taken);
+                }
+            }
+        }
+        if !self.streaming {
+            if let Some(existing) = self.layers.remove(&next_z_um) {
+                self.active_layer = existing;
+            }
+        }
+        self.active_z_um = Some(next_z_um);
+    }
+
+    fn finish_active_layer(&mut self) {
+        if let Some(z_um) = self.active_z_um.take() {
+            if self.streaming {
+                self.flush_streaming_layer(z_um);
+            } else {
+                let taken = std::mem::take(&mut self.active_layer);
+                self.layers.insert(z_um, taken);
+            }
+        }
+    }
+
+    fn flush_streaming_layer(&mut self, z_um: i64) {
+        if self.active_layer.is_empty() {
+            return;
+        }
+        self.streamed_layers.push(z_um);
+        self.streamed_active_cells += self.active_layer.len();
+
+        // 1. Check non-adjacent spatial overlap on this layer before reusing its buffer.
+        let cap = self.policy.max_cell_overlap_volume_mm3;
+        let pitch = self.policy.cell_pitch_mm;
+        let mut overlap_cells = 0usize;
+        let mut worst: Option<(f64, u32, i32, i32)> = None;
+        for (&key, cell) in &self.active_layer {
+            if cell.has_non_adjacent_overlap && cell.volume_mm3 > cap + 1e-9 {
+                overlap_cells += 1;
+                let (ix, iy) = unpack_cell(key);
+                if worst.is_none_or(|w| cell.volume_mm3 > w.0) {
+                    worst = Some((cell.volume_mm3, cell.first_line, ix, iy));
+                }
+            }
+        }
+        if overlap_cells >= 2 {
+            if let Some((vol, line, ix, iy)) = worst {
+                let z_mm = z_um as f64 / 1000.0;
+                self.record(Finding {
+                    check: CheckId::LocalizedDeposition,
+                    severity: Verdict::Fail,
+                    code: "overlapping_bead_collision".to_owned(),
+                    line: line as usize,
+                    message: format!(
+                        "Localized overlapping extrusion across {overlap_cells} cells at Z={z_mm:.3} mm (peak {vol:.5} mm^3 > {cap:.5} mm^3)"
+                    ),
+                    position_xyz_mm: Some([
+                        (ix as f64 + 0.5) * pitch,
+                        (iy as f64 + 0.5) * pitch,
+                        z_mm,
+                    ]),
+                    observed: Some(vol),
+                    limit: Some(cap),
+                });
+            }
+        }
+
+        // 2. Incremental layer-support check against previous coarse footprint.
+        let coarse_pitch = self.policy.support_grid_pitch_mm.max(pitch);
+        let stride = (coarse_pitch / pitch).round().max(1.0) as i32;
+        self.curr_coarse.clear();
+        for (&key, cell) in &self.active_layer {
+            let (ix, iy) = unpack_cell(key);
+            let ck = pack_cell(ix.div_euclid(stride), iy.div_euclid(stride));
+            self.curr_coarse
+                .entry(ck)
+                .and_modify(|line| *line = (*line).min(cell.first_line))
+                .or_insert(cell.first_line);
+        }
+
+        let z_mm = z_um as f64 / 1000.0;
+        if let Some(prev_z_um) = self.prev_coarse_z_um {
+            if z_um > prev_z_um {
+                let dz = (z_um - prev_z_um) as f64 / 1000.0;
+                if dz > self.policy.max_layer_height_mm + 1e-6 {
+                    let line = self.curr_coarse.values().copied().min().unwrap_or(1) as usize;
+                    self.record(Finding {
+                        check: CheckId::LayerSupport,
+                        severity: Verdict::Fail,
+                        code: "unsupported_layer_gap".to_owned(),
+                        line,
+                        message: format!(
+                            "Unsupported layer gap of {dz:.3} mm between Z={:.3} and Z={z_mm:.3} mm",
+                            prev_z_um as f64 / 1000.0
+                        ),
+                        position_xyz_mm: Some([0.0, 0.0, z_mm]),
+                        observed: Some(dz),
+                        limit: Some(self.policy.max_layer_height_mm),
+                    });
+                } else {
+                    let violations = check_coarse_islands(
+                        z_mm,
+                        coarse_pitch,
+                        self.policy.max_overhang_mm,
+                        self.policy.min_island_support_ratio,
+                        &self.prev_coarse,
+                        &self.curr_coarse,
+                        &mut self.visited_coarse,
+                        &mut self.bfs_queue,
+                    );
+                    for f in violations {
+                        self.record(f);
+                    }
+                }
+                self.prev_coarse.clear();
+                for &k in self.curr_coarse.keys() {
+                    self.prev_coarse.insert(k);
+                }
+                self.prev_coarse_z_um = Some(z_um);
+            }
+        } else {
+            if z_mm > self.policy.max_first_layer_z_mm + 1e-6 {
+                let sample_line = self.curr_coarse.values().copied().min().unwrap_or(1) as usize;
+                self.record(Finding {
+                    check: CheckId::LayerSupport,
+                    severity: Verdict::Fail,
+                    code: "floating_first_layer".to_owned(),
+                    line: sample_line,
+                    message: format!(
+                        "First depositing layer floats at Z={z_mm:.3} mm (limit {:.3} mm)",
+                        self.policy.max_first_layer_z_mm
+                    ),
+                    position_xyz_mm: Some([0.0, 0.0, z_mm]),
+                    observed: Some(z_mm),
+                    limit: Some(self.policy.max_first_layer_z_mm),
+                });
+            }
+            self.prev_coarse.clear();
+            for &k in self.curr_coarse.keys() {
+                self.prev_coarse.insert(k);
+            }
+            self.prev_coarse_z_um = Some(z_um);
+        }
+
+        // Reuse the single L2-hot HashMap allocation for the next layer!
+        self.active_layer.clear();
+    }
+
+    fn record(&mut self, finding: Finding) {
+        let entry = self.checks.entry(finding.check).or_insert(Verdict::Pass);
+        match (*entry, finding.severity) {
+            (Verdict::Fail, _) => {}
+            (_, Verdict::Fail) => *entry = Verdict::Fail,
+            (Verdict::Pass, Verdict::Unknown) => *entry = Verdict::Unknown,
+            _ => {}
+        }
+        if self.findings.len() < self.policy.max_findings {
+            self.findings.push(finding);
+        }
+    }
+
+    fn check_point_in_build_volume(&mut self, line: usize, pt: [f64; 3]) {
+        let bv = &self.policy.build_volume;
+        let eps = 1e-6;
+        for (axis, val, lo, hi) in [
+            ("X", pt[0], bv.x_min_mm, bv.x_max_mm),
+            ("Y", pt[1], bv.y_min_mm, bv.y_max_mm),
+            ("Z", pt[2], bv.z_min_mm, bv.z_max_mm),
+        ] {
+            if val < lo - eps || val > hi + eps {
+                self.record(Finding {
+                    check: CheckId::BuildVolume,
+                    severity: Verdict::Fail,
+                    code: "build_volume_escape".to_owned(),
+                    line,
+                    message: format!("{axis}={val:.4} mm outside [{lo:.3}, {hi:.3}] mm"),
+                    position_xyz_mm: Some(pt),
+                    observed: Some(val),
+                    limit: Some(if val < lo { lo } else { hi }),
+                });
+            }
+        }
+    }
+
+    fn check_line_bores(&mut self, line: usize, a: [f64; 2], b: [f64; 2], z0: f64, z1: f64) {
+        if self.policy.keep_out_bores.is_empty() {
+            return;
+        }
+        let seg_z_min = z0.min(z1);
+        let seg_z_max = z0.max(z1);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        for bore in &self.policy.keep_out_bores {
+            if seg_z_max < bore.z_min_mm - 1e-9 || seg_z_min > bore.z_max_mm + 1e-9 {
+                continue;
+            }
+            let cx = bore.center_xy_mm[0];
+            let cy = bore.center_xy_mm[1];
+            let t = if len2 > 1e-18 {
+                (((cx - a[0]) * dx + (cy - a[1]) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = a[0] + t * dx;
+            let py = a[1] + t * dy;
+            let dist = (px - cx).hypot(py - cy);
+            if dist < bore.radius_mm - 1e-9 {
+                self.record(Finding {
+                    check: CheckId::BoreClearance,
+                    severity: Verdict::Fail,
+                    code: "bore_intrusion".to_owned(),
+                    line,
+                    message: format!(
+                        "Deposition intrudes keep-out bore '{}' (dist {dist:.4} mm < {:.4} mm)",
+                        bore.id, bore.radius_mm
+                    ),
+                    position_xyz_mm: Some([px, py, z0 + t * (z1 - z0)]),
+                    observed: Some(dist),
+                    limit: Some(bore.radius_mm),
+                });
+            }
+        }
+    }
+
+    fn check_arc_bores(
+        &mut self,
+        line: usize,
+        center: [f64; 2],
+        radius: f64,
+        a0: f64,
+        sweep: f64,
+        start: [f64; 2],
+        end: [f64; 2],
+        z0: f64,
+        z1: f64,
+    ) {
+        if self.policy.keep_out_bores.is_empty() {
+            return;
+        }
+        let seg_z_min = z0.min(z1);
+        let seg_z_max = z0.max(z1);
+        for bore in &self.policy.keep_out_bores {
+            if seg_z_max < bore.z_min_mm - 1e-9 || seg_z_min > bore.z_max_mm + 1e-9 {
+                continue;
+            }
+            let bx = bore.center_xy_mm[0];
+            let by = bore.center_xy_mm[1];
+            let mut best_dist = (start[0] - bx).hypot(start[1] - by);
+            let mut best_pt = [start[0], start[1], z0];
+            let end_dist = (end[0] - bx).hypot(end[1] - by);
+            if end_dist < best_dist {
+                best_dist = end_dist;
+                best_pt = [end[0], end[1], z1];
+            }
+            let dx = bx - center[0];
+            let dy = by - center[1];
+            let dc = dx.hypot(dy);
+            if dc < 1e-12 {
+                if radius < best_dist {
+                    best_dist = radius;
+                    best_pt = [start[0], start[1], z0];
+                }
+            } else {
+                let theta = dy.atan2(dx);
+                if angle_in_sweep(theta, a0, sweep) {
+                    let px = center[0] + radius * theta.cos();
+                    let py = center[1] + radius * theta.sin();
+                    let d = (dc - radius).abs();
+                    if d < best_dist {
+                        best_dist = d;
+                        let frac = angle_fraction(theta, a0, sweep);
+                        best_pt = [px, py, z0 + frac * (z1 - z0)];
+                    }
+                }
+            }
+            if best_dist < bore.radius_mm - 1e-9 {
+                self.record(Finding {
+                    check: CheckId::BoreClearance,
+                    severity: Verdict::Fail,
+                    code: "bore_intrusion".to_owned(),
+                    line,
+                    message: format!(
+                        "Arc deposition intrudes keep-out bore '{}' (dist {best_dist:.4} mm < {:.4} mm)",
+                        bore.id, bore.radius_mm
+                    ),
+                    position_xyz_mm: Some(best_pt),
+                    observed: Some(best_dist),
+                    limit: Some(bore.radius_mm),
+                });
+            }
+        }
+    }
+}
+
+#[inline]
+fn angle_in_sweep(theta: f64, a0: f64, sweep: f64) -> bool {
+    if sweep.abs() >= TAU - 1e-12 {
+        return true;
+    }
+    if sweep > 0.0 {
+        (theta - a0).rem_euclid(TAU) <= sweep + 1e-12
+    } else {
+        (a0 - theta).rem_euclid(TAU) <= (-sweep) + 1e-12
+    }
+}
+
+#[inline]
+fn angle_fraction(theta: f64, a0: f64, sweep: f64) -> f64 {
+    if sweep.abs() < 1e-12 {
+        return 0.0;
+    }
+    if sweep > 0.0 {
+        ((theta - a0).rem_euclid(TAU) / sweep).clamp(0.0, 1.0)
+    } else {
+        ((a0 - theta).rem_euclid(TAU) / (-sweep)).clamp(0.0, 1.0)
+    }
+}
+
+fn parse_comment_z(comment: &str) -> Option<f64> {
+    let trimmed = comment.trim_start();
+    let rest = trimmed
+        .strip_prefix("Z_HEIGHT:")
+        .or_else(|| trimmed.strip_prefix("Z:"))
+        .or_else(|| trimmed.strip_prefix("LAYER_Z:"))?;
+    let token = rest.split_ascii_whitespace().next()?;
+    let val = token.parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+#[inline]
+fn strip_checksum_and_line_num(raw: &str) -> Result<&str> {
+    let mut s = raw.trim();
+    if let Some((before, after)) = s.split_once('*') {
+        let expected: u8 = after.trim().parse().map_err(|_| "bad_checksum")?;
+        let mut xor = 0u8;
+        for &b in before.as_bytes() {
+            xor ^= b;
+        }
+        if xor != expected {
+            return Err("bad_checksum");
+        }
+        s = before.trim();
+    }
+    if let Some(rest) = s.strip_prefix('N').or_else(|| s.strip_prefix('n')) {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            s = rest[digits..].trim_start();
+        }
+    }
+    Ok(s)
+}
+
+#[inline]
+fn parse_word_f64(word: &str) -> Result<f64> {
+    const POW10_INV: [f64; 10] = [
+        1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9,
+    ];
+    let bytes = &word.as_bytes()[1..];
+    if bytes.is_empty() {
+        return Err("malformed_number");
+    }
+    // Fast path for standard fixed-point G-code numbers (`[+-]?digits(.digits)?`, <= 15 digits).
+    let mut idx = 0usize;
+    let neg = match bytes[0] {
+        b'-' => { idx = 1; true }
+        b'+' => { idx = 1; false }
+        _ => false,
+    };
+    if idx < bytes.len() && bytes.len() <= 18 {
+        let mut mantissa = 0u64;
+        let mut digits = 0u32;
+        let mut frac_digits = 0usize;
+        let mut saw_dot = false;
+        let mut fast_ok = true;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b.is_ascii_digit() {
+                if digits >= 15 || (saw_dot && frac_digits >= 9) {
+                    fast_ok = false;
+                    break;
+                }
+                mantissa = mantissa * 10 + u64::from(b - b'0');
+                digits += 1;
+                if saw_dot {
+                    frac_digits += 1;
+                }
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+            } else {
+                fast_ok = false;
+                break;
+            }
+            idx += 1;
+        }
+        if fast_ok && digits > 0 {
+            let mut val = mantissa as f64 * POW10_INV[frac_digits];
+            if neg {
+                val = -val;
+            }
+            return Ok(val);
+        }
+    }
+    let v = word[1..].parse::<f64>().map_err(|_| "malformed_number")?;
+    if !v.is_finite() {
+        return Err("non_finite_number");
+    }
+    Ok(v)
+}
+
+#[inline]
+fn cmd_eq(cmd: &str, expected: &str) -> bool {
+    cmd.eq_ignore_ascii_case(expected)
+}
+
+fn run_verifier(
+    gcode: &str,
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+    keep_layers: bool,
+) -> Result<(VerifyReport, BTreeMap<i64, FastCellMap<CellAccum>>)> {
+    if !policy.cell_pitch_mm.is_finite()
+        || policy.cell_pitch_mm <= 0.0
+        || policy.cell_pitch_mm > 0.1 + 1e-12
+        || !policy.filament_diameter_mm.is_finite()
+        || policy.filament_diameter_mm <= 0.0
+        || !policy.max_volumetric_flow_mm3_s.is_finite()
+        || policy.max_volumetric_flow_mm3_s <= 0.0
+    {
+        return Err("invalid_policy");
+    }
+    if let Some(ref_field) = reference {
+        if (ref_field.cell_pitch_mm - policy.cell_pitch_mm).abs() > 1e-12 {
+            return Err("pitch_mismatch");
+        }
+    }
+
+    let filament_area = policy.filament_area_mm2();
+    let mut state = ModalState::default();
+    let streaming = !keep_layers && reference.is_none() && !policy.allow_z_decrease;
+    let mut ctx = VerifierCtx::new(policy, streaming);
+    let mut lines_parsed = 0usize;
+
+    for (idx, raw_line) in gcode.lines().enumerate() {
+        let line_no = idx + 1;
+        lines_parsed = line_no;
+        if raw_line.as_bytes().contains(&0) {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "nul_byte".to_owned(),
+                line: line_no,
+                message: "NUL byte inside G-code stream".to_owned(),
+                position_xyz_mm: None,
+                observed: None,
+                limit: None,
+            });
+            continue;
+        }
+        let (code_part, comment_part) = match raw_line.split_once(';') {
+            Some((c, cm)) => (c, Some(cm)),
+            None => (raw_line, None),
+        };
+        if let Some(cm) = comment_part {
+            if let Some(z) = parse_comment_z(cm) {
+                state.annotated_z_mm = Some(z);
+            }
+        }
+        let clean = match strip_checksum_and_line_num(code_part) {
+            Ok(s) => s,
+            Err(code) => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: "Invalid G-code line checksum".to_owned(),
+                    position_xyz_mm: None,
+                    observed: None,
+                    limit: None,
+                });
+                continue;
+            }
+        };
+        if clean.is_empty() {
+            continue;
+        }
+        let mut words = clean.split_ascii_whitespace();
+        let Some(cmd) = words.next() else { continue };
+
+        // Fast dispatch on leading ASCII byte to keep 50k lines well under 50 ms.
+        let b0 = cmd.as_bytes()[0].to_ascii_uppercase();
+        match b0 {
+            b'G' => handle_g_command(cmd, words, line_no, filament_area, &mut state, &mut ctx),
+            b'M' => handle_m_command(cmd, words, line_no, &mut state, &mut ctx),
+            b'T' => {
+                if cmd_eq(cmd, "T0") {
+                    // Single active extruder T0 supported.
+                } else {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_tool".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported tool selection '{cmd}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                }
+            }
+            _ => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Unknown,
+                    code: "unsupported_macro".to_owned(),
+                    line: line_no,
+                    message: format!("Unsupported command or macro '{cmd}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+            }
+        }
+    }
+
+    // Flush final active layer.
+    ctx.finish_active_layer();
+
+    // Post-pass spatial analyses (when not already evaluated in streaming mode):
+    if !ctx.streaming {
+        check_spatial_overlaps(&mut ctx);
+    }
+
+    // Intrinsic compensating excess/deficit check (even without reference)
+    if state.saw_intrinsic_excess && state.saw_intrinsic_deficit {
+        ctx.record(Finding {
+            check: CheckId::CompensatingDeposition,
+            severity: Verdict::Fail,
+            code: "compensating_excess_deficit".to_owned(),
+            line: state.first_excess_line.unwrap_or(0),
+            message: format!(
+                "Simultaneous over-extrusion (line {}) and under-extrusion (line {}) detected",
+                state.first_excess_line.unwrap_or(0),
+                state.first_deficit_line.unwrap_or(0),
+            ),
+            position_xyz_mm: None,
+            observed: None,
+            limit: None,
+        });
+    }
+
+    if !ctx.streaming {
+        check_layer_support(&mut ctx);
+    }
+
+    // Optional reference spatial grid comparison (localized & compensating excess/deficit + layer Z match)
+    let (positive_excess_mm3, negative_deficit_mm3, reference_volume_mm3) =
+        if let Some(ref_field) = reference {
+            let (exc, def) = compare_against_reference(&mut ctx, ref_field);
+            (exc, def, Some(ref_field.total_volume_mm3))
+        } else {
+            (0.0, 0.0, None)
+        };
+
+    if state.extruding_seg_id == 0 {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "no_deposition".to_owned(),
+            line: lines_parsed,
+            message: "Program contains no depositing extrusion moves".to_owned(),
+            position_xyz_mm: None,
+            observed: None,
+            limit: None,
+        });
+    }
+
+    // Overall 3-valued verdict: Fail if any check failed, Unknown if any check is unknown, Pass only if all Pass.
+    let verdict = if ctx.checks.values().any(|&v| v == Verdict::Fail) {
+        Verdict::Fail
+    } else if ctx.checks.values().any(|&v| v == Verdict::Unknown) {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
+    };
+
+    let (layer_heights_mm, active_cells) = if ctx.streaming {
+        ctx.streamed_layers.sort_unstable();
+        ctx.streamed_layers.dedup();
+        (
+            ctx.streamed_layers.iter().map(|&z_um| z_um as f64 / 1000.0).collect::<Vec<_>>(),
+            ctx.streamed_active_cells,
+        )
+    } else {
+        (
+            ctx.layers.keys().map(|&z_um| z_um as f64 / 1000.0).collect::<Vec<_>>(),
+            ctx.layers.values().map(HashMap::len).sum(),
+        )
+    };
+
+    let report = VerifyReport {
+        v: 1,
+        kind: "verify-fdm.v1".to_owned(),
+        dialect: policy.dialect,
+        gcode_sha256: sha256(gcode.as_bytes()),
+        verdict,
+        checks: ctx.checks,
+        findings: ctx.findings,
+        comment_z_disagreements: ctx.comment_disagreements,
+        summary: VerifySummary {
+            lines_parsed,
+            depositing_segments: state.extruding_seg_id as usize,
+            arc_segments: state.arc_segments,
+            layer_count: layer_heights_mm.len(),
+            layer_heights_mm,
+            total_deposited_filament_mm: state.total_deposited_e,
+            total_commanded_volume_mm3: state.total_volume_mm3,
+            peak_volumetric_flow_mm3_s: state.peak_flow_mm3_s,
+            modeled_feed_time_seconds: state.modeled_time_s,
+            final_retraction_debt_mm: state.debt_mm,
+            cell_pitch_mm: policy.cell_pitch_mm,
+            active_cells,
+            positive_excess_mm3,
+            negative_deficit_mm3,
+            reference_volume_mm3,
+            measured_temperature_known: false,
+            physical_deposition_known: false,
+        },
+    };
+
+    let retained_layers = if keep_layers { ctx.layers } else { BTreeMap::new() };
+    Ok((report, retained_layers))
+}
+
+fn handle_g_command<'a>(
+    cmd: &str,
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    filament_area: f64,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    if cmd_eq(cmd, "G0") || cmd_eq(cmd, "G1") || cmd_eq(cmd, "G00") || cmd_eq(cmd, "G01") {
+        handle_linear_move(words, line_no, filament_area, state, ctx);
+    } else if cmd_eq(cmd, "G2") || cmd_eq(cmd, "G3") || cmd_eq(cmd, "G02") || cmd_eq(cmd, "G03") {
+        let ccw = cmd_eq(cmd, "G3") || cmd_eq(cmd, "G03");
+        handle_arc_move(ccw, words, line_no, filament_area, state, ctx);
+    } else if cmd_eq(cmd, "G90") {
+        state.xyz_mode = AxisMode::Absolute;
+        if ctx.policy.dialect == Dialect::Marlin {
+            // Marlin G90 switches ALL axes including E to absolute. If M83 was previously
+            // explicitly active, flag drift unless M82/M83 is re-issued before next E move.
+            state.e_mode_drifted_by_g90_g91 = state.explicit_e_mode == Some(AxisMode::Relative);
+            state.e_mode = Some(AxisMode::Absolute);
+        }
+    } else if cmd_eq(cmd, "G91") {
+        state.xyz_mode = AxisMode::Relative;
+        if ctx.policy.dialect == Dialect::Marlin {
+            state.e_mode_drifted_by_g90_g91 = state.explicit_e_mode == Some(AxisMode::Absolute);
+            state.e_mode = Some(AxisMode::Relative);
+        }
+    } else if cmd_eq(cmd, "G92") {
+        handle_g92(words, line_no, state, ctx);
+    } else if cmd_eq(cmd, "G21") || cmd_eq(cmd, "G17") || cmd_eq(cmd, "G91.1") || cmd_eq(cmd, "G4") || cmd_eq(cmd, "G04") {
+        // Supported metric XY plane, incremental I/J, and dwell.
+    } else if cmd_eq(cmd, "G28") {
+        let mut any_axis = false;
+        let mut saw_x = false;
+        let mut saw_y = false;
+        let mut saw_z = false;
+        for w in words {
+            match w.as_bytes()[0].to_ascii_uppercase() {
+                b'X' => { any_axis = true; saw_x = true; }
+                b'Y' => { any_axis = true; saw_y = true; }
+                b'Z' => { any_axis = true; saw_z = true; }
+                b'O' | b'L' | b'R' => {}
+                _ => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_g28_param".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported G28 parameter '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+            }
+        }
+        if !any_axis || saw_x { state.x = 0.0; }
+        if !any_axis || saw_y { state.y = 0.0; }
+        if !any_axis || saw_z { state.z = 0.0; }
+    } else {
+        // G20 (inches), G18/G19 (non-XY), G10/G11 (firmware retract), G90.1, G29, etc.
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unsupported_gcode".to_owned(),
+            line: line_no,
+            message: format!("Unsupported G-code mode/command '{cmd}'"),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+    }
+}
+
+fn handle_m_command<'a>(
+    cmd: &str,
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    if cmd_eq(cmd, "M82") || cmd_eq(cmd, "M83") {
+        let next = if cmd_eq(cmd, "M83") { AxisMode::Relative } else { AxisMode::Absolute };
+        if state.has_deposited && state.explicit_e_mode.is_some_and(|prev| prev != next) {
+            state.e_mode_switched_mid_print = true;
+            state.e_reset_after_mode_switch = false;
+        }
+        state.e_mode = Some(next);
+        state.explicit_e_mode = Some(next);
+        state.e_mode_drifted_by_g90_g91 = false;
+    } else if cmd_eq(cmd, "M104") || cmd_eq(cmd, "M109") || cmd_eq(cmd, "M140") || cmd_eq(cmd, "M190") {
+        let mut temp = None;
+        for w in words {
+            match w.as_bytes()[0].to_ascii_uppercase() {
+                b'S' | b'R' => match parse_word_f64(w) {
+                    Ok(v) => temp = Some(v),
+                    Err(code) => {
+                        ctx.record(Finding {
+                            check: CheckId::ThermalSequence,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed temperature parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                b'T' if w.eq_ignore_ascii_case("T0") => {}
+                b'T' => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_tool".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported multi-extruder heater '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(t) = temp else { return };
+        if cmd_eq(cmd, "M104") {
+            state.nozzle_target_c = Some(t);
+            if t < ctx.policy.min_extrusion_temp_c {
+                state.nozzle_waited_c = Some(t);
+            } else if let Some(waited) = state.nozzle_waited_c {
+                state.nozzle_waited_c = Some(waited.min(t));
+            }
+        } else if cmd_eq(cmd, "M109") {
+            state.nozzle_target_c = Some(t);
+            state.nozzle_waited_c = Some(t);
+        } else if cmd_eq(cmd, "M140") {
+            state.bed_target_c = Some(t);
+            if let Some(waited) = state.bed_waited_c {
+                state.bed_waited_c = Some(waited.min(t));
+            }
+        } else if cmd_eq(cmd, "M190") {
+            state.bed_target_c = Some(t);
+            state.bed_waited_c = Some(t);
+        }
+    } else if cmd_eq(cmd, "M106") {
+        for w in words {
+            if w.as_bytes()[0].to_ascii_uppercase() == b'S' {
+                if let Ok(v) = parse_word_f64(w) {
+                    state.fan_pwm = v;
+                }
+            }
+        }
+    } else if cmd_eq(cmd, "M107") {
+        state.fan_pwm = 0.0;
+    } else if cmd_eq(cmd, "M84")
+        || cmd_eq(cmd, "M18")
+        || cmd_eq(cmd, "M73")
+        || cmd_eq(cmd, "M201")
+        || cmd_eq(cmd, "M203")
+        || cmd_eq(cmd, "M204")
+        || cmd_eq(cmd, "M205")
+        || cmd_eq(cmd, "M400")
+        || cmd_eq(cmd, "M900")
+    {
+        // Supported planner / sync / progress metadata commands.
+    } else {
+        // M200 (volumetric), M220 (feed override), M221 (flow override), M207/M208, M600, etc.
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unsupported_mcode".to_owned(),
+            line: line_no,
+            message: format!("Unsupported M-code '{cmd}'"),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+    }
+}
+
+fn handle_g92<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    // G92 changes coordinate origin ONLY. It NEVER erases physical retraction debt!
+    for w in words {
+        let val = match parse_word_f64(w) {
+            Ok(v) => v,
+            Err(code) => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: format!("Invalid G92 coordinate '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        };
+        match w.as_bytes()[0].to_ascii_uppercase() {
+            b'X' => state.x = val,
+            b'Y' => state.y = val,
+            b'Z' => state.z = val,
+            b'E' => {
+                state.e = val;
+                if state.e_mode_switched_mid_print {
+                    state.e_reset_after_mode_switch = true;
+                }
+            }
+            _ => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Unknown,
+                    code: "unsupported_g92_axis".to_owned(),
+                    line: line_no,
+                    message: format!("Unsupported G92 parameter '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        }
+    }
+}
+
+fn check_extrusion_mode_and_thermal(
+    line_no: usize,
+    delta_e: f64,
+    is_depositing_xy: bool,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) -> bool {
+    let mut mode_ok = true;
+    if ctx.policy.require_explicit_extrusion_mode && state.explicit_e_mode.is_none() {
+        ctx.record(Finding {
+            check: CheckId::ExtrusionMode,
+            severity: Verdict::Fail,
+            code: "missing_extrusion_mode".to_owned(),
+            line: line_no,
+            message: "Extrusion command issued before explicit M82 or M83".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        mode_ok = false;
+    }
+    if state.e_mode_drifted_by_g90_g91 {
+        ctx.record(Finding {
+            check: CheckId::ExtrusionMode,
+            severity: Verdict::Fail,
+            code: "extrusion_mode_drift_g90_g91".to_owned(),
+            line: line_no,
+            message: "G90/G91 changed Marlin E mode without re-establishing M82/M83 before extrusion".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        state.e_mode_drifted_by_g90_g91 = false;
+        mode_ok = false;
+    }
+    if is_depositing_xy
+        && ctx.policy.forbid_mid_print_e_mode_switch
+        && state.e_mode_switched_mid_print
+    {
+        ctx.record(Finding {
+            check: CheckId::ExtrusionMode,
+            severity: Verdict::Fail,
+            code: "mid_print_extrusion_mode_switch".to_owned(),
+            line: line_no,
+            message: if state.e_reset_after_mode_switch {
+                "Mid-print extrusion mode switch between M82 and M83 during deposition".to_owned()
+            } else {
+                "Mid-print extrusion mode switch between M82 and M83 without G92 E reset".to_owned()
+            },
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        state.e_mode_switched_mid_print = false;
+        mode_ok = false;
+    }
+
+    if delta_e > 1e-6 {
+        let min_t = ctx.policy.min_extrusion_temp_c;
+        let max_t = ctx.policy.max_nozzle_temp_c;
+        match (state.nozzle_target_c, state.nozzle_waited_c) {
+            (Some(target), Some(waited)) if target >= min_t && waited >= min_t && target <= max_t => {}
+            (Some(target), Some(waited)) if target > max_t => {
+                ctx.record(Finding {
+                    check: CheckId::ThermalSequence,
+                    severity: Verdict::Fail,
+                    code: "nozzle_overtemp".to_owned(),
+                    line: line_no,
+                    message: format!("Nozzle target {target:.1} C exceeds limit {max_t:.1} C (waited {waited:.1} C)"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: Some(target),
+                    limit: Some(max_t),
+                });
+            }
+            (target, waited) => {
+                ctx.record(Finding {
+                    check: CheckId::ThermalSequence,
+                    severity: Verdict::Fail,
+                    code: "cold_extrusion".to_owned(),
+                    line: line_no,
+                    message: format!(
+                        "Extrusion commanded without waiting for >= {min_t:.1} C (target={target:?}, waited={waited:?})"
+                    ),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: waited.or(target),
+                    limit: Some(min_t),
+                });
+            }
+        }
+        if let Some(min_bed) = ctx.policy.min_bed_temp_c {
+            if !state.bed_waited_c.is_some_and(|t| t >= min_bed) {
+                ctx.record(Finding {
+                    check: CheckId::ThermalSequence,
+                    severity: Verdict::Fail,
+                    code: "cold_bed".to_owned(),
+                    line: line_no,
+                    message: format!(
+                        "Extrusion commanded before bed reached >= {min_bed:.1} C (waited={:?})",
+                        state.bed_waited_c
+                    ),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: state.bed_waited_c,
+                    limit: Some(min_bed),
+                });
+            }
+        }
+    }
+    mode_ok
+}
+
+fn check_z_layer_transition(
+    line_no: usize,
+    z0: f64,
+    z1: f64,
+    xy: [f64; 2],
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) -> i64 {
+    if ctx.policy.planar_layers_only && (z1 - z0).abs() > ctx.policy.max_planar_z_ramp_mm {
+        ctx.record(Finding {
+            check: CheckId::ZHeightIntegrity,
+            severity: Verdict::Fail,
+            code: "non_planar_z_ramp".to_owned(),
+            line: line_no,
+            message: format!(
+                "Depositing Z moved from {z0:.4} mm to {z1:.4} mm (exceeds planar limit {:.4} mm)",
+                ctx.policy.max_planar_z_ramp_mm
+            ),
+            position_xyz_mm: Some([xy[0], xy[1], z1]),
+            observed: Some((z1 - z0).abs()),
+            limit: Some(ctx.policy.max_planar_z_ramp_mm),
+        });
+    }
+    let z_mid = 0.5 * (z0 + z1);
+    let z_um = (z_mid * 1000.0).round() as i64;
+
+    // Record comment-vs-actual Z disagreement as passive telemetry ONLY; comments never drive modal Z.
+    if let Some(ann_z) = state.annotated_z_mm {
+        if (ann_z - z_mid).abs() > 0.02 && ctx.comment_disagreement_layers.insert(z_um) {
+            ctx.comment_disagreements.push(CommentZDisagreement {
+                line: line_no,
+                annotated_z_mm: ann_z,
+                actual_z_mm: z_mid,
+            });
+        }
+    }
+
+    if state.first_layer_z.is_none() {
+        state.first_layer_z = Some(z_mid);
+        if z_mid < ctx.policy.min_first_layer_z_mm - 1e-6
+            || z_mid > ctx.policy.max_first_layer_z_mm + 1e-6
+        {
+            ctx.record(Finding {
+                check: CheckId::ZHeightIntegrity,
+                severity: Verdict::Fail,
+                code: "first_layer_z_out_of_bounds".to_owned(),
+                line: line_no,
+                message: format!(
+                    "First depositing layer actual Z={z_mid:.4} mm outside [{:.3}, {:.3}] mm (comment Z={:?})",
+                    ctx.policy.min_first_layer_z_mm,
+                    ctx.policy.max_first_layer_z_mm,
+                    state.annotated_z_mm
+                ),
+                position_xyz_mm: Some([xy[0], xy[1], z_mid]),
+                observed: Some(z_mid),
+                limit: Some(ctx.policy.max_first_layer_z_mm),
+            });
+        }
+    }
+
+    if let Some(max_z) = state.max_deposited_z {
+        if !ctx.policy.allow_z_decrease && z_mid < max_z - 0.02 {
+            ctx.record(Finding {
+                check: CheckId::ZHeightIntegrity,
+                severity: Verdict::Fail,
+                code: "downward_z_plunge".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Actual depositing Z={z_mid:.4} mm plunged below prior layer Z={max_z:.4} mm (comment Z={:?})",
+                    state.annotated_z_mm
+                ),
+                position_xyz_mm: Some([xy[0], xy[1], z_mid]),
+                observed: Some(z_mid),
+                limit: Some(max_z),
+            });
+        }
+    }
+
+    if let Some(prev_z) = state.last_deposited_z {
+        let dz = z_mid - prev_z;
+        if dz > 1e-3 {
+            let too_high = dz > ctx.policy.max_layer_height_mm + 1e-6;
+            let too_low = dz < ctx.policy.min_layer_height_mm - 1e-6;
+            let off_nominal =
+                (dz - ctx.policy.nominal_layer_height_mm).abs() > ctx.policy.layer_height_tolerance_mm + 1e-6;
+            if too_high || too_low || off_nominal {
+                ctx.record(Finding {
+                    check: CheckId::ZHeightIntegrity,
+                    severity: Verdict::Fail,
+                    code: "actual_z_displacement".to_owned(),
+                    line: line_no,
+                    message: format!(
+                        "Actual layer Z step {dz:.4} mm ({prev_z:.4} -> {z_mid:.4} mm) violates nominal {:.3} +/- {:.3} mm (comment Z={:?})",
+                        ctx.policy.nominal_layer_height_mm,
+                        ctx.policy.layer_height_tolerance_mm,
+                        state.annotated_z_mm
+                    ),
+                    position_xyz_mm: Some([xy[0], xy[1], z_mid]),
+                    observed: Some(dz),
+                    limit: Some(ctx.policy.nominal_layer_height_mm),
+                });
+            }
+        }
+    }
+
+    state.last_deposited_z = Some(z_mid);
+    state.max_deposited_z = Some(state.max_deposited_z.map_or(z_mid, |m| m.max(z_mid)));
+    z_um
+}
+
+fn check_flow_and_bead_area(
+    line_no: usize,
+    path_len_mm: f64,
+    deposited_e: f64,
+    volume_mm3: f64,
+    pos_xyz: [f64; 3],
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    // 1. Volumetric flow rate (mm^3/s) from modal F (mm/min).
+    match state.feed_mm_min {
+        Some(f) if f > 0.0 => {
+            let speed_mm_s = f / 60.0;
+            let dt = if path_len_mm > 1e-9 {
+                path_len_mm / speed_mm_s
+            } else {
+                deposited_e / speed_mm_s
+            };
+            if dt > 0.0 {
+                state.modeled_time_s += dt;
+                let flow = volume_mm3 / dt;
+                if flow > state.peak_flow_mm3_s {
+                    state.peak_flow_mm3_s = flow;
+                }
+                if flow > ctx.policy.max_volumetric_flow_mm3_s + 1e-6 {
+                    ctx.record(Finding {
+                        check: CheckId::VolumetricFlow,
+                        severity: Verdict::Fail,
+                        code: "flow_ceiling_exceeded".to_owned(),
+                        line: line_no,
+                        message: format!(
+                            "Commanded volumetric flow {flow:.3} mm^3/s exceeds ceiling {:.3} mm^3/s (F={f:.1} mm/min)",
+                            ctx.policy.max_volumetric_flow_mm3_s
+                        ),
+                        position_xyz_mm: Some(pos_xyz),
+                        observed: Some(flow),
+                        limit: Some(ctx.policy.max_volumetric_flow_mm3_s),
+                    });
+                }
+            }
+        }
+        _ => {
+            ctx.record(Finding {
+                check: CheckId::VolumetricFlow,
+                severity: Verdict::Fail,
+                code: "missing_feedrate".to_owned(),
+                line: line_no,
+                message: "Extrusion commanded without positive modal feedrate F".to_owned(),
+                position_xyz_mm: Some(pos_xyz),
+                observed: state.feed_mm_min,
+                limit: Some(0.0),
+            });
+        }
+    }
+
+    // 2. Intrinsic per-segment bead cross-sectional area check (V / L).
+    if path_len_mm >= 0.05 {
+        let bead_area = volume_mm3 / path_len_mm;
+        if bead_area > ctx.policy.max_bead_area_mm2 + 1e-9 {
+            state.saw_intrinsic_excess = true;
+            if state.first_excess_line.is_none() {
+                state.first_excess_line = Some(line_no);
+            }
+            ctx.record(Finding {
+                check: CheckId::LocalizedDeposition,
+                severity: Verdict::Fail,
+                code: "localized_over_extrusion".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Segment bead cross-section {bead_area:.5} mm^2 exceeds limit {:.5} mm^2",
+                    ctx.policy.max_bead_area_mm2
+                ),
+                position_xyz_mm: Some(pos_xyz),
+                observed: Some(bead_area),
+                limit: Some(ctx.policy.max_bead_area_mm2),
+            });
+        } else if bead_area < ctx.policy.min_bead_area_mm2 - 1e-9 {
+            state.saw_intrinsic_deficit = true;
+            if state.first_deficit_line.is_none() {
+                state.first_deficit_line = Some(line_no);
+            }
+            ctx.record(Finding {
+                check: CheckId::LocalizedDeposition,
+                severity: Verdict::Fail,
+                code: "localized_under_extrusion".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Segment bead cross-section {bead_area:.5} mm^2 below limit {:.5} mm^2",
+                    ctx.policy.min_bead_area_mm2
+                ),
+                position_xyz_mm: Some(pos_xyz),
+                observed: Some(bead_area),
+                limit: Some(ctx.policy.min_bead_area_mm2),
+            });
+        }
+    }
+}
+
+#[inline]
+fn deposit_chord_into_layer(
+    layer_z_um: i64,
+    start: [f64; 2],
+    end: [f64; 2],
+    volume_mm3: f64,
+    seg_id: u32,
+    line_no: usize,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    let pitch = ctx.policy.cell_pitch_mm;
+    ctx.switch_active_layer(layer_z_um);
+    let layer = &mut ctx.active_layer;
+    let res = traverse_chord_cells(start, end, pitch, |ix, iy, frac| {
+        let key = pack_cell(ix, iy);
+        let vol = frac * volume_mm3;
+        layer
+            .entry(key)
+            .and_modify(|cell| {
+                cell.volume_mm3 += vol;
+                if seg_id > cell.last_seg_id.saturating_add(1) {
+                    cell.has_non_adjacent_overlap = true;
+                }
+                cell.last_seg_id = seg_id;
+            })
+            .or_insert(CellAccum {
+                volume_mm3: vol,
+                last_seg_id: seg_id,
+                first_line: line_no as u32,
+                has_non_adjacent_overlap: false,
+            });
+    });
+    if res.is_err() {
+        ctx.record(Finding {
+            check: CheckId::LocalizedDeposition,
+            severity: Verdict::Fail,
+            code: "crossing_budget_exceeded".to_owned(),
+            line: line_no,
+            message: "Depositing chord exceeded spatial cell crossing budget".to_owned(),
+            position_xyz_mm: Some([end[0], end[1], layer_z_um as f64 / 1000.0]),
+            observed: None,
+            limit: None,
+        });
+    }
+}
+
+fn handle_linear_move<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    filament_area: f64,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    let mut x_arg = None;
+    let mut y_arg = None;
+    let mut z_arg = None;
+    let mut e_arg = None;
+    let mut f_arg = None;
+
+    for w in words {
+        let val = match parse_word_f64(w) {
+            Ok(v) => v,
+            Err(code) => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: format!("Invalid numeric argument '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        };
+        match w.as_bytes()[0].to_ascii_uppercase() {
+            b'X' => x_arg = Some(val),
+            b'Y' => y_arg = Some(val),
+            b'Z' => z_arg = Some(val),
+            b'E' => e_arg = Some(val),
+            b'F' => f_arg = Some(val),
+            _ => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Unknown,
+                    code: "unsupported_word".to_owned(),
+                    line: line_no,
+                    message: format!("Unsupported axis/word '{w}' on linear move"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        }
+    }
+
+    if let Some(f) = f_arg {
+        if f <= 0.0 {
+            ctx.record(Finding {
+                check: CheckId::VolumetricFlow,
+                severity: Verdict::Fail,
+                code: "nonpositive_feedrate".to_owned(),
+                line: line_no,
+                message: format!("Feedrate F={f} mm/min must be strictly positive"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(f),
+                limit: Some(0.0),
+            });
+            return;
+        }
+        state.feed_mm_min = Some(f);
+    }
+
+    let (x0, y0, z0, e0) = (state.x, state.y, state.z, state.e);
+    let rel_xyz = state.xyz_mode == AxisMode::Relative;
+    let x1 = x_arg.map_or(x0, |v| if rel_xyz { x0 + v } else { v });
+    let y1 = y_arg.map_or(y0, |v| if rel_xyz { y0 + v } else { v });
+    let z1 = z_arg.map_or(z0, |v| if rel_xyz { z0 + v } else { v });
+    let rel_e = state.e_mode == Some(AxisMode::Relative);
+    let e1 = e_arg.map_or(e0, |v| if rel_e { e0 + v } else { v });
+
+    if !x1.is_finite() || !y1.is_finite() || !z1.is_finite() || !e1.is_finite() {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "non_finite_position".to_owned(),
+            line: line_no,
+            message: "Commanded motion overflowed to non-finite coordinates".to_owned(),
+            position_xyz_mm: None,
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+
+    let xy_dist = (x1 - x0).hypot(y1 - y0);
+    let dist_3d = xy_dist.hypot(z1 - z0);
+    let delta_e = e1 - e0;
+
+    if e_arg.is_some() {
+        check_extrusion_mode_and_thermal(line_no, delta_e, xy_dist > 1e-6, state, ctx);
+    }
+
+    // Update coordinates now so subsequent moves see the true modal state.
+    state.x = x1;
+    state.y = y1;
+    state.z = z1;
+    state.e = e1;
+
+    let moved_xyz = dist_3d > 1e-9;
+    if moved_xyz && (ctx.policy.check_travel_in_build_volume || delta_e > 1e-6) {
+        ctx.check_point_in_build_volume(line_no, [x1, y1, z1]);
+    }
+
+    // Update physical retraction debt (carries across G92!).
+    let (new_debt, deposited_e) = match consume_retraction(state.debt_mm, delta_e) {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let repaid = if delta_e > 0.0 {
+        state.debt_mm.min(delta_e)
+    } else {
+        0.0
+    };
+    state.debt_mm = new_debt;
+
+    if delta_e < -1e-6 && state.debt_mm > ctx.policy.max_retraction_mm + 1e-6 {
+        ctx.record(Finding {
+            check: CheckId::RetractionReset,
+            severity: Verdict::Fail,
+            code: "excessive_retraction".to_owned(),
+            line: line_no,
+            message: format!(
+                "Retraction debt {:.3} mm exceeds limit {:.3} mm",
+                state.debt_mm, ctx.policy.max_retraction_mm
+            ),
+            position_xyz_mm: Some([x1, y1, z1]),
+            observed: Some(state.debt_mm),
+            limit: Some(ctx.policy.max_retraction_mm),
+        });
+    }
+
+    // Stationary extrusion (deretract or prime blob)
+    if xy_dist <= 1e-6 {
+        if deposited_e > 1e-6 {
+            let vol = filament_area * deposited_e;
+            check_flow_and_bead_area(line_no, 0.0, deposited_e, vol, [x1, y1, z1], state, ctx);
+            if state.has_deposited && deposited_e > ctx.policy.max_stationary_extrusion_mm + 1e-6 {
+                ctx.record(Finding {
+                    check: CheckId::RetractionReset,
+                    severity: Verdict::Fail,
+                    code: "stationary_over_unretraction".to_owned(),
+                    line: line_no,
+                    message: format!(
+                        "Stationary extrusion {deposited_e:.3} mm exceeds limit {:.3} mm (double-deretract / reset blob)",
+                        ctx.policy.max_stationary_extrusion_mm
+                    ),
+                    position_xyz_mm: Some([x1, y1, z1]),
+                    observed: Some(deposited_e),
+                    limit: Some(ctx.policy.max_stationary_extrusion_mm),
+                });
+            }
+            state.total_deposited_e += deposited_e;
+            state.total_volume_mm3 += vol;
+        } else if moved_xyz {
+            if let Some(f) = state.feed_mm_min {
+                if f > 0.0 {
+                    state.modeled_time_s += dist_3d / (f / 60.0);
+                }
+            }
+        }
+        return;
+    }
+
+    // Moving XY with positive E while carrying uncompensated retraction debt!
+    if delta_e > 1e-6 && repaid > ctx.policy.max_repay_during_xy_move_mm + 1e-6 {
+        ctx.record(Finding {
+            check: CheckId::RetractionReset,
+            severity: Verdict::Fail,
+            code: "uncompensated_retraction_debt".to_owned(),
+            line: line_no,
+            message: format!(
+                "XY extrusion move repaid {repaid:.3} mm of carried retraction debt (limit {:.3} mm)",
+                ctx.policy.max_repay_during_xy_move_mm
+            ),
+            position_xyz_mm: Some([x0, y0, z0]),
+            observed: Some(repaid),
+            limit: Some(ctx.policy.max_repay_during_xy_move_mm),
+        });
+    }
+
+    if deposited_e <= 1e-7 {
+        if let Some(f) = state.feed_mm_min {
+            if f > 0.0 {
+                state.modeled_time_s += dist_3d / (f / 60.0);
+            }
+        }
+        return;
+    }
+
+    // If debt was partially repaid mid-move, split at repayment parameter before allocating material.
+    let t_start = if repaid > 0.0 && delta_e > 0.0 {
+        (repaid / delta_e).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dep_start = [x0 + t_start * (x1 - x0), y0 + t_start * (y1 - y0)];
+    let dep_end = [x1, y1];
+    let dep_z0 = z0 + t_start * (z1 - z0);
+    let dep_len = (dep_end[0] - dep_start[0]).hypot(dep_end[1] - dep_start[1]).hypot(z1 - dep_z0);
+    if dep_len <= 1e-9 {
+        return;
+    }
+
+    state.has_deposited = true;
+    state.extruding_seg_id = state.extruding_seg_id.saturating_add(1);
+    let seg_id = state.extruding_seg_id;
+    let vol = filament_area * deposited_e;
+    state.total_deposited_e += deposited_e;
+    state.total_volume_mm3 += vol;
+
+    let z_um = check_z_layer_transition(line_no, dep_z0, z1, dep_end, state, ctx);
+    ctx.check_point_in_build_volume(line_no, [dep_start[0], dep_start[1], dep_z0]);
+    ctx.check_line_bores(line_no, dep_start, dep_end, dep_z0, z1);
+    check_flow_and_bead_area(line_no, dep_len, deposited_e, vol, [x1, y1, z1], state, ctx);
+    deposit_chord_into_layer(z_um, dep_start, dep_end, vol, seg_id, line_no, ctx);
+}
+
+fn handle_arc_move<'a>(
+    ccw: bool,
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    filament_area: f64,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    let mut x_arg = None;
+    let mut y_arg = None;
+    let mut z_arg = None;
+    let mut e_arg = None;
+    let mut f_arg = None;
+    let mut i_arg = None;
+    let mut j_arg = None;
+
+    for w in words {
+        let val = match parse_word_f64(w) {
+            Ok(v) => v,
+            Err(code) => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: format!("Invalid numeric arc argument '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        };
+        match w.as_bytes()[0].to_ascii_uppercase() {
+            b'X' => x_arg = Some(val),
+            b'Y' => y_arg = Some(val),
+            b'Z' => z_arg = Some(val),
+            b'E' => e_arg = Some(val),
+            b'F' => f_arg = Some(val),
+            b'I' => i_arg = Some(val),
+            b'J' => j_arg = Some(val),
+            _ => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Unknown,
+                    code: "unsupported_arc_word".to_owned(),
+                    line: line_no,
+                    message: format!("Unsupported arc parameter '{w}' (only incremental I/J XY arcs supported)"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        }
+    }
+
+    if i_arg.is_none() && j_arg.is_none() {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "missing_arc_center".to_owned(),
+            line: line_no,
+            message: "Arc move missing I/J center offsets".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+
+    if let Some(f) = f_arg {
+        if f <= 0.0 {
+            ctx.record(Finding {
+                check: CheckId::VolumetricFlow,
+                severity: Verdict::Fail,
+                code: "nonpositive_feedrate".to_owned(),
+                line: line_no,
+                message: format!("Feedrate F={f} mm/min must be strictly positive"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(f),
+                limit: Some(0.0),
+            });
+            return;
+        }
+        state.feed_mm_min = Some(f);
+    }
+
+    let (x0, y0, z0, e0) = (state.x, state.y, state.z, state.e);
+    let rel_xyz = state.xyz_mode == AxisMode::Relative;
+    let x1 = x_arg.map_or(x0, |v| if rel_xyz { x0 + v } else { v });
+    let y1 = y_arg.map_or(y0, |v| if rel_xyz { y0 + v } else { v });
+    let z1 = z_arg.map_or(z0, |v| if rel_xyz { z0 + v } else { v });
+    let rel_e = state.e_mode == Some(AxisMode::Relative);
+    let e1 = e_arg.map_or(e0, |v| if rel_e { e0 + v } else { v });
+
+    let cx = x0 + i_arg.unwrap_or(0.0);
+    let cy = y0 + j_arg.unwrap_or(0.0);
+    let r0 = (x0 - cx).hypot(y0 - cy);
+    let r1 = (x1 - cx).hypot(y1 - cy);
+    if !r0.is_finite() || r0 <= 1e-6 || r0 >= 10_000.0 || (r0 - r1).abs() >= 0.05 {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "invalid_arc_geometry".to_owned(),
+            line: line_no,
+            message: format!("Invalid arc radii r0={r0:.4} mm, r1={r1:.4} mm"),
+            position_xyz_mm: Some([x0, y0, z0]),
+            observed: Some((r0 - r1).abs()),
+            limit: Some(0.05),
+        });
+        return;
+    }
+
+    let a0 = (y0 - cy).atan2(x0 - cx);
+    let a1 = (y1 - cy).atan2(x1 - cx);
+    let sign = if ccw { 1.0 } else { -1.0 };
+    let raw_sweep = (sign * (a1 - a0)).rem_euclid(TAU);
+    let sweep = sign * if raw_sweep <= 1e-12 { TAU } else { raw_sweep };
+    let arc_xy_len = r0 * sweep.abs();
+    let arc_3d_len = arc_xy_len.hypot(z1 - z0);
+    let delta_e = e1 - e0;
+
+    if e_arg.is_some() {
+        check_extrusion_mode_and_thermal(line_no, delta_e, true, state, ctx);
+    }
+
+    state.x = x1;
+    state.y = y1;
+    state.z = z1;
+    state.e = e1;
+    state.arc_segments += 1;
+
+    // Exact analytic build-volume check at endpoints AND all included cardinal extrema.
+    if ctx.policy.check_travel_in_build_volume || delta_e > 1e-6 {
+        ctx.check_point_in_build_volume(line_no, [x0, y0, z0]);
+        ctx.check_point_in_build_volume(line_no, [x1, y1, z1]);
+        for cardinal in [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2] {
+            if angle_in_sweep(cardinal, a0, sweep) {
+                let frac = angle_fraction(cardinal, a0, sweep);
+                let px = cx + r0 * cardinal.cos();
+                let py = cy + r0 * cardinal.sin();
+                let pz = z0 + frac * (z1 - z0);
+                ctx.check_point_in_build_volume(line_no, [px, py, pz]);
+            }
+        }
+    }
+
+    let (new_debt, deposited_e) = match consume_retraction(state.debt_mm, delta_e) {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let repaid = if delta_e > 0.0 { state.debt_mm.min(delta_e) } else { 0.0 };
+    state.debt_mm = new_debt;
+
+    if delta_e > 1e-6 && repaid > ctx.policy.max_repay_during_xy_move_mm + 1e-6 {
+        ctx.record(Finding {
+            check: CheckId::RetractionReset,
+            severity: Verdict::Fail,
+            code: "uncompensated_retraction_debt".to_owned(),
+            line: line_no,
+            message: format!(
+                "Arc extrusion move repaid {repaid:.3} mm of carried retraction debt (limit {:.3} mm)",
+                ctx.policy.max_repay_during_xy_move_mm
+            ),
+            position_xyz_mm: Some([x0, y0, z0]),
+            observed: Some(repaid),
+            limit: Some(ctx.policy.max_repay_during_xy_move_mm),
+        });
+    }
+
+    if deposited_e <= 1e-7 {
+        if let Some(f) = state.feed_mm_min {
+            if f > 0.0 {
+                state.modeled_time_s += arc_3d_len / (f / 60.0);
+            }
+        }
+        return;
+    }
+
+    state.has_deposited = true;
+    state.extruding_seg_id = state.extruding_seg_id.saturating_add(1);
+    let seg_id = state.extruding_seg_id;
+    let vol = filament_area * deposited_e;
+    state.total_deposited_e += deposited_e;
+    state.total_volume_mm3 += vol;
+
+    let z_um = check_z_layer_transition(line_no, z0, z1, [x1, y1], state, ctx);
+    ctx.check_arc_bores(line_no, [cx, cy], r0, a0, sweep, [x0, y0], [x1, y1], z0, z1);
+    check_flow_and_bead_area(line_no, arc_3d_len, deposited_e, vol, [x1, y1, z1], state, ctx);
+
+    // Subdivide depositing arc cleanly for spatial grid allocation (keeping same seg_id so
+    // consecutive arc chords never trigger a false self-overlap!).
+    let t_start = if repaid > 0.0 && delta_e > 0.0 {
+        (repaid / delta_e).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rem_sweep = sweep * (1.0 - t_start);
+    let start_angle = a0 + sweep * t_start;
+    let max_step = (2.0 * (1.0 - (0.01 / r0).min(0.5)).acos()).clamp(0.01, 0.1);
+    let steps = ((rem_sweep.abs() / max_step).ceil() as usize).clamp(4, 1024);
+    let mut prev = [
+        cx + r0 * start_angle.cos(),
+        cy + r0 * start_angle.sin(),
+    ];
+    let chord_vol = vol / steps as f64;
+    for s in 1..=steps {
+        let theta = start_angle + rem_sweep * (s as f64 / steps as f64);
+        let next = if s == steps {
+            [x1, y1]
+        } else {
+            [cx + r0 * theta.cos(), cy + r0 * theta.sin()]
+        };
+        if prev != next {
+            deposit_chord_into_layer(z_um, prev, next, chord_vol, seg_id, line_no, ctx);
+        }
+        prev = next;
+    }
+}
+
+fn check_spatial_overlaps(ctx: &mut VerifierCtx<'_>) {
+    let cap = ctx.policy.max_cell_overlap_volume_mm3;
+    let pitch = ctx.policy.cell_pitch_mm;
+    let mut hits = Vec::new();
+    for (&z_um, layer) in &ctx.layers {
+        let mut overlap_cells = 0usize;
+        let mut worst: Option<(f64, u32, i32, i32)> = None;
+        for (&key, cell) in layer {
+            if cell.has_non_adjacent_overlap && cell.volume_mm3 > cap + 1e-9 {
+                overlap_cells += 1;
+                let (ix, iy) = unpack_cell(key);
+                if worst.is_none_or(|w| cell.volume_mm3 > w.0) {
+                    worst = Some((cell.volume_mm3, cell.first_line, ix, iy));
+                }
+            }
+        }
+        // Require >= 2 overlapping non-adjacent cells to ignore isolated seam start/end touch points.
+        if overlap_cells >= 2 {
+            if let Some((vol, line, ix, iy)) = worst {
+                hits.push((z_um, overlap_cells, vol, line, ix, iy));
+            }
+        }
+    }
+    for (z_um, count, vol, line, ix, iy) in hits {
+        let z_mm = z_um as f64 / 1000.0;
+        let x_mm = (ix as f64 + 0.5) * pitch;
+        let y_mm = (iy as f64 + 0.5) * pitch;
+        ctx.record(Finding {
+            check: CheckId::LocalizedDeposition,
+            severity: Verdict::Fail,
+            code: "overlapping_bead_collision".to_owned(),
+            line: line as usize,
+            message: format!(
+                "Localized overlapping extrusion across {count} cells at Z={z_mm:.3} mm (peak {vol:.5} mm^3 > {cap:.5} mm^3)"
+            ),
+            position_xyz_mm: Some([x_mm, y_mm, z_mm]),
+            observed: Some(vol),
+            limit: Some(cap),
+        });
+    }
+}
+
+fn check_coarse_islands(
+    curr_z_mm: f64,
+    coarse_pitch: f64,
+    max_overhang_mm: f64,
+    min_ratio: f64,
+    prev_coarse: &FastCellSet,
+    curr_coarse: &FastCellMap<u32>,
+    visited: &mut FastCellSet,
+    queue: &mut VecDeque<u64>,
+) -> Vec<Finding> {
+    let radius = (max_overhang_mm / coarse_pitch).ceil() as i32;
+    visited.clear();
+    let mut violations = Vec::new();
+    for (&seed, &seed_line) in curr_coarse {
+        if !visited.insert(seed) {
+            continue;
+        }
+        queue.clear();
+        queue.push_back(seed);
+        let mut island_cells = 0usize;
+        let mut supported_cells = 0usize;
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut min_line = seed_line;
+
+        while let Some(node) = queue.pop_front() {
+            let (cx, cy) = unpack_cell(node);
+            island_cells += 1;
+            sum_x += (cx as f64 + 0.5) * coarse_pitch;
+            sum_y += (cy as f64 + 0.5) * coarse_pitch;
+            if let Some(&l) = curr_coarse.get(&node) {
+                min_line = min_line.min(l);
+            }
+            // Fast path: check directly underneath (ox=0, oy=0) first before scanning overhang ring.
+            let mut has_support = prev_coarse.contains(&node);
+            if !has_support {
+                'support: for ox in -radius..=radius {
+                    for oy in -radius..=radius {
+                        if ox == 0 && oy == 0 {
+                            continue;
+                        }
+                        if prev_coarse.contains(&pack_cell(cx + ox, cy + oy)) {
+                            has_support = true;
+                            break 'support;
+                        }
+                    }
+                }
+            }
+            if has_support {
+                supported_cells += 1;
+            }
+            for nx in -1..=1 {
+                for ny in -1..=1 {
+                    if nx == 0 && ny == 0 {
+                        continue;
+                    }
+                    let nb = pack_cell(cx + nx, cy + ny);
+                    if curr_coarse.contains_key(&nb) && visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+
+        let ratio = supported_cells as f64 / island_cells as f64;
+        if supported_cells == 0 || ratio < min_ratio {
+            let cx_mm = sum_x / island_cells as f64;
+            let cy_mm = sum_y / island_cells as f64;
+            violations.push(Finding {
+                check: CheckId::LayerSupport,
+                severity: Verdict::Fail,
+                code: "floating_island".to_owned(),
+                line: min_line as usize,
+                message: format!(
+                    "Floating island at Z={curr_z_mm:.3} mm ({supported_cells}/{island_cells} cells supported, ratio {ratio:.3} < {min_ratio:.3})"
+                ),
+                position_xyz_mm: Some([cx_mm, cy_mm, curr_z_mm]),
+                observed: Some(ratio),
+                limit: Some(min_ratio),
+            });
+        }
+    }
+    violations
+}
+
+fn check_layer_support(ctx: &mut VerifierCtx<'_>) {
+    let layer_zs: Vec<i64> = ctx.layers.keys().copied().collect();
+    if layer_zs.is_empty() {
+        return;
+    }
+    let first_z = layer_zs[0] as f64 / 1000.0;
+    if first_z > ctx.policy.max_first_layer_z_mm + 1e-6 {
+        let sample_line = ctx.layers[&layer_zs[0]]
+            .values()
+            .map(|c| c.first_line)
+            .min()
+            .unwrap_or(1) as usize;
+        ctx.record(Finding {
+            check: CheckId::LayerSupport,
+            severity: Verdict::Fail,
+            code: "floating_first_layer".to_owned(),
+            line: sample_line,
+            message: format!(
+                "First depositing layer floats at Z={first_z:.3} mm (limit {:.3} mm)",
+                ctx.policy.max_first_layer_z_mm
+            ),
+            position_xyz_mm: Some([0.0, 0.0, first_z]),
+            observed: Some(first_z),
+            limit: Some(ctx.policy.max_first_layer_z_mm),
+        });
+    }
+
+    let pitch = ctx.policy.cell_pitch_mm;
+    let coarse_pitch = ctx.policy.support_grid_pitch_mm.max(pitch);
+    let stride = (coarse_pitch / pitch).round().max(1.0) as i32;
+
+    let mut prev_coarse = FastCellSet::with_capacity_and_hasher(1024, FxU64BuildHasher);
+    let mut curr_coarse: FastCellMap<u32> = FastCellMap::with_capacity_and_hasher(1024, FxU64BuildHasher);
+    let mut visited = FastCellSet::with_capacity_and_hasher(1024, FxU64BuildHasher);
+    let mut queue = VecDeque::with_capacity(256);
+
+    for &key in ctx.layers[&layer_zs[0]].keys() {
+        let (ix, iy) = unpack_cell(key);
+        prev_coarse.insert(pack_cell(ix.div_euclid(stride), iy.div_euclid(stride)));
+    }
+
+    let mut all_findings = Vec::new();
+    for pair in layer_zs.windows(2) {
+        let prev_z_um = pair[0];
+        let curr_z_um = pair[1];
+        let dz = (curr_z_um - prev_z_um) as f64 / 1000.0;
+        let curr_z_mm = curr_z_um as f64 / 1000.0;
+
+        curr_coarse.clear();
+        for (&key, cell) in &ctx.layers[&curr_z_um] {
+            let (ix, iy) = unpack_cell(key);
+            let ck = pack_cell(ix.div_euclid(stride), iy.div_euclid(stride));
+            curr_coarse
+                .entry(ck)
+                .and_modify(|line| *line = (*line).min(cell.first_line))
+                .or_insert(cell.first_line);
+        }
+
+        if dz > ctx.policy.max_layer_height_mm + 1e-6 {
+            let line = curr_coarse.values().copied().min().unwrap_or(1) as usize;
+            all_findings.push(Finding {
+                check: CheckId::LayerSupport,
+                severity: Verdict::Fail,
+                code: "unsupported_layer_gap".to_owned(),
+                line,
+                message: format!(
+                    "Unsupported layer gap of {dz:.3} mm between Z={:.3} and Z={curr_z_mm:.3} mm",
+                    prev_z_um as f64 / 1000.0
+                ),
+                position_xyz_mm: Some([0.0, 0.0, curr_z_mm]),
+                observed: Some(dz),
+                limit: Some(ctx.policy.max_layer_height_mm),
+            });
+        } else {
+            all_findings.extend(check_coarse_islands(
+                curr_z_mm,
+                coarse_pitch,
+                ctx.policy.max_overhang_mm,
+                ctx.policy.min_island_support_ratio,
+                &prev_coarse,
+                &curr_coarse,
+                &mut visited,
+                &mut queue,
+            ));
+        }
+
+        prev_coarse.clear();
+        for &k in curr_coarse.keys() {
+            prev_coarse.insert(k);
+        }
+    }
+
+    for f in all_findings {
+        ctx.record(f);
+    }
+}
+
+fn compare_against_reference(ctx: &mut VerifierCtx<'_>, reference: &ReferenceField) -> (f64, f64) {
+    let mut total_excess = 0.0_f64;
+    let mut total_deficit = 0.0_f64;
+    let pitch = ctx.policy.cell_pitch_mm;
+    let min_cell_diff = ctx.policy.min_cell_excess_mm3;
+    let max_ratio = ctx.policy.max_local_excess_ratio;
+    let min_ratio = ctx.policy.min_local_ratio;
+
+    let mut all_layers: Vec<i64> = ctx
+        .layers
+        .keys()
+        .chain(reference.layers.keys())
+        .copied()
+        .collect();
+    all_layers.sort_unstable();
+    all_layers.dedup();
+
+    let mut worst_excess: Option<(f64, i64, i32, i32, usize)> = None;
+    let mut worst_deficit: Option<(f64, i64, i32, i32, usize)> = None;
+    let mut layer_z_mismatches = Vec::new();
+
+    for z_um in all_layers {
+        let act_layer = ctx.layers.get(&z_um);
+        let ref_layer = reference.layers.get(&z_um);
+        match (act_layer, ref_layer) {
+            (Some(act), None) => {
+                let sample_line = act.values().map(|c| c.first_line).min().unwrap_or(1) as usize;
+                layer_z_mismatches.push((z_um, sample_line, "unexpected_actual_layer"));
+                for (&k, cell) in act {
+                    total_excess += cell.volume_mm3;
+                    if cell.volume_mm3 > min_cell_diff
+                        && worst_excess.is_none_or(|w| cell.volume_mm3 > w.0)
+                    {
+                        let (ix, iy) = unpack_cell(k);
+                        worst_excess = Some((cell.volume_mm3, z_um, ix, iy, cell.first_line as usize));
+                    }
+                }
+            }
+            (None, Some(ref_m)) => {
+                layer_z_mismatches.push((z_um, 0, "missing_reference_layer"));
+                for (&k, &vol) in ref_m {
+                    total_deficit += vol;
+                    if vol > min_cell_diff && worst_deficit.is_none_or(|w| vol > w.0) {
+                        let (ix, iy) = unpack_cell(k);
+                        worst_deficit = Some((vol, z_um, ix, iy, 0));
+                    }
+                }
+            }
+            (Some(act), Some(ref_m)) => {
+                for (&k, cell) in act {
+                    let exp = ref_m.get(&k).copied().unwrap_or(0.0);
+                    let diff = cell.volume_mm3 - exp;
+                    if diff > 0.0 {
+                        total_excess += diff;
+                        let ratio_bad = exp == 0.0 || cell.volume_mm3 > exp * max_ratio;
+                        if diff > min_cell_diff
+                            && ratio_bad
+                            && worst_excess.is_none_or(|w| diff > w.0)
+                        {
+                            let (ix, iy) = unpack_cell(k);
+                            worst_excess = Some((diff, z_um, ix, iy, cell.first_line as usize));
+                        }
+                    } else if diff < 0.0 {
+                        let def = -diff;
+                        total_deficit += def;
+                        let ratio_bad = exp > 0.0 && cell.volume_mm3 < exp * min_ratio;
+                        if def > min_cell_diff
+                            && ratio_bad
+                            && worst_deficit.is_none_or(|w| def > w.0)
+                        {
+                            let (ix, iy) = unpack_cell(k);
+                            worst_deficit = Some((def, z_um, ix, iy, cell.first_line as usize));
+                        }
+                    }
+                }
+                for (&k, &exp) in ref_m {
+                    if !act.contains_key(&k) && exp > 0.0 {
+                        total_deficit += exp;
+                        if exp > min_cell_diff && worst_deficit.is_none_or(|w| exp > w.0) {
+                            let (ix, iy) = unpack_cell(k);
+                            worst_deficit = Some((exp, z_um, ix, iy, 0));
+                        }
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    for (z_um, line, code) in layer_z_mismatches {
+        let z_mm = z_um as f64 / 1000.0;
+        ctx.record(Finding {
+            check: CheckId::ZHeightIntegrity,
+            severity: Verdict::Fail,
+            code: code.to_owned(),
+            line,
+            message: format!("Actual depositing layer Z={z_mm:.3} mm disagrees with reference layers"),
+            position_xyz_mm: Some([0.0, 0.0, z_mm]),
+            observed: Some(z_mm),
+            limit: None,
+        });
+    }
+
+    let excess_fail = total_excess > ctx.policy.max_total_excess_mm3 || worst_excess.is_some();
+    let deficit_fail = total_deficit > ctx.policy.max_total_deficit_mm3 || worst_deficit.is_some();
+
+    if excess_fail {
+        if let Some((diff, z_um, ix, iy, line)) = worst_excess {
+            ctx.record(Finding {
+                check: CheckId::LocalizedDeposition,
+                severity: Verdict::Fail,
+                code: "reference_localized_excess".to_owned(),
+                line,
+                message: format!(
+                    "Localized excess +{diff:.5} mm^3 at cell ({ix}, {iy}), total positive excess {total_excess:.5} mm^3"
+                ),
+                position_xyz_mm: Some([
+                    (ix as f64 + 0.5) * pitch,
+                    (iy as f64 + 0.5) * pitch,
+                    z_um as f64 / 1000.0,
+                ]),
+                observed: Some(total_excess),
+                limit: Some(ctx.policy.max_total_excess_mm3),
+            });
+        } else {
+            ctx.record(Finding {
+                check: CheckId::LocalizedDeposition,
+                severity: Verdict::Fail,
+                code: "reference_total_excess".to_owned(),
+                line: 0,
+                message: format!(
+                    "Total positive excess {total_excess:.5} mm^3 exceeds limit {:.5} mm^3",
+                    ctx.policy.max_total_excess_mm3
+                ),
+                position_xyz_mm: None,
+                observed: Some(total_excess),
+                limit: Some(ctx.policy.max_total_excess_mm3),
+            });
+        }
+    }
+
+    if deficit_fail {
+        if let Some((def, z_um, ix, iy, line)) = worst_deficit {
+            ctx.record(Finding {
+                check: CheckId::LocalizedDeposition,
+                severity: Verdict::Fail,
+                code: "reference_localized_deficit".to_owned(),
+                line,
+                message: format!(
+                    "Localized deficit -{def:.5} mm^3 at cell ({ix}, {iy}), total negative deficit {total_deficit:.5} mm^3"
+                ),
+                position_xyz_mm: Some([
+                    (ix as f64 + 0.5) * pitch,
+                    (iy as f64 + 0.5) * pitch,
+                    z_um as f64 / 1000.0,
+                ]),
+                observed: Some(total_deficit),
+                limit: Some(ctx.policy.max_total_deficit_mm3),
+            });
+        }
+    }
+
+    if excess_fail && deficit_fail {
+        let line = worst_excess
+            .map(|w| w.4)
+            .or_else(|| worst_deficit.map(|w| w.4))
+            .unwrap_or(0);
+        ctx.record(Finding {
+            check: CheckId::CompensatingDeposition,
+            severity: Verdict::Fail,
+            code: "compensating_excess_deficit".to_owned(),
+            line,
+            message: format!(
+                "Non-cancelling spatial errors: +{total_excess:.5} mm^3 excess and -{total_deficit:.5} mm^3 deficit"
+            ),
+            position_xyz_mm: None,
+            observed: Some(total_excess + total_deficit),
+            limit: Some(ctx.policy.max_total_excess_mm3 + ctx.policy.max_total_deficit_mm3),
+        });
+    }
+
+    (total_excess, total_deficit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retraction_and_reset_matches_deposition_model() {
+        let mut debt = 0.0;
+        let mut deposited = 0.0;
+        let mut last = 0.0;
+        for (mode, val) in [
+            ("move", 2.0),
+            ("move", 1.0),
+            ("reset", 0.0),
+            ("move", 0.5),
+            ("move", 2.0),
+        ] {
+            if mode == "move" {
+                let (d, pos) = consume_retraction(debt, val - last).unwrap();
+                debt = d;
+                deposited += pos;
+            }
+            last = val;
+        }
+        assert!((debt - 0.0).abs() < 1e-12);
+        assert!((deposited - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn grid_allocation_matches_deposition_model_conservation_and_symmetry() {
+        let mut points = Vec::new();
+        for x in -2..=2 {
+            for y in -2..=2 {
+                points.push([x as f64, y as f64]);
+            }
+        }
+        let amount = 17.0 / 5.0;
+        for &a in &points {
+            for &b in &points {
+                if a != b {
+                    let fwd = allocate_chord_cells(a, b, amount, 1.0).unwrap();
+                    let rev = allocate_chord_cells(b, a, amount, 1.0).unwrap();
+                    let sum: f64 = fwd.values().sum();
+                    assert!((sum - amount).abs() < 1e-11, "sum={sum} expected={amount}");
+                    assert_eq!(fwd.len(), rev.len());
+                    for (k, v) in &fwd {
+                        assert!((v - rev[k]).abs() < 1e-11);
+                    }
+                }
+            }
+        }
+        let row = allocate_chord_cells([-1.0, 0.0], [2.0, 0.0], 3.0, 1.0).unwrap();
+        assert_eq!(row.len(), 3);
+        for x in [-1, 0, 1] {
+            assert!((row[&(x, 0)] - 1.0).abs() < 1e-12);
+        }
+        let diag = allocate_chord_cells([0.0, 0.0], [2.0, 2.0], 4.0, 1.0).unwrap();
+        assert_eq!(diag.len(), 2);
+        assert!((diag[&(0, 0)] - 2.0).abs() < 1e-12);
+        assert!((diag[&(1, 1)] - 2.0).abs() < 1e-12);
+
+        // Cancelling error check matching `test_cancelling_errors` in `spec/models/deposition.py`.
+        let nominal = allocate_chord_cells([0.0, 0.0], [2.0, 0.0], 4.0, 1.0).unwrap();
+        let mut changed = BTreeMap::new();
+        changed.insert((0, 0), 3.0);
+        changed.insert((1, 0), 1.0);
+        let (exc, def) = field_deviations(&nominal, &changed);
+        assert!((exc - 1.0).abs() < 1e-12);
+        assert!((def - 1.0).abs() < 1e-12);
+    }
+}
