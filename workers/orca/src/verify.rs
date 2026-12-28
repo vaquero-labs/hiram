@@ -11,6 +11,7 @@ use crate::{
     protocol::{MAX_HEADER, MAX_OUTPUT, digest, identifier, object},
     sha256,
 };
+use hiram_verify_math::{cr_acos, cr_atan2, cr_cos, cr_hypot, cr_sin};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -293,6 +294,25 @@ impl VerifyPolicy {
             z_max_mm: 6.5,
         });
         policy
+    }
+
+    /// Pinned 2nd locked printer profile policy: Bambu Lab P1S / X1C (0.4 mm PLA, 256x256x256 mm).
+    pub fn bambu_p1s_pla() -> Self {
+        let reg = crate::profiles::PrinterProfileRegistry::locked();
+        reg.get(crate::profiles::BAMBU_P1S_ID)
+            .expect("built-in P1S profile registered")
+            .to_verify_policy()
+    }
+
+    /// Build a validated `VerifyPolicy` from a table-driven `PrinterProfile`.
+    pub fn for_printer_profile(profile: &crate::profiles::PrinterProfile) -> Self {
+        profile.to_verify_policy()
+    }
+
+    /// Look up a locked printer profile by canonical ID and return its `VerifyPolicy`.
+    pub fn for_profile_id(id: &str) -> Result<Self> {
+        let reg = crate::profiles::PrinterProfileRegistry::locked();
+        Ok(reg.get(id)?.to_verify_policy())
     }
 
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -1432,7 +1452,7 @@ impl<'a> VerifierCtx<'a> {
             };
             let px = a[0] + t * dx;
             let py = a[1] + t * dy;
-            let dist = (px - cx).hypot(py - cy);
+            let dist = cr_hypot(px - cx, py - cy);
             if dist < bore.radius_mm - 1e-9 {
                 self.record(Finding {
                     check: CheckId::BoreClearance,
@@ -1474,26 +1494,26 @@ impl<'a> VerifierCtx<'a> {
             }
             let bx = bore.center_xy_mm[0];
             let by = bore.center_xy_mm[1];
-            let mut best_dist = (start[0] - bx).hypot(start[1] - by);
+            let mut best_dist = cr_hypot(start[0] - bx, start[1] - by);
             let mut best_pt = [start[0], start[1], z0];
-            let end_dist = (end[0] - bx).hypot(end[1] - by);
+            let end_dist = cr_hypot(end[0] - bx, end[1] - by);
             if end_dist < best_dist {
                 best_dist = end_dist;
                 best_pt = [end[0], end[1], z1];
             }
             let dx = bx - center[0];
             let dy = by - center[1];
-            let dc = dx.hypot(dy);
+            let dc = cr_hypot(dx, dy);
             if dc < 1e-12 {
                 if radius < best_dist {
                     best_dist = radius;
                     best_pt = [start[0], start[1], z0];
                 }
             } else {
-                let theta = dy.atan2(dx);
+                let theta = cr_atan2(dy, dx);
                 if angle_in_sweep(theta, a0, sweep) {
-                    let px = center[0] + radius * theta.cos();
-                    let py = center[1] + radius * theta.sin();
+                    let px = center[0] + radius * cr_cos(theta);
+                    let py = center[1] + radius * cr_sin(theta);
                     let d = (dc - radius).abs();
                     if d < best_dist {
                         best_dist = d;
@@ -2560,8 +2580,8 @@ fn handle_linear_move<'a>(
         return;
     }
 
-    let xy_dist = (x1 - x0).hypot(y1 - y0);
-    let dist_3d = xy_dist.hypot(z1 - z0);
+    let xy_dist = cr_hypot(x1 - x0, y1 - y0);
+    let dist_3d = if z1 == z0 { xy_dist } else { cr_hypot(xy_dist, z1 - z0) };
     let delta_e = e1 - e0;
 
     if e_arg.is_some() {
@@ -2674,7 +2694,12 @@ fn handle_linear_move<'a>(
     let dep_start = [x0 + t_start * (x1 - x0), y0 + t_start * (y1 - y0)];
     let dep_end = [x1, y1];
     let dep_z0 = z0 + t_start * (z1 - z0);
-    let dep_len = (dep_end[0] - dep_start[0]).hypot(dep_end[1] - dep_start[1]).hypot(z1 - dep_z0);
+    let dep_len = if t_start == 0.0 {
+        dist_3d
+    } else {
+        let dxy = cr_hypot(dep_end[0] - dep_start[0], dep_end[1] - dep_start[1]);
+        if z1 == dep_z0 { dxy } else { cr_hypot(dxy, z1 - dep_z0) }
+    };
     if dep_len <= 1e-9 {
         return;
     }
@@ -2791,8 +2816,8 @@ fn handle_arc_move<'a>(
 
     let cx = x0 + i_arg.unwrap_or(0.0);
     let cy = y0 + j_arg.unwrap_or(0.0);
-    let r0 = (x0 - cx).hypot(y0 - cy);
-    let r1 = (x1 - cx).hypot(y1 - cy);
+    let r0 = cr_hypot(x0 - cx, y0 - cy);
+    let r1 = cr_hypot(x1 - cx, y1 - cy);
     if !r0.is_finite() || r0 <= 1e-6 || r0 >= 10_000.0 || (r0 - r1).abs() >= 0.05 {
         ctx.record(Finding {
             check: CheckId::ModalCoverage,
@@ -2807,13 +2832,13 @@ fn handle_arc_move<'a>(
         return;
     }
 
-    let a0 = (y0 - cy).atan2(x0 - cx);
-    let a1 = (y1 - cy).atan2(x1 - cx);
+    let a0 = cr_atan2(y0 - cy, x0 - cx);
+    let a1 = cr_atan2(y1 - cy, x1 - cx);
     let sign = if ccw { 1.0 } else { -1.0 };
     let raw_sweep = (sign * (a1 - a0)).rem_euclid(TAU);
     let sweep = sign * if raw_sweep <= 1e-12 { TAU } else { raw_sweep };
     let arc_xy_len = r0 * sweep.abs();
-    let arc_3d_len = arc_xy_len.hypot(z1 - z0);
+    let arc_3d_len = if z1 == z0 { arc_xy_len } else { cr_hypot(arc_xy_len, z1 - z0) };
     let delta_e = e1 - e0;
 
     if e_arg.is_some() {
@@ -2833,8 +2858,8 @@ fn handle_arc_move<'a>(
         for cardinal in [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2] {
             if angle_in_sweep(cardinal, a0, sweep) {
                 let frac = angle_fraction(cardinal, a0, sweep);
-                let px = cx + r0 * cardinal.cos();
-                let py = cy + r0 * cardinal.sin();
+                let px = cx + r0 * cr_cos(cardinal);
+                let py = cy + r0 * cr_sin(cardinal);
                 let pz = z0 + frac * (z1 - z0);
                 ctx.check_point_in_build_volume(line_no, [px, py, pz]);
             }
@@ -2893,11 +2918,11 @@ fn handle_arc_move<'a>(
     };
     let rem_sweep = sweep * (1.0 - t_start);
     let start_angle = a0 + sweep * t_start;
-    let max_step = (2.0 * (1.0 - (0.01 / r0).min(0.5)).acos()).clamp(0.01, 0.1);
+    let max_step = (2.0 * cr_acos(1.0 - (0.01 / r0).min(0.5))).clamp(0.01, 0.1);
     let steps = ((rem_sweep.abs() / max_step).ceil() as usize).clamp(4, 1024);
     let mut prev = [
-        cx + r0 * start_angle.cos(),
-        cy + r0 * start_angle.sin(),
+        cx + r0 * cr_cos(start_angle),
+        cy + r0 * cr_sin(start_angle),
     ];
     let chord_vol = vol / steps as f64;
     for s in 1..=steps {
@@ -2905,7 +2930,7 @@ fn handle_arc_move<'a>(
         let next = if s == steps {
             [x1, y1]
         } else {
-            [cx + r0 * theta.cos(), cy + r0 * theta.sin()]
+            [cx + r0 * cr_cos(theta), cy + r0 * cr_sin(theta)]
         };
         if prev != next {
             deposit_chord_into_layer(z_um, prev, next, chord_vol, seg_id, line_no, ctx);

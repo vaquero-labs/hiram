@@ -69,6 +69,7 @@ name = "hiram-orca"
 version = "0.0.2-beta"
 dependencies = [
  "hiram-runtime",
+ "hiram-verify-math",
  "libc",
  "roxmltree",
  "serde",

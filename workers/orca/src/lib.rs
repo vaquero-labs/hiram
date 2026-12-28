@@ -7,6 +7,8 @@ pub mod archive;
 pub mod inspect;
 pub mod platform;
 #[forbid(unsafe_code)]
+pub mod profiles;
+#[forbid(unsafe_code)]
 pub mod project;
 #[forbid(unsafe_code)]
 pub mod verify;
