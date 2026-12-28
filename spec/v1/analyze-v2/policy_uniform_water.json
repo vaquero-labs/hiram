@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "kind": "analyze-v2-policy.v1",
+  "stlChordMm": 0.005,
+  "requireClosedSolid": true,
+  "coincidentPolicy": "occurrence_sum",
+  "density": {
+    "mode": "uniform",
+    "densityGPerMm3": 0.001,
+    "source": "water-control-1g-cm3"
+  }
+}

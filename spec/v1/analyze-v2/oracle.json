@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "kind": "analyze-v2.oracle.v1",
+  "cases": [
+    {
+      "id": "box_uniform_mass_com",
+      "category": "positive",
+      "step": "box.step",
+      "policy": "policy_uniform_water.json",
+      "expectedState": "succeeded",
+      "expectedHttpStatus": 200,
+      "expectedErrorCode": null,
+      "expectedVolumeMm3": 144000.0,
+      "expectedAreaMm2": 22480.0,
+      "expectedMassG": 144.0,
+      "expectedCenterOfMassMm": [
+        50.0,
+        40.0,
+        -11.0
+      ],
+      "expectedGeometricCentroidMm": [
+        50.0,
+        40.0,
+        -11.0
+      ],
+      "expectedStlWatertight": true,
+      "expectedStlChordMm": 0.005
+    },
+    {
+      "id": "pair_per_occurrence_mass_com",
+      "category": "positive",
+      "step": "pair.step",
+      "policy": "policy_per_occurrence_pair.json",
+      "expectedState": "succeeded",
+      "expectedHttpStatus": 200,
+      "expectedErrorCode": null,
+      "expectedVolumeMm3": 12000.0,
+      "expectedAreaMm2": 4400.0,
+      "expectedMassG": 24.0,
+      "expectedCenterOfMassMm": [
+        35.0,
+        10.0,
+        15.0
+      ],
+      "expectedGeometricCentroidMm": [
+        25.0,
+        10.0,
+        15.0
+      ],
+      "expectedStlWatertight": true,
+      "expectedStlChordMm": 0.005
+    },
+    {
+      "id": "box_certified_stl_no_density",
+      "category": "positive",
+      "step": "box.step",
+      "policy": "policy_certified_stl.json",
+      "expectedState": "succeeded",
+      "expectedHttpStatus": 200,
+      "expectedErrorCode": null,
+      "expectedVolumeMm3": 144000.0,
+      "expectedAreaMm2": 22480.0,
+      "expectedMassG": null,
+      "expectedGeometricCentroidMm": [
+        50.0,
+        40.0,
+        -11.0
+      ],
+      "expectedStlWatertight": true,
+      "expectedStlChordMm": 0.005
+    },
+    {
+      "id": "neg_bad_density_zero",
+      "category": "negative_put_policy",
+      "step": "box.step",
+      "policy": "neg_policy_bad_density_zero.json",
+      "expectedState": "rejected",
+      "expectedHttpStatus": 400,
+      "expectedErrorCode": "bad_density"
+    },
+    {
+      "id": "neg_bad_density_negative",
+      "category": "negative_put_policy",
+      "step": "box.step",
+      "policy": "neg_policy_bad_density_negative.json",
+      "expectedState": "rejected",
+      "expectedHttpStatus": 400,
+      "expectedErrorCode": "bad_density"
+    },
+    {
+      "id": "neg_bad_density_unmatched_occurrence",
+      "category": "negative_execution",
+      "step": "pair.step",
+      "policy": "neg_policy_bad_density_unmatched.json",
+      "expectedState": "failed",
+      "expectedHttpStatus": 400,
+      "expectedErrorCode": "bad_density"
+    },
+    {
+      "id": "neg_open_shell_invalid_geometry",
+      "category": "negative_execution",
+      "step": "open_shell_box.step",
+      "policy": "policy_uniform_water.json",
+      "expectedState": "failed",
+      "expectedHttpStatus": 422,
+      "expectedErrorCode": "invalid_geometry"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "kind": "verify-v2-policy.v1",
+  "controllerPolicy": {
+    "policyVersion": 1,
+    "dialect": "heidenhain-tnc-v1",
+    "rapidInterpolation": "linear_only",
+    "toolLengthOffsetsMm": {},
+    "workOffsets": {},
+    "chipBreakRetractMm": 1.0,
+    "maxCyclePecks": 2048,
+    "requireMatchingHRegister": false,
+    "toolDiametersMm": {
+      "1": 10.0
+    }
+  },
+  "modelReference": {
+    "stepSha256": "997910b7b2e358325602177ef20237d45f58a09041e007d532d256f23d58854d",
+    "stepBytes": 15463,
+    "fidelity": "certified_mesh",
+    "epsChordMm": 0.005,
+    "modelToSetup": [
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  }
+}
