@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "hiram-wasm-host"
+version = "0.0.2-beta"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Isolated opt-in WASM sandbox host & WIT (hiram:toolchain@1.1.0) conformance workspace"
+
+[features]
+default = []
+# Opt-in Wasmtime execution gate: offline builds use the `wasmtime` CLI subprocess
+# driver when `wasmtime` is installed on PATH; online embedding can uncomment
+# `wasmtime = { version = "29", optional = true, features = ["component-model", "cranelift"] }`
+# here without ever bloating root `Cargo.toml` or root `vendor/`.
+wasmtime = []
+
+[dependencies]
+hiram-verify-kernel = { path = "../../crates/verify-kernel" }
