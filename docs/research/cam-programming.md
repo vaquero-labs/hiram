@@ -4,6 +4,8 @@ Research note · 27 December 2026 · Hiram `d22a820` · Faenor Core `c4f19a8` ·
 
 [Delivery targets](../cam/README.md) · [Technical task list](../cam/work-packages.csv) · [Implementation plan](../cam/implementation.md)
 
+For the native worker at `dc2c59f`, see the [forward-deployed integration findings](forward-deployed.md) and [delivery tasks](../forward-deployed/README.md). This earlier baseline predates the native verifier and Core review migration.
+
 **Build the first workflow around a programmer revising an existing NC program for one held 3-axis setup.** Give the programmer a durable record of the part, setup, tools, program, checks and review. Accept files from the shop’s existing CAM system first. Add a pinned CamCraft worker as a second producer once both paths can use the same independent checks.
 
 Keep the current local stack. Core owns revisions, dependencies, decisions and the long-term archive. Hiram owns bounded computations and their receipts. A controller remains outside both retry loops. The first pilot ends with a reviewed package and the CNC order still on hold.

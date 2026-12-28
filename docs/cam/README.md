@@ -4,6 +4,8 @@
 
 [Technical task list](work-packages.csv) · [Implementation plan](implementation.md) · [Research and baseline tests](../research/cam-programming.md)
 
+For follow-up work on the native profiles, use the [forward-deployed delivery plan](../forward-deployed/README.md) and its [reproducible findings](../research/forward-deployed.md).
+
 The original plan targets Hiram `d22a820` and Faenor Core `c4f19a8`.
 The [native worker](../../workers/cam/README.md) now supports `analyze.v1` and
 `verify.v1`. The imported NC path has passed the local recovery, API and review
