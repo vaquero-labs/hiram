@@ -1,4 +1,5 @@
-//! One executable, with isolated worker processes and legacy argv[0] aliases.
+//! One executable, with unified API server/clients, isolated worker processes,
+//! and legacy argv[0] aliases.
 use std::{
     env,
     os::unix::process::CommandExt,
@@ -6,15 +7,32 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const HELP: &str = "Hiram · local manufacturing workers
+const HELP: &str = "Hiram · local manufacturing toolchain
 
-  hiram orca <command>    Slice approved 3MF plates
-  hiram cam <command>     Analyze approved STEP solids
-  hiram cam verify <cmd>  Check external 3-axis NC programs
+  hiram serve [options]   Start authenticated loopback REST API over local workers
+  hiram api <M> <PATH>    Send authenticated API discovery or raw requests
+  hiram file <command>    Analyze, measure, or convert approved CAD files
+  hiram fdm <command>     Slice approved 3MF plates via the unified API
+  hiram mcp serve         Run scoped stdio JSON-RPC MCP tool server
+  hiram orca <command>    Direct Orca worker (demo, slice, doctor, serve)
+  hiram cam <command>     Direct CAM worker (demo, doctor, serve, verify)
+  hiram cam verify <cmd>  Verify NC programs (worker serve/doctor or API --program)
   hiram perf              Show verified benchmark results
   hiram notices           Show license and dependency notices
 
-Use hiram orca --help or hiram cam --help for worker commands.";
+Use hiram <subcommand> --help for command options.";
+
+fn collect_utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, ExitCode> {
+    let mut argv = Vec::new();
+    for arg in args {
+        let Ok(arg) = arg.into_string() else {
+            eprintln!("Expected UTF-8 arguments");
+            return Err(ExitCode::from(2));
+        };
+        argv.push(arg);
+    }
+    Ok(argv)
+}
 
 fn main() -> ExitCode {
     let mut args = env::args_os();
@@ -28,6 +46,42 @@ fn main() -> ExitCode {
     let name = match command.as_ref().and_then(|s| s.to_str()) {
         Some("orca") => "orca",
         Some("cam") => "cam",
+        Some("serve") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::serve_entry(&argv),
+                Err(code) => code,
+            };
+        }
+        Some("api") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::api_entry(&argv),
+                Err(code) => code,
+            };
+        }
+        Some("file") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::file_entry(&argv),
+                Err(code) => code,
+            };
+        }
+        Some("fdm") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::fdm_entry(&argv),
+                Err(code) => code,
+            };
+        }
+        Some("mcp") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::mcp_entry(&argv),
+                Err(code) => code,
+            };
+        }
+        Some("codegen") => {
+            return match collect_utf8(args) {
+                Ok(argv) => hiram_gateway::cli::codegen_entry(&argv),
+                Err(code) => code,
+            };
+        }
         Some("perf") if args.len() == 0 => {
             print!("{}", include_str!("performance.txt"));
             return ExitCode::SUCCESS;
@@ -55,6 +109,20 @@ fn main() -> ExitCode {
         }
     };
 
+    let argv = match collect_utf8(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+
+    // Route `hiram cam verify --program ... --context ...` to the unified API client,
+    // while strictly preserving `hiram cam verify serve` and `hiram cam verify doctor`.
+    if name == "cam"
+        && argv.first().map(String::as_str) == Some("verify")
+        && argv.iter().any(|a| a == "--program")
+    {
+        return hiram_gateway::cli::cam_verify_api_entry(&argv[1..]);
+    }
+
     // Explicit source overrides preserve checkout pinning. By default run the
     // linked code even when the user renames the binary or puts files beside it.
     let (source, other) = if name == "orca" {
@@ -62,14 +130,6 @@ fn main() -> ExitCode {
     } else {
         ("HIRAM_CAM_SOURCE_ROOT", "HIRAM_ORCA_")
     };
-    let mut argv = Vec::new();
-    for arg in args {
-        let Ok(arg) = arg.into_string() else {
-            eprintln!("Expected UTF-8 arguments");
-            return ExitCode::from(2);
-        };
-        argv.push(arg);
-    }
     let remove: Vec<_> = env::vars_os()
         .map(|(k, _)| k)
         .filter(|k| k.as_encoded_bytes().starts_with(other.as_bytes()))

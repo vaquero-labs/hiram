@@ -1,0 +1,156 @@
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+import { HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import type {
+  ArtifactDescriptor,
+  AsyncOperationResponse,
+  CapabilitiesResponse,
+  OperationEvent,
+} from "./types.ts";
+
+function toBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64");
+}
+
+function decodeJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
+
+export class HiramClient {
+  private readonly tx: HttpTransport;
+
+  constructor(baseUrl: string, token: string) {
+    this.tx = new HttpTransport(baseUrl, token);
+  }
+
+  async capabilities(): Promise<CapabilitiesResponse> {
+    const res = await this.tx.request("GET", "/v1/capabilities");
+    return decodeJson<CapabilitiesResponse>(res.bytes);
+  }
+
+  private async postOp(
+    path: string,
+    key: string,
+    payload: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      path,
+      { "Content-Type": "application/json", "Idempotency-Key": key },
+      JSON.stringify(payload),
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  fileAnalyze(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/analyze", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+    });
+  }
+
+  fileVolume(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/volume", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      outputUnit: "mm3",
+    });
+  }
+
+  fileSurfaceArea(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/surface-area", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      outputUnit: "mm2",
+    });
+  }
+
+  fileConvert(
+    key: string,
+    targetFormat: string,
+    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      sourceFormat: "step",
+      targetFormat,
+      policy: "preview-v1",
+    };
+    if (options.stepBytes) payload["stepBase64"] = toBase64(options.stepBytes);
+    if (options.sourceAnalysisKey) payload["sourceAnalysisKey"] = options.sourceAnalysisKey;
+    return this.postOp("/v1/file/convert", key, payload);
+  }
+
+  camVerify(
+    key: string,
+    programBytes: Uint8Array,
+    contextBytes: Uint8Array,
+    referenceBytes?: Uint8Array,
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      programBase64: toBase64(programBytes),
+      contextBase64: toBase64(contextBytes),
+    };
+    if (referenceBytes) payload["referenceBase64"] = toBase64(referenceBytes);
+    return this.postOp("/v1/cam/verify", key, payload);
+  }
+
+  fdmSlice(
+    key: string,
+    projectBytes: Uint8Array,
+    planSha256: string,
+    plate = 1,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/fdm/slice", key, {
+      projectBase64: toBase64(projectBytes),
+      plate,
+      planSha256,
+    });
+  }
+
+  async lookupOperation(key: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}`);
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async cancelOperation(key: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      `/v1/async/operations/${key}/cancel`,
+      { "Content-Type": "application/json" },
+      "{}",
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async getReceipt(key: string, expectedSha256?: string): Promise<Uint8Array> {
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/receipt`);
+    verifyBytes(res.bytes, expectedSha256 ?? res.headers.get("x-hiram-receipt-sha256"));
+    return res.bytes;
+  }
+
+  async getArtifact(key: string, role: string): Promise<{ bytes: Uint8Array; sha256: string }> {
+    const receiptBytes = await this.getReceipt(key);
+    const receipt = decodeJson<{ artifacts: ArtifactDescriptor[] }>(receiptBytes);
+    const desc = receipt.artifacts.find((a) => a.role === role);
+    if (!desc) throw new Error(`role ${role} missing from verified receipt`);
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/artifacts/${role}`);
+    const sha256 = verifyBytes(res.bytes, desc.sha256, desc.bytes);
+    return { bytes: res.bytes, sha256 };
+  }
+
+  async ackOperation(key: string, receiptSha256: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      `/v1/async/operations/${key}/ack`,
+      { "Content-Type": "application/json" },
+      JSON.stringify({ receiptSha256 }),
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+    const hdrs: Record<string, string> = {};
+    if (lastEventId) hdrs["Last-Event-ID"] = lastEventId;
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/events`, hdrs);
+    return parseSseEvents(new TextDecoder().decode(res.bytes));
+  }
+}

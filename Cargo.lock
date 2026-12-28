@@ -7,7 +7,10 @@ name = "hiram"
 version = "0.0.2-beta"
 dependencies = [
  "hiram-cam",
+ "hiram-gateway",
  "hiram-orca",
+ "hiram-wire",
+ "serde_json",
 ]
 
 [[package]]
@@ -20,12 +23,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiram-client"
+version = "0.0.2-beta"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hiram-conformance"
 version = "0.0.2-beta"
 dependencies = [
  "hiram-cam",
  "hiram-orca",
  "hiram-runtime",
+ "serde_json",
+]
+
+[[package]]
+name = "hiram-gateway"
+version = "0.0.2-beta"
+dependencies = [
+ "hiram-runtime",
+ "hiram-wire",
+ "libc",
+ "serde",
  "serde_json",
 ]
 
@@ -46,6 +68,14 @@ version = "0.0.2-beta"
 dependencies = [
  "libc",
  "memmap2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hiram-wire"
+version = "0.0.2-beta"
+dependencies = [
  "serde",
  "serde_json",
 ]

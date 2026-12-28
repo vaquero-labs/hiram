@@ -1,0 +1,2751 @@
+{
+  "components": {
+    "parameters": {
+      "IdempotencyKey": {
+        "description": "Caller-supplied unique key bound to (principal, external_key) before worker dispatch.",
+        "in": "header",
+        "name": "Idempotency-Key",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Identifier"
+        }
+      }
+    },
+    "schemas": {
+      "AckOperationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "receiptSha256"
+        ],
+        "type": "object"
+      },
+      "AdvertisedOperation": {
+        "additionalProperties": false,
+        "properties": {
+          "fidelityClass": {
+            "type": "string"
+          },
+          "formatPairs": {
+            "items": {
+              "$ref": "#/components/schemas/FormatPair"
+            },
+            "type": "array"
+          },
+          "group": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inputFormats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "jobKind": {
+            "type": "string"
+          },
+          "maxInputBytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxOutputBytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "outputFormats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "requiredRoles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requiresIdempotencyKey": {
+            "type": "boolean"
+          },
+          "units": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "method",
+          "path",
+          "group",
+          "profile",
+          "ready",
+          "requiresIdempotencyKey",
+          "inputFormats",
+          "outputFormats",
+          "requiredRoles",
+          "maxInputBytes",
+          "maxOutputBytes",
+          "fidelityClass",
+          "formatPairs"
+        ],
+        "type": "object"
+      },
+      "AnalysisPins": {
+        "additionalProperties": false,
+        "properties": {
+          "brepPackSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "brepPackSha256"
+        ],
+        "type": "object"
+      },
+      "ApiErrorDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "status": {
+            "maximum": 599,
+            "minimum": 400,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ApiErrorResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiErrorDetail"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ArtifactDescriptor": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "role",
+          "sha256",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "AsyncOperationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/ArtifactDescriptor"
+            },
+            "type": "array"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "execution": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/components/schemas/SourceDescriptor"
+            },
+            "type": "array"
+          },
+          "jobId": {
+            "type": "string"
+          },
+          "key": {
+            "$ref": "#/components/schemas/Identifier"
+          },
+          "links": {
+            "$ref": "#/components/schemas/OperationLinks"
+          },
+          "manifestSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object"
+          },
+          "pins": {
+            "type": "object"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "projection": {
+            "type": "object"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "pending_admission",
+              "queued",
+              "running",
+              "cancelling",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "integrity_hold"
+            ],
+            "type": "string"
+          },
+          "workerKey": {
+            "$ref": "#/components/schemas/Identifier"
+          },
+          "workerState": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "operation",
+          "profile",
+          "authority",
+          "workerKey",
+          "manifestSha256",
+          "status",
+          "revision",
+          "execution",
+          "pins",
+          "options",
+          "inputs",
+          "links"
+        ],
+        "type": "object"
+      },
+      "CamVerifyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "contextBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/VerifyPins"
+          },
+          "programBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "referenceBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "programBase64",
+          "contextBase64"
+        ],
+        "type": "object"
+      },
+      "CapabilitiesResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "apiVersion": {
+            "type": "string"
+          },
+          "openApi31Url": {
+            "type": "string"
+          },
+          "openApi32Url": {
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "$ref": "#/components/schemas/AdvertisedOperation"
+            },
+            "type": "array"
+          },
+          "principal": {
+            "type": "string"
+          },
+          "profiles": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProfileCapability"
+            },
+            "type": "object"
+          },
+          "unavailableOperations": {
+            "items": {
+              "$ref": "#/components/schemas/UnavailableOperation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "apiVersion",
+          "principal",
+          "openApi31Url",
+          "openApi32Url",
+          "profiles",
+          "operations",
+          "unavailableOperations"
+        ],
+        "type": "object"
+      },
+      "ConvertProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinateConvention": {
+            "type": "string"
+          },
+          "faceMapBytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "faceMapSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "glbBytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "glbSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "kind": {
+            "const": "convert",
+            "type": "string"
+          },
+          "knownLosses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "reusedFromKey": {
+            "$ref": "#/components/schemas/Identifier"
+          },
+          "sourceFormat": {
+            "type": "string"
+          },
+          "sourceSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "targetFormat": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string"
+          },
+          "writer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "sourceFormat",
+          "targetFormat",
+          "sourceSha256",
+          "glbSha256",
+          "glbBytes",
+          "faceMapSha256",
+          "faceMapBytes",
+          "receiptSha256",
+          "units",
+          "coordinateConvention",
+          "writer",
+          "fidelityClass",
+          "knownLosses"
+        ],
+        "type": "object"
+      },
+      "FdmSliceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/SlicePins"
+          },
+          "planSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "plate": {
+            "const": 1,
+            "default": 1,
+            "type": "integer"
+          },
+          "projectBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "projectBase64",
+          "planSha256"
+        ],
+        "type": "object"
+      },
+      "FileAnalyzeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/AnalysisPins"
+          },
+          "sourceFormat": {
+            "default": "step",
+            "enum": [
+              "step"
+            ],
+            "type": "string"
+          },
+          "stepBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "stepBase64"
+        ],
+        "type": "object"
+      },
+      "FileConvertRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/AnalysisPins"
+          },
+          "policy": {
+            "default": "preview-v1",
+            "enum": [
+              "preview-v1"
+            ],
+            "type": "string"
+          },
+          "sourceAnalysisKey": {
+            "$ref": "#/components/schemas/Identifier"
+          },
+          "sourceFormat": {
+            "default": "step",
+            "enum": [
+              "step"
+            ],
+            "type": "string"
+          },
+          "stepBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "targetFormat": {
+            "enum": [
+              "glb"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "targetFormat"
+        ],
+        "type": "object"
+      },
+      "FileMeasureRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "outputUnit": {
+            "enum": [
+              "mm3",
+              "mm2"
+            ],
+            "type": "string"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/AnalysisPins"
+          },
+          "sourceFormat": {
+            "default": "step",
+            "enum": [
+              "step"
+            ],
+            "type": "string"
+          },
+          "stepBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "stepBase64"
+        ],
+        "type": "object"
+      },
+      "FormatPair": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinateConvention": {
+            "type": "string"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "knownLosses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "units": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "fidelityClass",
+          "units",
+          "coordinateConvention",
+          "knownLosses"
+        ],
+        "type": "object"
+      },
+      "Identifier": {
+        "description": "Opaque Hiram identifier or caller-supplied external operation key.",
+        "maxLength": 96,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]{1,96}$",
+        "type": "string"
+      },
+      "OperationEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "contentMediaType": "application/json",
+            "contentSchema": {
+              "$ref": "#/components/schemas/AsyncOperationResponse"
+            },
+            "type": "string"
+          },
+          "event": {
+            "const": "snapshot",
+            "type": "string"
+          },
+          "id": {
+            "description": "Monotonic positive decimal snapshot revision.",
+            "pattern": "^[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "event",
+          "data"
+        ],
+        "type": "object"
+      },
+      "OperationLinks": {
+        "additionalProperties": false,
+        "properties": {
+          "ackHref": {
+            "type": "string"
+          },
+          "artifactHrefs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "cancelHref": {
+            "type": "string"
+          },
+          "eventsHref": {
+            "type": "string"
+          },
+          "receiptHref": {
+            "type": "string"
+          },
+          "selfHref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "selfHref",
+          "receiptHref",
+          "cancelHref",
+          "ackHref",
+          "eventsHref",
+          "artifactHrefs"
+        ],
+        "type": "object"
+      },
+      "ProfileCapability": {
+        "additionalProperties": false,
+        "properties": {
+          "authority": {
+            "type": "string"
+          },
+          "blocked": {
+            "type": "string"
+          },
+          "jobKinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limits": {
+            "type": "object"
+          },
+          "pins": {
+            "type": "object"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "profile",
+          "ready",
+          "jobKinds"
+        ],
+        "type": "object"
+      },
+      "Sha256Hex": {
+        "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "SlicePins": {
+        "additionalProperties": false,
+        "properties": {
+          "packSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "profilesSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "packSha256",
+          "profilesSha256"
+        ],
+        "type": "object"
+      },
+      "SourceDescriptor": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "kind",
+          "sha256",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "SurfaceAreaProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "areaMm2": {
+            "type": "number"
+          },
+          "boundsMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 6,
+            "minItems": 6,
+            "type": "array"
+          },
+          "faces": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "surface_area",
+            "type": "string"
+          },
+          "metricsRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "solidOccurrences": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sourceUnit": {
+            "type": "string"
+          },
+          "stepSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "triangles": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "units": {
+            "const": "mm2",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "areaMm2",
+          "units",
+          "sourceUnit",
+          "stepSha256",
+          "metricsRoleSha256",
+          "receiptSha256",
+          "boundsMm",
+          "solidOccurrences",
+          "faces",
+          "triangles",
+          "fidelityClass"
+        ],
+        "type": "object"
+      },
+      "UnavailableOperation": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "const": false,
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "method",
+          "path",
+          "available",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "VerifyPins": {
+        "additionalProperties": false,
+        "properties": {
+          "interpreterSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "machineSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "rulesSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "simulatorSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "toolLibrarySha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "interpreterSha256",
+          "rulesSha256",
+          "simulatorSha256",
+          "machineSha256",
+          "toolLibrarySha256"
+        ],
+        "type": "object"
+      },
+      "VolumeProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "boundsMm": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 6,
+            "minItems": 6,
+            "type": "array"
+          },
+          "faces": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "fidelityClass": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "volume",
+            "type": "string"
+          },
+          "metricsRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "solidOccurrences": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sourceUnit": {
+            "type": "string"
+          },
+          "stepSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "triangles": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "units": {
+            "const": "mm3",
+            "type": "string"
+          },
+          "volumeMm3": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "kind",
+          "volumeMm3",
+          "units",
+          "sourceUnit",
+          "stepSha256",
+          "metricsRoleSha256",
+          "receiptSha256",
+          "boundsMm",
+          "solidOccurrences",
+          "faces",
+          "triangles",
+          "fidelityClass"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "description": "Principal-scoped Bearer token.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Unified offline manufacturing API for CAD file conversion, B-Rep geometry analysis, 3D printing, and independent CNC verification backed by durable local worker journals.",
+    "license": {
+      "name": "AGPL-3.0-only"
+    },
+    "title": "Hiram Manufacturing Toolchain API",
+    "version": "0.0.2-beta"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "openapi": "3.2.0",
+  "paths": {
+    "/v1/async/operations/{key}": {
+      "get": {
+        "description": "Authoritative read for a durable binding. Queries only the binding's original authority, surfaces pending_admission and integrity_hold explicitly, and never implicitly acknowledges.",
+        "operationId": "operations.lookup",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Look up an operation by caller-scoped key on its original authority"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Look up an operation by caller-scoped key on its original authority",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "integrity_hold",
+            "unavailable"
+          ],
+          "fidelityClass": "authoritative_snapshot",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/async/operations/{key}/ack": {
+      "post": {
+        "description": "Caller explicitly acknowledges after verifying and archiving receipt and artifacts. Changes retention only, never the verification verdict.",
+        "operationId": "operations.ack",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AckOperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Explicitly acknowledge archival of a verified terminal receipt"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Explicitly acknowledge archival of a verified terminal receipt",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "receipt_mismatch",
+            "not_ready",
+            "unavailable"
+          ],
+          "fidelityClass": "authoritative_snapshot",
+          "jobKind": null,
+          "maxInputBytes": 4096,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/async/operations/{key}/artifacts/{role}": {
+      "get": {
+        "description": "Verifies the receipt and role descriptor, fetches raw bytes from the original authority, verifies SHA-256 and exact length, and returns raw bytes without implicit ACK.",
+        "operationId": "operations.artifact",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          },
+          {
+            "description": "Artifact role name bound in the terminal receipt.",
+            "in": "path",
+            "name": "role",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "contentEncoding": "binary",
+                  "type": "string"
+                }
+              },
+              "model/gltf-binary": {
+                "schema": {
+                  "contentEncoding": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Exact verified raw artifact bytes for the requested role."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download verified raw artifact bytes for one output role",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "not_ready",
+            "expired",
+            "digest_mismatch",
+            "unavailable"
+          ],
+          "fidelityClass": "verified_artifact_bytes",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 134217728,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/async/operations/{key}/cancel": {
+      "post": {
+        "description": "Requests cancellation for the caller's bound key on its original worker authority.",
+        "operationId": "operations.cancel",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Cancel a bound operation on its original authority"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Cancel a bound operation on its original authority",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "key_conflict",
+            "unavailable"
+          ],
+          "fidelityClass": "authoritative_snapshot",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/async/operations/{key}/events": {
+      "get": {
+        "description": "Optional read-only SSE notification stream emitting committed snapshots with positive decimal revision IDs. Disconnecting never cancels or acknowledges the operation.",
+        "operationId": "operations.events",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          },
+          {
+            "description": "Last seen positive decimal snapshot revision for reconnect resynchronization.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "$ref": "#/components/schemas/OperationEvent"
+                }
+              }
+            },
+            "description": "Read-only Server-Sent Events stream of committed operation snapshots."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stream read-only operation snapshot updates over Server-Sent Events (OpenAPI 3.2)",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "unavailable"
+          ],
+          "fidelityClass": "notification_stream",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/async/operations/{key}/receipt": {
+      "get": {
+        "description": "Returns exact UTF-8 receipt bytes verified against the snapshot receiptSha256 and bound manifest without re-encoding or implicit ACK.",
+        "operationId": "operations.receipt",
+        "parameters": [
+          {
+            "description": "Caller-scoped external operation key.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Exact verified UTF-8 receipt JSON bytes."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Fetch raw verified receipt bytes for a terminal operation",
+        "tags": [
+          "operations"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "not_ready",
+            "digest_mismatch",
+            "bad_receipt",
+            "unavailable"
+          ],
+          "fidelityClass": "immutable_receipt",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/cam/verify": {
+      "post": {
+        "description": "Submits verify.v1 to the isolated verification profile and returns findings, coverage, and motion evidence. Execution success is distinct from a pass/fail/unknown verdict and never authorizes machining.",
+        "operationId": "cam.verify",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CamVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Independently verify an external 3-axis NC program against a pinned setup",
+        "tags": [
+          "cnc_verification"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_context",
+            "bad_reference",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "independent_verification",
+          "jobKind": "verify.v1",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam-verify",
+          "requiredRoles": [
+            "findings",
+            "coverage",
+            "motion"
+          ],
+          "units": "mm"
+        }
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "description": "Returns only the profiles, operations, format pairs, limits, and readiness authorized for the authenticated principal.",
+        "operationId": "capabilities.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Discover caller-authorized capabilities and worker readiness"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Discover caller-authorized capabilities and worker readiness",
+        "tags": [
+          "discovery"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "unauthorized"
+          ],
+          "fidelityClass": "metadata",
+          "jobKind": null,
+          "maxInputBytes": 0,
+          "maxOutputBytes": 65536,
+          "profile": "gateway",
+          "requiredRoles": [],
+          "units": null
+        }
+      }
+    },
+    "/v1/fdm/slice": {
+      "post": {
+        "description": "Submits slice.v1 to the Orca worker profile and produces verified sliced_package and report artifacts.",
+        "operationId": "fdm.slice",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FdmSliceRequest"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "contentEncoding": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Slice an approved 3MF plate using the pinned Orca profile",
+        "tags": [
+          "fdm_printing"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "unapproved_input",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "slicer_package",
+          "jobKind": "slice.v1",
+          "maxInputBytes": 4194304,
+          "maxOutputBytes": 33554432,
+          "profile": "orca",
+          "requiredRoles": [
+            "sliced_package",
+            "report"
+          ],
+          "units": "mm"
+        }
+      }
+    },
+    "/v1/file/analyze": {
+      "post": {
+        "description": "Binds (principal, Idempotency-Key) before dispatch and runs analyze.v1 to produce verified metrics, features, GLB preview, and face_map roles.",
+        "operationId": "file.analyze",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileAnalyzeRequest"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "contentEncoding": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Analyze an approved STEP solid",
+        "tags": [
+          "geometry_analysis"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "unapproved_input",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "brep_integration",
+          "jobKind": "analyze.v1",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam",
+          "requiredRoles": [
+            "metrics",
+            "features",
+            "glb",
+            "face_map"
+          ],
+          "units": "mm"
+        }
+      }
+    },
+    "/v1/file/convert": {
+      "post": {
+        "description": "Exports the exact GLB preview and face_map roles with explicit unit, coordinate-frame, and tessellation-loss metadata. Output file paths are resolved strictly client-side.",
+        "operationId": "file.convert",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileConvertRequest"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "contentEncoding": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Convert an approved STEP solid to a traceable GLB display preview",
+        "tags": [
+          "cad_conversion"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "unsupported_format_pair",
+            "unapproved_input",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "preview_tessellation",
+          "jobKind": "analyze.v1",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam",
+          "requiredRoles": [
+            "metrics",
+            "features",
+            "glb",
+            "face_map"
+          ],
+          "units": "m"
+        }
+      }
+    },
+    "/v1/file/surface-area": {
+      "post": {
+        "description": "Binds file.surface_area distinctly from file.volume and returns a receipt-linked areaMm2 projection backed by verified analyze.v1 metrics bytes.",
+        "operationId": "file.surface_area",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileMeasureRequest"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "contentEncoding": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute B-Rep surface area from an approved STEP file",
+        "tags": [
+          "geometry_analysis"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "unapproved_input",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "brep_integration",
+          "jobKind": "analyze.v1",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam",
+          "requiredRoles": [
+            "metrics",
+            "features",
+            "glb",
+            "face_map"
+          ],
+          "units": "mm2"
+        }
+      }
+    },
+    "/v1/file/volume": {
+      "post": {
+        "description": "Binds file.volume distinctly from file.surface_area and returns a receipt-linked volumeMm3 projection backed by verified analyze.v1 metrics bytes.",
+        "operationId": "file.volume",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileMeasureRequest"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "contentEncoding": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute B-Rep solid volume from an approved STEP file",
+        "tags": [
+          "geometry_analysis"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "unapproved_input",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "brep_integration",
+          "jobKind": "analyze.v1",
+          "maxInputBytes": 67108864,
+          "maxOutputBytes": 134217728,
+          "profile": "cam",
+          "requiredRoles": [
+            "metrics",
+            "features",
+            "glb",
+            "face_map"
+          ],
+          "units": "mm3"
+        }
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Local authenticated loopback Hiram gateway",
+      "url": "http://127.0.0.1:8080"
+    }
+  ]
+}

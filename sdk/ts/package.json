@@ -1,0 +1,12 @@
+{
+  "name": "@hiram/sdk",
+  "version": "0.0.2-beta",
+  "description": "Hiram Manufacturing Toolchain TypeScript SDK (zero runtime dependencies)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mts"
+  }
+}

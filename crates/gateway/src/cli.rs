@@ -1,0 +1,621 @@
+//! CLI entry points for `hiram serve`, `hiram api`, `hiram file`, `hiram fdm`,
+//! `hiram cam verify --program ...`, `hiram mcp serve`, and `hiram schema emit`.
+use crate::client::GatewayClient;
+use crate::codegen;
+use crate::http::{HttpServerOptions, start_server};
+use crate::mcp::McpServer;
+use crate::router::RouteStore;
+use crate::service::{GatewayConfig, GatewayService, PrincipalPolicy};
+use crate::worker::UnixWorkerTransport;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn default_hiram_home() -> Result<PathBuf, String> {
+    if let Some(p) = env::var_os("HIRAM_HOME") {
+        let pb = PathBuf::from(p);
+        if !pb.is_absolute() {
+            return Err("HIRAM_HOME must be an absolute path".into());
+        }
+        return Ok(pb);
+    }
+    env::home_dir()
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".hiram"))
+        .ok_or_else(|| "cannot resolve HOME directory".into())
+}
+
+fn parse_principal_spec(spec: &str) -> Result<PrincipalPolicy, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err("principal format must be NAME:TOKEN or NAME:TOKEN:cam,cam-verify,orca".into());
+    }
+    let name = parts[0].trim();
+    let token = parts[1].trim();
+    if name.is_empty() || token.len() < 16 {
+        return Err("principal name must be non-empty and token >= 16 characters".into());
+    }
+    let allowed_profiles: BTreeSet<String> = if parts.len() == 3 && !parts[2].is_empty() {
+        parts[2]
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        ["cam", "cam-verify", "orca"].into_iter().map(String::from).collect()
+    };
+    Ok(PrincipalPolicy {
+        name: name.to_string(),
+        token: token.to_string(),
+        allowed_profiles,
+    })
+}
+
+pub fn serve_entry(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram unified authenticated API server\n\n\
+             Usage: hiram serve [OPTIONS]\n\
+               --listen ADDR              Loopback bind address (default 127.0.0.1:8080)\n\
+               --state-dir DIR            Durable router SQLite directory (default $HIRAM_HOME/gateway)\n\
+               --token TOKEN              Single default principal Bearer token (or HIRAM_API_TOKEN)\n\
+               --principal NAME:TOK[:P]   Add principal with optional comma-separated profile scopes\n\
+               --cam-socket PATH          CAM analyze.v1 Unix socket path\n\
+               --cam-verify-socket PATH   CAM verify.v1 Unix socket path\n\
+               --orca-socket PATH         Orca slice.v1 Unix socket path\n\
+               --recovery-socket AUTH=P   Explicit recovery-only worker socket for a retired authority\n\
+               --allow-non-loopback       Permit binding a non-loopback address"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    match run_serve(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("hiram serve: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_serve(args: &[String]) -> Result<(), String> {
+    let home = default_hiram_home()?;
+    let mut listen: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let mut allow_non_loopback = false;
+    let mut state_dir = home.join("gateway");
+    let mut principals: Vec<PrincipalPolicy> = Vec::new();
+    let mut profile_endpoints = BTreeMap::new();
+    let mut recovery_endpoints = BTreeMap::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match arg {
+            "--listen" => {
+                let raw = next(&mut i, "--listen")?;
+                listen = raw.parse().map_err(|e| format!("invalid --listen `{raw}`: {e}"))?;
+            }
+            "--allow-non-loopback" => allow_non_loopback = true,
+            "--state-dir" => state_dir = PathBuf::from(next(&mut i, "--state-dir")?),
+            "--token" => {
+                let tok = next(&mut i, "--token")?;
+                principals.push(parse_principal_spec(&format!("default:{tok}"))?);
+            }
+            "--principal" => {
+                let spec = next(&mut i, "--principal")?;
+                principals.push(parse_principal_spec(&spec)?);
+            }
+            "--cam-socket" => {
+                profile_endpoints.insert("cam".into(), next(&mut i, "--cam-socket")?);
+            }
+            "--cam-verify-socket" => {
+                profile_endpoints.insert("cam-verify".into(), next(&mut i, "--cam-verify-socket")?);
+            }
+            "--orca-socket" => {
+                profile_endpoints.insert("orca".into(), next(&mut i, "--orca-socket")?);
+            }
+            "--recovery-socket" => {
+                let spec = next(&mut i, "--recovery-socket")?;
+                let (auth, path) = spec
+                    .split_once('=')
+                    .ok_or("expected --recovery-socket AUTHORITY=SOCKET_PATH")?;
+                recovery_endpoints.insert(auth.to_string(), path.to_string());
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    if principals.is_empty() {
+        if let Ok(specs) = env::var("HIRAM_API_PRINCIPALS") {
+            for spec in specs.split(';').filter(|s| !s.trim().is_empty()) {
+                principals.push(parse_principal_spec(spec)?);
+            }
+        }
+        if let Ok(tok) = env::var("HIRAM_API_TOKEN") {
+            principals.push(parse_principal_spec(&format!("default:{tok}"))?);
+        }
+    }
+    if principals.is_empty() {
+        return Err("set --token, --principal, HIRAM_API_TOKEN, or HIRAM_API_PRINCIPALS".into());
+    }
+
+    // Default worker socket discovery when not explicitly overridden.
+    for (profile, rel) in [
+        ("cam", "cam/run/worker.sock"),
+        ("cam-verify", "cam-verify/run/worker.sock"),
+        ("orca", "orca/run/worker.sock"),
+    ] {
+        profile_endpoints
+            .entry(profile.to_string())
+            .or_insert_with(|| home.join(rel).to_string_lossy().into_owned());
+    }
+
+    let store = RouteStore::open(&state_dir.join("router.db"))
+        .map_err(|e| format!("open router store failed: {e:?}"))?;
+    let cfg = GatewayConfig { principals, profile_endpoints, recovery_endpoints };
+    let service = Arc::new(GatewayService::new(
+        store,
+        Arc::new(UnixWorkerTransport::default()),
+        cfg,
+    ));
+    let handle = start_server(
+        service,
+        HttpServerOptions {
+            listen_addr: listen,
+            allow_non_loopback,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("bind failed: {e}"))?;
+
+    eprintln!(
+        "{}",
+        json!({
+            "service": "hiram-gateway",
+            "listen": handle.addr().to_string(),
+            "stateDir": state_dir.to_string_lossy(),
+            "openApi31": "/openapi.json",
+            "openApi32": "/openapi-3.2.json"
+        })
+    );
+
+    // Block until process receives signal / termination.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn default_client_from_args(args: &[String]) -> Result<(GatewayClient, Vec<String>), String> {
+    let mut url = env::var("HIRAM_API_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let mut token = env::var("HIRAM_API_TOKEN").unwrap_or_default();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" => {
+                i += 1;
+                url = args.get(i).cloned().ok_or("missing --url value")?;
+            }
+            "--token" => {
+                i += 1;
+                token = args.get(i).cloned().ok_or("missing --token value")?;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let client = GatewayClient::new(url, token)?;
+    Ok((client, rest))
+}
+
+pub fn api_entry(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram API raw client\n\n\
+             Usage: hiram api <METHOD> <PATH> [--url URL] [--token TOKEN] [--key KEY]\n\
+                    [--data JSON | --data-file FILE] [--content-type CT] [--out FILE]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    match run_api(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram api: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_api(args: &[String]) -> Result<(), String> {
+    let (client, rest) = default_client_from_args(args)?;
+    if rest.len() < 2 {
+        return Err("expected <METHOD> <PATH>".into());
+    }
+    let method = rest[0].to_ascii_uppercase();
+    let path = rest[1].clone();
+    let mut key: Option<String> = None;
+    let mut data: Vec<u8> = Vec::new();
+    let mut content_type: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut custom_headers: Vec<(String, String)> = Vec::new();
+
+    let mut i = 2;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            rest.get(*idx).cloned().ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--key" => key = Some(next(&mut i)?),
+            "--data" => {
+                data = next(&mut i)?.into_bytes();
+                if content_type.is_none() {
+                    content_type = Some("application/json".into());
+                }
+            }
+            "--data-file" => {
+                let p = next(&mut i)?;
+                data = fs::read(&p).map_err(|e| format!("read {p}: {e}"))?;
+                if content_type.is_none() {
+                    content_type = Some("application/octet-stream".into());
+                }
+            }
+            "--content-type" => content_type = Some(next(&mut i)?),
+            "--header" => {
+                let raw = next(&mut i)?;
+                let (k, v) = raw.split_once(':').ok_or("expected --header KEY:VALUE")?;
+                custom_headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            "--out" => out_path = Some(PathBuf::from(next(&mut i)?)),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let mut hdr_refs: Vec<(&str, &str)> = custom_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if let Some(ref k) = key {
+        hdr_refs.push(("Idempotency-Key", k.as_str()));
+    }
+    let resp = client.request(&method, &path, &hdr_refs, content_type.as_deref(), &data)?;
+    if let Some(out) = out_path {
+        GatewayClient::write_verified_output(&out, &resp.body)?;
+        println!(
+            "{}",
+            json!({
+                "status": resp.status,
+                "out": out.to_string_lossy(),
+                "bytes": resp.body.len(),
+                "sha256": hiram_wire::sha256_hex(&resp.body)
+            })
+        );
+    } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        println!("{}", String::from_utf8_lossy(&resp.body));
+    }
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", resp.status))
+    }
+}
+
+pub fn file_entry(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram geometry & CAD file operations\n\n\
+             Usage:\n\
+               hiram file analyze <STEP> --key <KEY> [--wait]\n\
+               hiram file volume <STEP> --key <KEY> [--wait]\n\
+               hiram file surface-area <STEP> --key <KEY> [--wait]\n\
+               hiram file convert [<STEP>] --to glb --out <LOCAL_FILE> --key <KEY> [--from-analysis <ANALYSIS_KEY>]\n\
+               hiram file lookup --key <KEY>\n\
+               hiram file receipt --key <KEY> [--out <LOCAL_FILE>]\n\
+               hiram file artifact --key <KEY> --role <ROLE> --out <LOCAL_FILE>\n\
+               hiram file cancel --key <KEY>\n\
+               hiram file ack --key <KEY> --receipt <SHA256>"
+        );
+        return ExitCode::SUCCESS;
+    }
+    match run_file(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram file: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_file(args: &[String]) -> Result<(), String> {
+    let (client, rest) = default_client_from_args(args)?;
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return Err("missing subcommand".into());
+    };
+    let tail = &rest[1..];
+    let get_flag = |flag: &str| -> Option<String> {
+        tail.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let has_flag = |flag: &str| tail.iter().any(|a| a == flag);
+    let positional = || -> Option<&str> {
+        let mut i = 0;
+        while i < tail.len() {
+            if tail[i].starts_with("--") {
+                i += if matches!(tail[i].as_str(), "--wait") { 1 } else { 2 };
+            } else {
+                return Some(tail[i].as_str());
+            }
+        }
+        None
+    };
+
+    match sub {
+        "analyze" | "volume" | "surface-area" => {
+            let file = positional().ok_or("missing STEP input file path")?;
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
+            let mut op = match sub {
+                "analyze" => client.file_analyze(&key, &bytes)?,
+                "volume" => client.file_volume(&key, &bytes)?,
+                _ => client.file_surface_area(&key, &bytes)?,
+            };
+            if has_flag("--wait") && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                op = client.wait_terminal(&key, Duration::from_secs(60))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        "convert" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let to = get_flag("--to").unwrap_or_else(|| "glb".into());
+            let out_path = get_flag("--out").map(PathBuf::from);
+            let from_analysis = get_flag("--from-analysis");
+            let step_bytes = match positional() {
+                Some(p) => Some(fs::read(p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let mut op = client.file_convert(
+                &key,
+                &to,
+                step_bytes.as_deref(),
+                from_analysis.as_deref(),
+            )?;
+            if !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                op = client.wait_terminal(&key, Duration::from_secs(60))?;
+            }
+            if let Some(out) = out_path {
+                if op.status != "succeeded" {
+                    return Err(format!("convert operation `{key}` ended in state `{}`", op.status));
+                }
+                // `--out` is resolved strictly on the client after receipt + SHA-256 verification.
+                let (glb_bytes, glb_sha) = client.get_artifact(&key, "glb")?;
+                GatewayClient::write_verified_output(&out, &glb_bytes)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "operation": op,
+                        "writtenOut": out.to_string_lossy(),
+                        "glbBytes": glb_bytes.len(),
+                        "glbSha256": glb_sha
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            }
+            Ok(())
+        }
+        "lookup" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let op = client.lookup(&key)?;
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        "cancel" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let op = client.cancel(&key)?;
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        "receipt" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let bytes = client.get_receipt(&key, None)?;
+            if let Some(out) = get_flag("--out") {
+                GatewayClient::write_verified_output(Path::new(&out), &bytes)?;
+            } else {
+                println!("{}", String::from_utf8_lossy(&bytes));
+            }
+            Ok(())
+        }
+        "artifact" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let role = get_flag("--role").ok_or("missing --role")?;
+            let out = get_flag("--out").ok_or("missing --out")?;
+            let (bytes, sha) = client.get_artifact(&key, &role)?;
+            GatewayClient::write_verified_output(Path::new(&out), &bytes)?;
+            println!("{}", json!({"role": role, "out": out, "bytes": bytes.len(), "sha256": sha}));
+            Ok(())
+        }
+        "ack" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let receipt = get_flag("--receipt").ok_or("missing --receipt")?;
+            let op = client.ack(&key, &receipt)?;
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        other => Err(format!("unknown `hiram file` subcommand `{other}`")),
+    }
+}
+
+pub fn fdm_entry(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram FDM API client\n\n\
+             Usage: hiram fdm slice <PROJECT.3mf> --key <KEY> --plan-sha256 <HASH> [--plate 1] [--wait]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    match run_fdm(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram fdm: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_fdm(args: &[String]) -> Result<(), String> {
+    let (client, rest) = default_client_from_args(args)?;
+    if rest.first().map(String::as_str) != Some("slice") {
+        return Err("expected `hiram fdm slice ...`".into());
+    }
+    let tail = &rest[1..];
+    let get_flag = |flag: &str| -> Option<String> {
+        tail.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let file = tail
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or("missing 3MF project file path")?;
+    let key = get_flag("--key").ok_or("missing --key")?;
+    let plan = get_flag("--plan-sha256").ok_or("missing --plan-sha256")?;
+    let plate: u8 = get_flag("--plate").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
+    let mut op = client.fdm_slice(&key, &bytes, plate, &plan)?;
+    if tail.iter().any(|a| a == "--wait")
+        && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+    {
+        op = client.wait_terminal(&key, Duration::from_secs(120))?;
+    }
+    println!("{}", serde_json::to_string_pretty(&op).unwrap());
+    Ok(())
+}
+
+pub fn cam_verify_api_entry(args: &[String]) -> ExitCode {
+    match run_cam_verify_api(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram cam verify: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_cam_verify_api(args: &[String]) -> Result<(), String> {
+    let (client, rest) = default_client_from_args(args)?;
+    let get_flag = |flag: &str| -> Option<String> {
+        rest.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let prog_path = get_flag("--program").ok_or("missing --program")?;
+    let ctx_path = get_flag("--context").ok_or("missing --context")?;
+    let key = get_flag("--key").ok_or("missing --key")?;
+    let prog = fs::read(&prog_path).map_err(|e| format!("read {prog_path}: {e}"))?;
+    let ctx = fs::read(&ctx_path).map_err(|e| format!("read {ctx_path}: {e}"))?;
+    let ref_b = match get_flag("--reference") {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+        None => None,
+    };
+    let mut op = client.cam_verify(&key, &prog, &ctx, ref_b.as_deref())?;
+    if rest.iter().any(|a| a == "--wait")
+        && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+    {
+        op = client.wait_terminal(&key, Duration::from_secs(60))?;
+    }
+    println!("{}", serde_json::to_string_pretty(&op).unwrap());
+    Ok(())
+}
+
+pub fn mcp_entry(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram MCP stdio adapter\n\n\
+             Usage: hiram mcp serve [--url URL] [--token TOKEN] [--allow-root DIR]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    match run_mcp(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hiram mcp: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_mcp(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("serve") {
+        return Err("expected `hiram mcp serve`".into());
+    }
+    let (client, rest) = default_client_from_args(&args[1..])?;
+    let mut allow_root = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--allow-root" => {
+                i += 1;
+                allow_root = Some(PathBuf::from(
+                    rest.get(i).ok_or("missing --allow-root value")?,
+                ));
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+    let server = McpServer::new(client, allow_root)?;
+    server
+        .serve_stdio(io::stdin().lock(), io::stdout().lock())
+        .map_err(|e| format!("stdio error: {e}"))
+}
+
+pub fn codegen_entry(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Hiram deterministic OpenAPI & SDK generator\n\n\
+             Usage: hiram codegen [--out DIR]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let out = args
+        .windows(2)
+        .find(|w| w[0] == "--out")
+        .map(|w| PathBuf::from(&w[1]))
+        .unwrap_or_else(|| PathBuf::from("."));
+    match codegen::generate_all(&out) {
+        Ok(manifest) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "outDir": out.to_string_lossy(),
+                    "openApi31Sha256": manifest.openapi_31_sha256,
+                    "openApi32Sha256": manifest.openapi_32_sha256,
+                    "catalogSha256": manifest.catalog_sha256,
+                    "filesGenerated": manifest.files.len()
+                }))
+                .unwrap()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("hiram codegen: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

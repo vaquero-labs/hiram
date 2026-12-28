@@ -1,0 +1,208 @@
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+package hiram
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+)
+
+type Client struct {
+	tx *transport
+}
+
+func NewClient(baseURL, token string) *Client {
+	return &Client{tx: newTransport(baseURL, token)}
+}
+
+func (c *Client) Capabilities() (*CapabilitiesResponse, error) {
+	_, _, raw, err := c.tx.do("GET", "/v1/capabilities", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out CapabilitiesResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) postOp(path, key string, payload any) (*AsyncOperationResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	_, _, raw, err := c.tx.do("POST", path, map[string]string{
+		"Content-Type":    "application/json",
+		"Idempotency-Key": key,
+	}, body)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) FileAnalyze(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/analyze", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+	})
+}
+
+func (c *Client) FileVolume(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/volume", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+		"outputUnit":   "mm3",
+	})
+}
+
+func (c *Client) FileSurfaceArea(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/surface-area", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+		"outputUnit":   "mm2",
+	})
+}
+
+func (c *Client) FileConvert(key, targetFormat string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/convert", key, map[string]any{
+		"sourceFormat": "step",
+		"targetFormat": targetFormat,
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"policy":       "preview-v1",
+	})
+}
+
+func (c *Client) FileConvertFromAnalysis(key, sourceAnalysisKey string) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/convert", key, map[string]any{
+		"sourceFormat":      "step",
+		"targetFormat":      "glb",
+		"sourceAnalysisKey": sourceAnalysisKey,
+		"policy":            "preview-v1",
+	})
+}
+
+func (c *Client) CamVerify(key string, program, context, reference []byte) (*AsyncOperationResponse, error) {
+	payload := map[string]any{
+		"programBase64": base64.StdEncoding.EncodeToString(program),
+		"contextBase64": base64.StdEncoding.EncodeToString(context),
+	}
+	if len(reference) > 0 {
+		payload["referenceBase64"] = base64.StdEncoding.EncodeToString(reference)
+	}
+	return c.postOp("/v1/cam/verify", key, payload)
+}
+
+func (c *Client) FdmSlice(key string, project []byte, plate int, planSHA256 string) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/fdm/slice", key, map[string]any{
+		"projectBase64": base64.StdEncoding.EncodeToString(project),
+		"plate":         plate,
+		"planSha256":    planSHA256,
+	})
+}
+
+func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CancelOperation(key string) (*AsyncOperationResponse, error) {
+	_, _, raw, err := c.tx.do("POST", "/v1/async/operations/"+key+"/cancel",
+		map[string]string{"Content-Type": "application/json"}, []byte("{}"))
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) GetReceipt(key, expectedSHA string) ([]byte, error) {
+	_, hdrs, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/receipt", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	want := expectedSHA
+	if want == "" {
+		want = hdrs.Get("X-Hiram-Receipt-Sha256")
+	}
+	if _, err := VerifyBytes(raw, want, 0); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (c *Client) GetArtifact(key, role string) ([]byte, string, error) {
+	receiptBytes, err := c.GetReceipt(key, "")
+	if err != nil {
+		return nil, "", err
+	}
+	var receipt struct {
+		Artifacts []ArtifactDescriptor `json:"artifacts"`
+	}
+	if err := json.Unmarshal(receiptBytes, &receipt); err != nil {
+		return nil, "", err
+	}
+	var target *ArtifactDescriptor
+	for i := range receipt.Artifacts {
+		if receipt.Artifacts[i].Role == role {
+			target = &receipt.Artifacts[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, "", fmt.Errorf("role %q missing from receipt", role)
+	}
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/artifacts/"+role, nil, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	digest, err := VerifyBytes(raw, target.SHA256, target.Bytes)
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, digest, nil
+}
+
+func (c *Client) AckOperation(key, receiptSHA string) (*AsyncOperationResponse, error) {
+	body, err := json.Marshal(map[string]string{"receiptSha256": receiptSHA})
+	if err != nil {
+		return nil, err
+	}
+	_, _, raw, err := c.tx.do("POST", "/v1/async/operations/"+key+"/ack",
+		map[string]string{"Content-Type": "application/json"}, body)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+	hdrs := map[string]string{}
+	if lastEventID != "" {
+		hdrs["Last-Event-ID"] = lastEventID
+	}
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/events", hdrs, nil)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSSEEvents(string(raw)), nil
+}
