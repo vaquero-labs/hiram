@@ -6,7 +6,7 @@ use crate::{
 };
 use hiram_runtime::{
     Result,
-    journal::{Accounting, Adapter, Journal, private_dir},
+    journal::{Accounting, Adapter, Journal, QuotaPolicy, private_dir},
     platform::{self, ProcessLimits, Scratch},
     protocol::*,
     service::{self, Executor},
@@ -23,7 +23,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 
 #[cfg(feature = "native-occt")]
@@ -42,42 +41,6 @@ const TIMEOUT: u64 = 60;
 const VERIFY_TIMEOUT: u64 = 30;
 const DEFAULT_MACHINE_PROFILE: &str = include_str!("../profiles/machine.json");
 const DEFAULT_TOOL_LIBRARY: &str = include_str!("../profiles/tools.json");
-
-#[derive(Clone, Copy, Debug)]
-struct QuotaPolicy {
-    evidence_budget: usize,
-    history_budget: usize,
-    history_headroom: usize,
-    min_free_disk: u64,
-    wire_output: usize,
-}
-
-impl QuotaPolicy {
-    fn check(&self, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
-        // Reserve conservative per-unfinished-job history headroom so completions,
-        // ACKs, cancellations and expiry transitions always succeed even at limit.
-        let history_need = acc
-            .history_bytes
-            .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(MAX_HEADER))
-            .saturating_add(self.history_headroom);
-        if history_need > self.history_budget {
-            return Err("history_exhausted");
-        }
-        if !cancel {
-            let live_need = acc
-                .retained_bytes
-                .saturating_add(acc.unfinished_jobs.saturating_add(1).saturating_mul(self.wire_output));
-            if live_need > self.evidence_budget {
-                return Err("storage_pressure");
-            }
-            let disk_need = self.min_free_disk.saturating_add(self.wire_output as u64);
-            if available_disk < disk_need {
-                return Err("storage_pressure");
-            }
-        }
-        Ok(())
-    }
-}
 
 struct Analysis {
     quota: QuotaPolicy,
@@ -151,6 +114,9 @@ impl Adapter for Analysis {
     }
     fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
         self.quota.check(acc, available_disk, cancel)
+    }
+    fn check_finish(&self, available_disk: u64, artifact_bytes: usize) -> Result<()> {
+        self.quota.check_finish(available_disk, artifact_bytes)
     }
     fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
         for (role, data) in output {
@@ -252,6 +218,9 @@ impl Adapter for VerifyAdapter {
     fn reserve(&self, _db: &Db, acc: Accounting, available_disk: u64, cancel: bool) -> Result<()> {
         self.quota.check(acc, available_disk, cancel)
     }
+    fn check_finish(&self, available_disk: u64, artifact_bytes: usize) -> Result<()> {
+        self.quota.check_finish(available_disk, artifact_bytes)
+    }
     fn store(db: &Db, key: &str, output: &Files) -> Result<()> {
         for (role, data) in output {
             db.run("INSERT INTO artifacts VALUES(?,?,?)", &[Text(key), Text(role), Blob(data)])?;
@@ -310,39 +279,26 @@ fn supervise(
         .current_dir(dir)
         .env("HOME", dir)
         .env("TMPDIR", dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
     #[cfg(not(test))]
     cmd.args([mode, worker]);
     #[cfg(test)]
     cmd.args(["--exact", "cli::tests::child_entry"]).env("TEST_MODE", mode).env("TEST_PIN", worker);
-    platform::prepare_bounded(
+    let monitored = platform::run_monitored(
         &mut cmd,
+        timeout,
+        Some(cancel),
         Some(lock),
         ProcessLimits { max_file_bytes: MAX_CHILD_FILE as u64, max_cpu_secs: timeout.saturating_add(5) },
-    );
-    let mut child = cmd.spawn().map_err(|_| "engine_unavailable")?;
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    loop {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            platform::kill_group(child.id());
-            let _ = child.wait();
-            return Err(if cancel.load(Ordering::Acquire) { "cancelled" } else { "deadline" });
-        }
-        match child.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Ok(Some(s)) if s.success() => break,
-            Ok(Some(s)) if s.code() == Some(3) => return Err("invalid_pack"),
-            Ok(Some(_)) => return Err(failed),
-            Err(_) => {
-                platform::kill_group(child.id());
-                let _ = child.wait();
-                return Err(failed);
-            }
-        }
+        platform::OutputCapture::null(),
+    )?;
+    if monitored.status.success() {
+        Ok(())
+    } else if monitored.status.code() == Some(3) {
+        Err("invalid_pack")
+    } else {
+        Err(failed)
     }
-    Ok(())
 }
 
 #[derive(Clone)]
