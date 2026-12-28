@@ -1055,34 +1055,56 @@ impl BigRat {
         let val = (nf / df) * 2.0_f64.powi(ns - ds);
         if self.num.neg { -val } else { val }
     }
-}
 
-impl Ord for BigRat {
-    fn cmp(&self, other: &Self) -> Ordering {
+    /// Exact comparison without floating-point fallback. Returns `None` if exact
+    /// cross-multiplication exceeds `MAX_BIG_BITS`, so callers fail closed to `Unknown`.
+    fn try_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self.num.neg, other.num.neg) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
+            (true, false) => return Some(Ordering::Less),
+            (false, true) => return Some(Ordering::Greater),
             _ => {}
         }
-        let lhs = self.num.mag.mul(&other.den);
-        let rhs = other.num.mag.mul(&self.den);
-        match (lhs, rhs) {
-            (Some(a), Some(b)) => {
-                if self.num.neg {
-                    b.cmp(&a)
-                } else {
-                    a.cmp(&b)
-                }
-            }
-            _ => self.to_f64_approx().total_cmp(&other.to_f64_approx()),
-        }
+        let lhs = self.num.mag.mul(&other.den)?;
+        let rhs = other.num.mag.mul(&self.den)?;
+        Some(if self.num.neg { rhs.cmp(&lhs) } else { lhs.cmp(&rhs) })
+    }
+
+    fn try_lt(&self, other: &Self) -> Option<bool> {
+        Some(self.try_cmp(other)? == Ordering::Less)
+    }
+
+    fn try_le(&self, other: &Self) -> Option<bool> {
+        Some(self.try_cmp(other)? != Ordering::Greater)
+    }
+
+    fn try_gt(&self, other: &Self) -> Option<bool> {
+        Some(self.try_cmp(other)? == Ordering::Greater)
+    }
+
+    fn try_ge(&self, other: &Self) -> Option<bool> {
+        Some(self.try_cmp(other)? != Ordering::Less)
     }
 }
 
-impl PartialOrd for BigRat {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+fn try_sort_dedup_rats(cuts: &mut Vec<BigRat>) -> Option<()> {
+    for i in 1..cuts.len() {
+        let mut j = i;
+        while j > 0 && cuts[j].try_lt(&cuts[j - 1])? {
+            cuts.swap(j - 1, j);
+            j -= 1;
+        }
     }
+    let mut out: Vec<BigRat> = Vec::with_capacity(cuts.len());
+    for c in cuts.drain(..) {
+        if let Some(last) = out.last()
+            && last.try_cmp(&c)? == Ordering::Equal
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    *cuts = out;
+    Some(())
 }
 
 // ===========================================================================
@@ -1322,10 +1344,10 @@ fn exact_transform_axis_aligned_bounds(m: &[BigRat; 16], b: &ExactBounds) -> Opt
                 match (&mut lo, &mut hi) {
                     (Some(l), Some(h)) => {
                         for k in 0..3 {
-                            if p[k] < l[k] {
+                            if p[k].try_lt(&l[k])? {
                                 l[k] = p[k].clone();
                             }
-                            if p[k] > h[k] {
+                            if p[k].try_gt(&h[k])? {
                                 h[k] = p[k].clone();
                             }
                         }
@@ -1444,9 +1466,9 @@ fn exact_full_circle_beyond(
     let r_sq_m = mx.sq()?.add(&my.sq()?)?.mul(&ij[0].sq()?.add(&ij[1].sq()?)?)?;
     let zero = BigRat::zero();
     let gap_max = t_max.sub(&center)?;
-    let exceeds_max = gap_max < zero || r_sq_m > gap_max.sq()?;
+    let exceeds_max = gap_max.try_lt(&zero)? || r_sq_m.try_gt(&gap_max.sq()?)?;
     let gap_min = center.sub(t_min)?;
-    let below_min = gap_min < zero || r_sq_m > gap_min.sq()?;
+    let below_min = gap_min.try_lt(&zero)? || r_sq_m.try_gt(&gap_min.sq()?)?;
     Some((below_min, exceeds_max))
 }
 
@@ -1477,7 +1499,7 @@ fn check_point_exact_penetration(
 ) -> Option<bool> {
     let zero = BigRat::zero();
     let one = BigRat::one();
-    if t < &zero || t > &one {
+    if t.try_lt(&zero)? || t.try_gt(&one)? {
         return Some(false);
     }
     let mut p = [BigRat::zero(), BigRat::zero(), BigRat::zero()];
@@ -1486,35 +1508,37 @@ fn check_point_exact_penetration(
     }
     let pen_z_top = box_b.max[2].sub(&p[2].add(z_off_lo)?)?;
     let pen_z_bot = p[2].add(z_off_hi)?.sub(&box_b.min[2])?;
-    let pen_z = if pen_z_top < pen_z_bot { pen_z_top } else { pen_z_bot };
-    if &pen_z <= limit {
+    let pen_z = if pen_z_top.try_lt(&pen_z_bot)? { pen_z_top } else { pen_z_bot };
+    if pen_z.try_le(limit)? {
         return Some(false);
     }
-    if limit >= radius {
+    if limit.try_ge(radius)? {
         let e = limit.sub(radius)?;
         let low_x = box_b.min[0].add(&e)?;
         let high_x = box_b.max[0].sub(&e)?;
         let low_y = box_b.min[1].add(&e)?;
         let high_y = box_b.max[1].sub(&e)?;
-        return Some(p[0] > low_x && p[0] < high_x && p[1] > low_y && p[1] < high_y);
+        return Some(
+            p[0].try_gt(&low_x)? && p[0].try_lt(&high_x)? && p[1].try_gt(&low_y)? && p[1].try_lt(&high_y)?,
+        );
     }
-    let dx = if p[0] < box_b.min[0] {
+    let dx = if p[0].try_lt(&box_b.min[0])? {
         box_b.min[0].sub(&p[0])?
-    } else if p[0] > box_b.max[0] {
+    } else if p[0].try_gt(&box_b.max[0])? {
         p[0].sub(&box_b.max[0])?
     } else {
         BigRat::zero()
     };
-    let dy = if p[1] < box_b.min[1] {
+    let dy = if p[1].try_lt(&box_b.min[1])? {
         box_b.min[1].sub(&p[1])?
-    } else if p[1] > box_b.max[1] {
+    } else if p[1].try_gt(&box_b.max[1])? {
         p[1].sub(&box_b.max[1])?
     } else {
         BigRat::zero()
     };
     let dsq = dx.sq()?.add(&dy.sq()?)?;
     let thresh = radius.sub(limit)?.sq()?;
-    Some(dsq < thresh)
+    dsq.try_lt(&thresh)
 }
 
 /// Exact rational witness for strict penetration `pen(p(t)) > limit` on `t in [0, 1]`.
@@ -1534,11 +1558,11 @@ fn witness_exact_penetration(
     let delta = [b[0].sub(&a[0])?, b[1].sub(&a[1])?, b[2].sub(&a[2])?];
     let low_z = box_b.min[2].add(limit)?.sub(z_off_hi)?;
     let high_z = box_b.max[2].sub(limit)?.sub(z_off_lo)?;
-    if low_z >= high_z {
+    if low_z.try_ge(&high_z)? {
         return Some(None);
     }
 
-    if limit >= radius {
+    if limit.try_ge(radius)? {
         // Pure open-box slab intersection: low_i < a_i + t*delta_i < high_i on t in [0, 1].
         let e = limit.sub(radius)?;
         let lows = [box_b.min[0].add(&e)?, box_b.min[1].add(&e)?, low_z];
@@ -1548,28 +1572,31 @@ fn witness_exact_penetration(
         let mut t_hi = one.clone();
         let mut hi_open = false;
         for i in 0..3 {
-            if lows[i] >= highs[i] {
+            if lows[i].try_ge(&highs[i])? {
                 return Some(None);
             }
             if delta[i].is_zero() {
-                if !(lows[i] < a[i] && a[i] < highs[i]) {
+                if !(lows[i].try_lt(&a[i])? && a[i].try_lt(&highs[i])?) {
                     return Some(None);
                 }
             } else {
                 let t1 = lows[i].sub(&a[i])?.div(&delta[i])?;
                 let t2 = highs[i].sub(&a[i])?.div(&delta[i])?;
-                let (s_lo, s_hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-                if s_lo > t_lo || (s_lo == t_lo && !lo_open) {
+                let (s_lo, s_hi) = if t1.try_lt(&t2)? { (t1, t2) } else { (t2, t1) };
+                let ord_lo = s_lo.try_cmp(&t_lo)?;
+                if ord_lo == Ordering::Greater || (ord_lo == Ordering::Equal && !lo_open) {
                     t_lo = s_lo;
                     lo_open = true;
                 }
-                if s_hi < t_hi || (s_hi == t_hi && !hi_open) {
+                let ord_hi = s_hi.try_cmp(&t_hi)?;
+                if ord_hi == Ordering::Less || (ord_hi == Ordering::Equal && !hi_open) {
                     t_hi = s_hi;
                     hi_open = true;
                 }
             }
         }
-        if t_lo > t_hi || (t_lo == t_hi && (lo_open || hi_open)) {
+        let ord = t_lo.try_cmp(&t_hi)?;
+        if ord == Ordering::Greater || (ord == Ordering::Equal && (lo_open || hi_open)) {
             return Some(None);
         }
         let witness = t_lo.add(&t_hi)?.half()?;
@@ -1588,14 +1615,13 @@ fn witness_exact_penetration(
         if !delta[i].is_zero() {
             for side in [*s0, *s1] {
                 let t = side.sub(&a[i])?.div(&delta[i])?;
-                if t > zero && t < one {
+                if t.try_gt(&zero)? && t.try_lt(&one)? {
                     cuts.push(t);
                 }
             }
         }
     }
-    cuts.sort();
-    cuts.dedup();
+    try_sort_dedup_rats(&mut cuts)?;
     let threshold = radius.sub(limit)?.sq()?;
     let two = BigRat::from_i64(2);
 
@@ -1604,17 +1630,17 @@ fn witness_exact_penetration(
         let right = &pair[1];
         let mid = left.add(right)?.half()?;
         let z_mid = a[2].add(&mid.mul(&delta[2])?)?;
-        if !(z_mid > low_z && z_mid < high_z) {
+        if !(z_mid.try_gt(&low_z)? && z_mid.try_lt(&high_z)?) {
             continue;
         }
         let mut d = Vec::with_capacity(2);
         let mut v = Vec::with_capacity(2);
         for i in 0..2 {
             let x = a[i].add(&mid.mul(&delta[i])?)?;
-            if x < box_b.min[i] {
+            if x.try_lt(&box_b.min[i])? {
                 d.push(a[i].sub(&box_b.min[i])?);
                 v.push(delta[i].clone());
-            } else if x > box_b.max[i] {
+            } else if x.try_gt(&box_b.max[i])? {
                 d.push(a[i].sub(&box_b.max[i])?);
                 v.push(delta[i].clone());
             }
@@ -1635,9 +1661,9 @@ fn witness_exact_penetration(
         }
         let t_opt = if !vv.is_zero() {
             let raw_t = dv.neg().div(&vv)?;
-            if raw_t < *left {
+            if raw_t.try_lt(left)? {
                 left.clone()
-            } else if raw_t > *right {
+            } else if raw_t.try_gt(right)? {
                 right.clone()
             } else {
                 raw_t
@@ -1646,7 +1672,7 @@ fn witness_exact_penetration(
             mid.clone()
         };
         let minimum = squared(&t_opt)?;
-        if minimum < threshold {
+        if minimum.try_lt(&threshold)? {
             let slack = threshold.sub(&minimum)?;
             let mid_val = squared(&mid)?;
             let denom = two.mul(&mid_val.sub(&minimum)?.add(&slack)?)?;
@@ -1675,7 +1701,7 @@ fn witness_exact_closed_contact(
     let delta = [b[0].sub(&a[0])?, b[1].sub(&a[1])?, b[2].sub(&a[2])?];
     let low_z = box_b.min[2].sub(z_off_hi)?;
     let high_z = box_b.max[2].sub(z_off_lo)?;
-    if low_z > high_z {
+    if low_z.try_gt(&high_z)? {
         return Some(None);
     }
     let r_sq = radius.sq()?;
@@ -1686,37 +1712,36 @@ fn witness_exact_closed_contact(
         if !delta[i].is_zero() {
             for side in [*s0, *s1] {
                 let t = side.sub(&a[i])?.div(&delta[i])?;
-                if t > zero && t < one {
+                if t.try_gt(&zero)? && t.try_lt(&one)? {
                     cuts.push(t);
                 }
             }
         }
     }
-    cuts.sort();
-    cuts.dedup();
+    try_sort_dedup_rats(&mut cuts)?;
     // Check all cut points (handles closed tangency at endpoints and slab intersections).
     for t in &cuts {
         let z = a[2].add(&t.mul(&delta[2])?)?;
-        if z < low_z || z > high_z {
+        if z.try_lt(&low_z)? || z.try_gt(&high_z)? {
             continue;
         }
         let x = a[0].add(&t.mul(&delta[0])?)?;
         let y = a[1].add(&t.mul(&delta[1])?)?;
-        let dx = if x < box_b.min[0] {
+        let dx = if x.try_lt(&box_b.min[0])? {
             box_b.min[0].sub(&x)?
-        } else if x > box_b.max[0] {
+        } else if x.try_gt(&box_b.max[0])? {
             x.sub(&box_b.max[0])?
         } else {
             BigRat::zero()
         };
-        let dy = if y < box_b.min[1] {
+        let dy = if y.try_lt(&box_b.min[1])? {
             box_b.min[1].sub(&y)?
-        } else if y > box_b.max[1] {
+        } else if y.try_gt(&box_b.max[1])? {
             y.sub(&box_b.max[1])?
         } else {
             BigRat::zero()
         };
-        if dx.sq()?.add(&dy.sq()?)? <= r_sq {
+        if dx.sq()?.add(&dy.sq()?)?.try_le(&r_sq)? {
             return Some(Some(t.clone()));
         }
     }
@@ -1726,17 +1751,17 @@ fn witness_exact_closed_contact(
         let right = &pair[1];
         let mid = left.add(right)?.half()?;
         let z_mid = a[2].add(&mid.mul(&delta[2])?)?;
-        if z_mid < low_z || z_mid > high_z {
+        if z_mid.try_lt(&low_z)? || z_mid.try_gt(&high_z)? {
             continue;
         }
         let mut d = Vec::with_capacity(2);
         let mut v = Vec::with_capacity(2);
         for i in 0..2 {
             let x = a[i].add(&mid.mul(&delta[i])?)?;
-            if x < box_b.min[i] {
+            if x.try_lt(&box_b.min[i])? {
                 d.push(a[i].sub(&box_b.min[i])?);
                 v.push(delta[i].clone());
-            } else if x > box_b.max[i] {
+            } else if x.try_gt(&box_b.max[i])? {
                 d.push(a[i].sub(&box_b.max[i])?);
                 v.push(delta[i].clone());
             }
@@ -1749,9 +1774,9 @@ fn witness_exact_closed_contact(
         }
         let t_opt = if !vv.is_zero() {
             let raw_t = dv.neg().div(&vv)?;
-            if raw_t < *left {
+            if raw_t.try_lt(left)? {
                 left.clone()
-            } else if raw_t > *right {
+            } else if raw_t.try_gt(right)? {
                 right.clone()
             } else {
                 raw_t
@@ -1763,7 +1788,7 @@ fn witness_exact_closed_contact(
         for (di, vi) in d.iter().zip(&v) {
             dsq = dsq.add(&di.add(&t_opt.mul(vi)?)?.sq()?)?;
         }
-        if dsq <= r_sq {
+        if dsq.try_le(&r_sq)? {
             return Some(Some(t_opt));
         }
     }
@@ -1793,7 +1818,7 @@ fn witness_exact_nonhybrid_clearance_violation(
     let r_sq = radius.sq()?;
 
     // 1. Planar check: z in [z0, z1] (g_z == 0) AND d_xy^2 < (r + C)^2.
-    if z0 <= z1 {
+    if z0.try_le(&z1)? {
         let mut cuts = vec![zero.clone(), one.clone()];
         let sides: [(&BigRat, &BigRat); 3] =
             [(&box_b.min[0], &box_b.max[0]), (&box_b.min[1], &box_b.max[1]), (&z0, &z1)];
@@ -1801,36 +1826,35 @@ fn witness_exact_nonhybrid_clearance_violation(
             if !delta[i].is_zero() {
                 for side in [*s0, *s1] {
                     let t = side.sub(&a[i])?.div(&delta[i])?;
-                    if t > zero && t < one {
+                    if t.try_gt(&zero)? && t.try_lt(&one)? {
                         cuts.push(t);
                     }
                 }
             }
         }
-        cuts.sort();
-        cuts.dedup();
+        try_sort_dedup_rats(&mut cuts)?;
         for t in &cuts {
             let z = a[2].add(&t.mul(&delta[2])?)?;
-            if z < z0 || z > z1 {
+            if z.try_lt(&z0)? || z.try_gt(&z1)? {
                 continue;
             }
             let x = a[0].add(&t.mul(&delta[0])?)?;
             let y = a[1].add(&t.mul(&delta[1])?)?;
-            let dx = if x < box_b.min[0] {
+            let dx = if x.try_lt(&box_b.min[0])? {
                 box_b.min[0].sub(&x)?
-            } else if x > box_b.max[0] {
+            } else if x.try_gt(&box_b.max[0])? {
                 x.sub(&box_b.max[0])?
             } else {
                 BigRat::zero()
             };
-            let dy = if y < box_b.min[1] {
+            let dy = if y.try_lt(&box_b.min[1])? {
                 box_b.min[1].sub(&y)?
-            } else if y > box_b.max[1] {
+            } else if y.try_gt(&box_b.max[1])? {
                 y.sub(&box_b.max[1])?
             } else {
                 BigRat::zero()
             };
-            if dx.sq()?.add(&dy.sq()?)? < r_plus_c_sq {
+            if dx.sq()?.add(&dy.sq()?)?.try_lt(&r_plus_c_sq)? {
                 return Some(Some(t.clone()));
             }
         }
@@ -1839,17 +1863,17 @@ fn witness_exact_nonhybrid_clearance_violation(
             let right = &pair[1];
             let mid = left.add(right)?.half()?;
             let z_mid = a[2].add(&mid.mul(&delta[2])?)?;
-            if z_mid < z0 || z_mid > z1 {
+            if z_mid.try_lt(&z0)? || z_mid.try_gt(&z1)? {
                 continue;
             }
             let mut d = Vec::with_capacity(2);
             let mut v = Vec::with_capacity(2);
             for i in 0..2 {
                 let x = a[i].add(&mid.mul(&delta[i])?)?;
-                if x < box_b.min[i] {
+                if x.try_lt(&box_b.min[i])? {
                     d.push(a[i].sub(&box_b.min[i])?);
                     v.push(delta[i].clone());
-                } else if x > box_b.max[i] {
+                } else if x.try_gt(&box_b.max[i])? {
                     d.push(a[i].sub(&box_b.max[i])?);
                     v.push(delta[i].clone());
                 }
@@ -1862,9 +1886,9 @@ fn witness_exact_nonhybrid_clearance_violation(
             }
             let t_opt = if !vv.is_zero() {
                 let raw_t = dv.neg().div(&vv)?;
-                if raw_t < *left {
+                if raw_t.try_lt(left)? {
                     left.clone()
-                } else if raw_t > *right {
+                } else if raw_t.try_gt(right)? {
                     right.clone()
                 } else {
                     raw_t
@@ -1876,14 +1900,14 @@ fn witness_exact_nonhybrid_clearance_violation(
             for (di, vi) in d.iter().zip(&v) {
                 dsq = dsq.add(&di.add(&t_opt.mul(vi)?)?.sq()?)?;
             }
-            if dsq < r_plus_c_sq {
+            if dsq.try_lt(&r_plus_c_sq)? {
                 return Some(Some(t_opt));
             }
         }
     }
 
     // 2. Vertical check: z in (z0 - C, z1 + C) AND d_xy^2 <= r^2.
-    if z0_c < z1_c {
+    if z0_c.try_lt(&z1_c)? {
         let mut cuts = vec![zero.clone(), one.clone()];
         let sides: [(&BigRat, &BigRat); 3] =
             [(&box_b.min[0], &box_b.max[0]), (&box_b.min[1], &box_b.max[1]), (&z0_c, &z1_c)];
@@ -1891,30 +1915,29 @@ fn witness_exact_nonhybrid_clearance_violation(
             if !delta[i].is_zero() {
                 for side in [*s0, *s1] {
                     let t = side.sub(&a[i])?.div(&delta[i])?;
-                    if t > zero && t < one {
+                    if t.try_gt(&zero)? && t.try_lt(&one)? {
                         cuts.push(t);
                     }
                 }
             }
         }
-        cuts.sort();
-        cuts.dedup();
+        try_sort_dedup_rats(&mut cuts)?;
         for pair in cuts.windows(2) {
             let left = &pair[0];
             let right = &pair[1];
             let mid = left.add(right)?.half()?;
             let z_mid = a[2].add(&mid.mul(&delta[2])?)?;
-            if !(z_mid > z0_c && z_mid < z1_c) {
+            if !(z_mid.try_gt(&z0_c)? && z_mid.try_lt(&z1_c)?) {
                 continue;
             }
             let mut d = Vec::with_capacity(2);
             let mut v = Vec::with_capacity(2);
             for i in 0..2 {
                 let x = a[i].add(&mid.mul(&delta[i])?)?;
-                if x < box_b.min[i] {
+                if x.try_lt(&box_b.min[i])? {
                     d.push(a[i].sub(&box_b.min[i])?);
                     v.push(delta[i].clone());
-                } else if x > box_b.max[i] {
+                } else if x.try_gt(&box_b.max[i])? {
                     d.push(a[i].sub(&box_b.max[i])?);
                     v.push(delta[i].clone());
                 }
@@ -1927,9 +1950,9 @@ fn witness_exact_nonhybrid_clearance_violation(
             }
             let t_opt = if !vv.is_zero() {
                 let raw_t = dv.neg().div(&vv)?;
-                if raw_t < *left {
+                if raw_t.try_lt(left)? {
                     left.clone()
-                } else if raw_t > *right {
+                } else if raw_t.try_gt(right)? {
                     right.clone()
                 } else {
                     raw_t
@@ -1941,13 +1964,13 @@ fn witness_exact_nonhybrid_clearance_violation(
             for (di, vi) in d.iter().zip(&v) {
                 dsq = dsq.add(&di.add(&t_opt.mul(vi)?)?.sq()?)?;
             }
-            if dsq <= r_sq {
+            if dsq.try_le(&r_sq)? {
                 // Ensure the witness lies strictly inside (z0 - C, z1 + C).
                 let z_opt = a[2].add(&t_opt.mul(&delta[2])?)?;
-                if z_opt > z0_c && z_opt < z1_c {
+                if z_opt.try_gt(&z0_c)? && z_opt.try_lt(&z1_c)? {
                     return Some(Some(t_opt));
                 }
-                if dsq < r_sq {
+                if dsq.try_lt(&r_sq)? {
                     let two = BigRat::from_i64(2);
                     let slack = r_sq.sub(&dsq)?;
                     let mut mid_sq = BigRat::zero();
@@ -4407,8 +4430,8 @@ pub fn run_verification(
                                 )
                                 && let Some(mp_ex) = exact_transform_point(mm, pe)
                             {
-                                if near_min {
-                                    if mp_ex[axis] < tmin_r[axis] {
+                                if near_min && let Some(below) = mp_ex[axis].try_lt(&tmin_r[axis]) {
+                                    if below {
                                         mp[axis].hi = mp[axis].hi.min(t_min[axis].next_down());
                                         mp[axis].lo = mp[axis].lo.min(mp[axis].hi);
                                     } else {
@@ -4416,8 +4439,8 @@ pub fn run_verification(
                                         mp[axis].hi = mp[axis].hi.max(mp[axis].lo);
                                     }
                                 }
-                                if near_max {
-                                    if mp_ex[axis] > tmax_r[axis] {
+                                if near_max && let Some(above) = mp_ex[axis].try_gt(&tmax_r[axis]) {
+                                    if above {
                                         mp[axis].lo = mp[axis].lo.max(t_max[axis].next_up());
                                         mp[axis].hi = mp[axis].hi.max(mp[axis].lo);
                                     } else {
@@ -6119,5 +6142,103 @@ mod tests {
             out_missing.findings.checks.iter().find(|c| c.id == "tool_identity").unwrap().status,
             VerifyVerdict::Fail
         );
+    }
+
+    #[test]
+    fn bigrat_try_cmp_overflow_fails_closed_to_unknown() {
+        // Construct two distinct rationals > 2048 bits whose cross-multiplication exceeds MAX_BIG_BITS (4096):
+        // r1 = (2^2100 + 1) / 2^2100 and r2 = (2^2100 + 2) / (2^2100 + 1).
+        // Both round to 1.0 in f64, so any silent f64 fallback would falsely report Ordering::Equal!
+        let p = BigUint::one().shl(2100).unwrap();
+        let p_plus_1 = p.add_u32(1).unwrap();
+        let p_plus_2 = p.add_u32(2).unwrap();
+        let r1 = BigRat::new(BigInt { neg: false, mag: p_plus_1.clone() }, p).unwrap();
+        let r2 = BigRat::new(BigInt { neg: false, mag: p_plus_2 }, p_plus_1).unwrap();
+        assert_eq!(r1.to_f64_approx(), 1.0);
+        assert_eq!(r2.to_f64_approx(), 1.0);
+        assert_eq!(r1.try_cmp(&r2), None, "cross-multiplication > MAX_BIG_BITS must fail closed");
+        let mut v = vec![r1.clone(), r2.clone()];
+        assert_eq!(try_sort_dedup_rats(&mut v), None);
+
+        // Stage 2 exact predicates fail closed (`None`) on bit-budget overflow, never returning false Safe/Violated.
+        let box_ex = ExactBounds {
+            min: [BigRat::zero(), BigRat::zero(), BigRat::from_i64(-20)],
+            max: [BigRat::from_i64(100), BigRat::from_i64(80), BigRat::from_i64(-2)],
+        };
+        let z_over = BigRat::from_i64(-2).sub(&r1).unwrap(); // -3 - 2^-2100
+        let a_ex = [BigRat::from_i64(10), BigRat::from_i64(10), BigRat::from_i64(5)];
+        let b_ex = [BigRat::from_i64(10), BigRat::from_i64(10), z_over];
+        let zero = BigRat::zero();
+        let stick = BigRat::from_i64(45);
+        let rad = BigRat::from_i64(5);
+        assert_eq!(
+            witness_exact_penetration(&a_ex, &b_ex, &box_ex, &rad, &zero, &stick, &r2),
+            None,
+            "Stage 2 witness must return None on try_cmp overflow"
+        );
+        assert_eq!(
+            check_point_exact_penetration(&a_ex, &b_ex, &box_ex, &rad, &zero, &stick, &r2, &BigRat::one()),
+            None
+        );
+        assert_eq!(
+            witness_exact_closed_contact(&a_ex, &b_ex, &box_ex, &r1, &zero, &r2),
+            None
+        );
+        assert_eq!(
+            witness_exact_nonhybrid_clearance_violation(&a_ex, &b_ex, &box_ex, &rad, &zero, &stick, &r2),
+            None
+        );
+        let id_rat: [BigRat; 16] = [
+            BigRat::one(), BigRat::zero(), BigRat::zero(), BigRat::zero(),
+            BigRat::zero(), BigRat::one(), BigRat::zero(), BigRat::zero(),
+            BigRat::zero(), BigRat::zero(), BigRat::one(), BigRat::zero(),
+            BigRat::zero(), BigRat::zero(), BigRat::zero(), BigRat::one(),
+        ];
+        assert_eq!(
+            exact_full_circle_beyond(
+                &[r1.clone(), BigRat::zero(), BigRat::zero()],
+                &[r2.clone(), BigRat::zero()],
+                &id_rat,
+                0,
+                &BigRat::zero(),
+                &BigRat::from_i64(500),
+            ),
+            None
+        );
+
+        // Stage 1 straddling at extra_unc == 0.0 (from irrational sqrt(2) distance at corner (100,80))
+        // combined with overflowing Stage 2 ExactLinearArgs -> MUST unconditionally fail closed to Unknown!
+        let box_f64 = BoundsMm { min: [0.0, 0.0, -20.0], max: [100.0, 80.0, -2.0] };
+        let cyl = CylinderSpec {
+            radius: 5.0,
+            z_off_lo: 0.0,
+            z_off_hi: 45.0,
+            component: ToolComponent::CuttingFlute,
+            flute_length_for_label: None,
+        };
+        let lim_irr = (5.0 - 2.0_f64.sqrt()).next_down();
+        let rep_zero_unc = swept_cylinder_box_penetration_internal(
+            [101.0, 81.0, -10.0],
+            [101.0, 81.0, -10.0],
+            cyl,
+            &box_f64,
+            lim_irr,
+            0.0,
+            Some(ExactLinearArgs {
+                a: &a_ex,
+                b: &b_ex,
+                box_b: &box_ex,
+                radius: &rad,
+                z_off_lo: &zero,
+                z_off_hi: &stick,
+                limit: &r2,
+            }),
+        );
+        assert!(
+            rep_zero_unc.interval_mm.lo <= lim_irr && rep_zero_unc.interval_mm.hi > lim_irr,
+            "expected Stage 1 to straddle irrational limit: {:?}",
+            rep_zero_unc.interval_mm
+        );
+        assert_eq!(rep_zero_unc.verdict, BoundVerdict::Unknown);
     }
 }
