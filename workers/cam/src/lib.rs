@@ -836,4 +836,5 @@ fn verify_v2_receipt(
 }
 
 pub mod cli;
+pub mod notices;
 pub mod verifier;

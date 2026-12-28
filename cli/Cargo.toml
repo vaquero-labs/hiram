@@ -7,16 +7,21 @@ publish.workspace = true
 
 [dependencies]
 hiram-gateway = { path = "../crates/gateway" }
-hiram-orca = { path = "../workers/orca" }
+hiram-orca = { path = "../workers/orca", optional = true }
 hiram-cam = { path = "../workers/cam", default-features = false }
+serde_json.workspace = true
 
 [dev-dependencies]
 hiram-wire = { path = "../crates/wire" }
-serde_json.workspace = true
 
 [features]
-default = ["native-occt"]
+default = ["native-occt", "orca"]
 native-occt = ["hiram-cam/native-occt"]
+orca = ["dep:hiram-orca"]
+commercial = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(embedded_orca)', 'cfg(embedded_engine)'] }
 
 [[bin]]
 name = "hiram"
