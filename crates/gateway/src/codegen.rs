@@ -1593,7 +1593,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hiram-sdk"
-version = "0.0.2b0"
+version = "0.0.3b0"
 description = "Hiram Manufacturing Toolchain Python SDK (zero runtime dependencies)"
 license = "AGPL-3.0-only"
 requires-python = ">=3.9"
@@ -3518,7 +3518,7 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 fn generate_ts_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
     let package_json = r#"{
   "name": "@hiram/sdk",
-  "version": "0.0.2-beta",
+  "version": "0.0.3-beta",
   "description": "Hiram Manufacturing Toolchain TypeScript SDK (zero runtime dependencies)",
   "license": "AGPL-3.0-only",
   "type": "module",

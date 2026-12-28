@@ -172,7 +172,7 @@ stage=$(mktemp -d "$tmp_base/hiram-stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
-version=0.0.2-beta
+version=0.0.3-beta
 name=hiram-$version
 git archive --prefix="$name/" -o "$stage/tree.tar" HEAD
 tar -xf "$stage/tree.tar" -C "$stage"

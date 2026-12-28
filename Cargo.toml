@@ -3,7 +3,7 @@ resolver = "3"
 members = ["cli", "spec", "crates/wire", "crates/runtime", "crates/gateway", "crates/abi", "crates/verify-math", "crates/verify-kernel", "crates/gpu-exec", "sdk/rust", "workers/orca", "workers/cam"]
 
 [workspace.package]
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false

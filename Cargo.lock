@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "hiram"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-cam",
  "hiram-gateway",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-abi"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-gateway",
  "hiram-runtime",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-cam"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-runtime",
  "hiram-verify-math",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-client"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "serde",
  "serde_json",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-conformance"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-cam",
  "hiram-orca",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-gateway"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-runtime",
  "hiram-wire",
@@ -67,11 +67,11 @@ dependencies = [
 
 [[package]]
 name = "hiram-gpu-exec"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 
 [[package]]
 name = "hiram-orca"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-runtime",
  "hiram-verify-math",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "hiram-runtime"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "libc",
  "memmap2",
@@ -93,15 +93,15 @@ dependencies = [
 
 [[package]]
 name = "hiram-verify-kernel"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 
 [[package]]
 name = "hiram-verify-math"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 
 [[package]]
 name = "hiram-wire"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "serde",
  "serde_json",

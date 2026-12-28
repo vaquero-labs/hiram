@@ -3,10 +3,10 @@
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-API_VERSION = "0.0.2-beta"
-OPENAPI_31_SHA256 = "3cc1b14e8cd7bcf3fcfe7d2b8fc20fe8402de5d60546566c9a85a754fe227cf2"
-OPENAPI_32_SHA256 = "917e9e75b1534c26e8a60c706c02f9288cb4fac35bcf2cccbbec694971aca064"
-CATALOG_SHA256 = "9995c08b423bbe62b4203bee1e9881eddf17cdbe0335d8c40b76c2bc3479552c"
+API_VERSION = "0.0.3-beta"
+OPENAPI_31_SHA256 = "884671682d67962d18b99b6e523dd07f0cf21ace935fcc9e16c5fcd14c4308a5"
+OPENAPI_32_SHA256 = "4ce10bcdce4dea7a980f007b38823aa2f8e48cde52eb8eb8c9725b1f153c3a10"
+CATALOG_SHA256 = "46f168d7b4400c8ac02831a414820ea11531e5cf11eb97b0f14900b69494e05c"
 
 CATALOG_OPERATIONS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("capabilities.get", "GET", "/v1/capabilities", False),

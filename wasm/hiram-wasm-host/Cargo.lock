@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "hiram-verify-kernel"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 
 [[package]]
 name = "hiram-wasm-host"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "hiram-verify-kernel",
 ]

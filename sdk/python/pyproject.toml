@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hiram-sdk"
-version = "0.0.2b0"
+version = "0.0.3b0"
 description = "Hiram Manufacturing Toolchain Python SDK (zero runtime dependencies)"
 license = "AGPL-3.0-only"
 requires-python = ">=3.9"

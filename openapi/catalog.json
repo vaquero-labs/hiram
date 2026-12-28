@@ -1,8 +1,8 @@
 {
-  "apiVersion": "0.0.2-beta",
+  "apiVersion": "0.0.3-beta",
   "digests": {
-    "openapi-3.1.json": "3cc1b14e8cd7bcf3fcfe7d2b8fc20fe8402de5d60546566c9a85a754fe227cf2",
-    "openapi-3.2.json": "917e9e75b1534c26e8a60c706c02f9288cb4fac35bcf2cccbbec694971aca064",
+    "openapi-3.1.json": "884671682d67962d18b99b6e523dd07f0cf21ace935fcc9e16c5fcd14c4308a5",
+    "openapi-3.2.json": "4ce10bcdce4dea7a980f007b38823aa2f8e48cde52eb8eb8c9725b1f153c3a10",
     "schemas/ack-operation-request.schema.json": "35adbc90b2fbb43058f2d243eb0e3b9bd2374f7fe992058f6ed1b194623f5c8e",
     "schemas/advertised-operation.schema.json": "cc8b86bdee2d884afad06ebb5061eebfb01be5345b8d5d5aa0c964ffd27f5b66",
     "schemas/analysis-pins.schema.json": "1f63681cc68c6fdbaeccb9bbe4d60bd1a1d11c89dd195a0953e825f38d55405f",
