@@ -1649,6 +1649,549 @@ pub fn swept_cylinder_mesh_penetration(
     MeshSweepReport { verdict, interval_mm: interval, witness }
 }
 
+#[inline]
+fn support_box_cyl(
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+    r: f64,
+    z_off_lo: f64,
+    z_off_hi: f64,
+    dir: [f64; 3],
+) -> [f64; 3] {
+    let p = [
+        if dir[0] >= 0.0 { b_max[0] } else { b_min[0] },
+        if dir[1] >= 0.0 { b_max[1] } else { b_min[1] },
+        if dir[2] >= 0.0 { b_max[2] } else { b_min[2] },
+    ];
+    support_cylinder([p[0], p[1]], r, p[2] + z_off_lo, p[2] + z_off_hi, dir)
+}
+
+/// Certified separating-plane test between convex 3D rapid-box swept cylinder
+/// `B = [b_min, b_max] (+) (D(0, r) x [z_off_lo, z_off_hi])` and triangle `tri`.
+/// Returns `true` ONLY when a rigorous dual separating plane proves `B cap tri = empty`.
+fn rapid_box_cylinder_triangle_separated(
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+    r: f64,
+    z_off_lo: f64,
+    z_off_hi: f64,
+    tri: &MeshTriangle,
+) -> bool {
+    let check_dir = |raw_n: [f64; 3]| -> bool {
+        let len = norm3(raw_n);
+        if !len.is_finite() || len <= 1e-15 {
+            return false;
+        }
+        let n = scale3(raw_n, 1.0 / len);
+        let n_norm_hi = norm3(n) + 4.0 * f64::EPSILON;
+        let s_t = support_triangle(tri, [-n[0], -n[1], -n[2]]);
+        let s_s = support_box_cyl(b_min, b_max, r, z_off_lo, z_off_hi, n);
+        let scale = norm3(s_t).max(norm3(s_s)).max(1.0);
+        let dual_lo = dot3(n, sub3(s_t, s_s)) / n_norm_hi - 32.0 * f64::EPSILON * scale;
+        dual_lo > 0.0
+    };
+
+    if check_dir([-tri.normal[0], -tri.normal[1], -tri.normal[2]]) || check_dir(tri.normal) {
+        return true;
+    }
+
+    let mut q_t = scale3(add3(add3(tri.v[0], tri.v[1]), tri.v[2]), 1.0 / 3.0);
+    let mid = scale3(add3(b_min, b_max), 0.5);
+    let mut q_s = [mid[0], mid[1], mid[2] + 0.5 * (z_off_lo + z_off_hi)];
+    for _ in 0..MAX_GJK_ITERS {
+        let w = sub3(q_t, q_s);
+        let d = norm3(w);
+        if d <= 1e-14 {
+            return false;
+        }
+        let n = scale3(w, 1.0 / d);
+        let n_norm_hi = norm3(n) + 4.0 * f64::EPSILON;
+        let s_t = support_triangle(tri, [-n[0], -n[1], -n[2]]);
+        let s_s = support_box_cyl(b_min, b_max, r, z_off_lo, z_off_hi, n);
+        let scale = norm3(s_t).max(norm3(s_s)).max(1.0);
+        let dual_lo = dot3(n, sub3(s_t, s_s)) / n_norm_hi - 32.0 * f64::EPSILON * scale;
+        if dual_lo > 0.0 {
+            return true;
+        }
+        let dw = sub3(sub3(s_t, s_s), w);
+        let denom = dot3(dw, dw);
+        if denom <= 1e-24 {
+            break;
+        }
+        let alpha = (-dot3(w, dw) / denom).clamp(0.0, 1.0);
+        if alpha <= 1e-12 {
+            break;
+        }
+        q_t = add3(q_t, scale3(sub3(s_t, q_t), alpha));
+        q_s = add3(q_s, scale3(sub3(s_s, q_s), alpha));
+    }
+    false
+}
+
+/// Certified proof that the entire connected convex 3D rapid-box swept cylinder
+/// `B = [b_min, b_max] (+) (D(0, r) x [z_off_lo, z_off_hi])` is strictly disjoint from `mesh`.
+fn rapid_box_cylinder_mesh_separated(
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+    r: f64,
+    z_off_lo: f64,
+    z_off_hi: f64,
+    mesh: &VerifiedMesh,
+    cand_buf: &mut Vec<u32>,
+) -> bool {
+    if r < 0.0 || z_off_hi < z_off_lo {
+        return false;
+    }
+    let query = BoundsMm {
+        min: [b_min[0] - r - 1e-9, b_min[1] - r - 1e-9, b_min[2] + z_off_lo - 1e-9],
+        max: [b_max[0] + r + 1e-9, b_max[1] + r + 1e-9, b_max[2] + z_off_hi + 1e-9],
+    };
+    if !aabb_overlaps(&query, &mesh.bounds_mm) {
+        return true;
+    }
+    mesh.query_aabb(&query, cand_buf);
+    for &ti in cand_buf.iter() {
+        let tri = &mesh.triangles[ti as usize];
+        if !rapid_box_cylinder_triangle_separated(b_min, b_max, r, z_off_lo, z_off_hi, tri) {
+            return false;
+        }
+    }
+    let probe = [
+        0.5 * (b_min[0] + b_max[0]),
+        0.5 * (b_min[1] + b_max[1]),
+        0.5 * (b_min[2] + b_max[2]) + 0.5 * (z_off_lo + z_off_hi),
+    ];
+    !mesh.contains_point(probe)
+}
+
+/// Certified upper bound on `sup_{p in [b_min, b_max]} gouge(C(p), mesh)` when penetration
+/// stays within `budget > 0.0`, returning `Some(pen_hi <= budget)`.
+fn rapid_box_penetration_upper_bound(
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+    radius: f64,
+    z_off_lo: f64,
+    z_off_hi: f64,
+    mesh: &VerifiedMesh,
+    budget: f64,
+    cand_buf: &mut Vec<u32>,
+) -> Option<f64> {
+    if !budget.is_finite() || budget <= 0.0 {
+        return None;
+    }
+    let h = z_off_hi - z_off_lo;
+    let test_mode = |mode: u8, d: f64, buf: &mut Vec<u32>| -> bool {
+        match mode {
+            0 => {
+                if d >= 0.5 * h {
+                    return false;
+                }
+                rapid_box_cylinder_mesh_separated(b_min, b_max, radius, z_off_lo + d, z_off_hi - d, mesh, buf)
+            }
+            1 => {
+                if d >= radius {
+                    return false;
+                }
+                rapid_box_cylinder_mesh_separated(b_min, b_max, radius - d, z_off_lo, z_off_hi, mesh, buf)
+            }
+            _ => {
+                let ds = d / std::f64::consts::SQRT_2;
+                if ds >= radius || ds >= 0.5 * h {
+                    return false;
+                }
+                rapid_box_cylinder_mesh_separated(
+                    b_min,
+                    b_max,
+                    radius - ds,
+                    z_off_lo + ds,
+                    z_off_hi - ds,
+                    mesh,
+                    buf,
+                )
+            }
+        }
+    };
+    for mode in [0u8, 1u8, 2u8] {
+        if test_mode(mode, budget, cand_buf) {
+            let mut lo = 0.0f64;
+            let mut hi = budget;
+            for _ in 0..12 {
+                let mid = 0.5 * (lo + hi);
+                if hi - lo <= 1e-4 {
+                    break;
+                }
+                if test_mode(mode, mid, cand_buf) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Some(hi);
+        }
+    }
+    None
+}
+
+/// Dual straight + dog-leg `G0` rapid penetration verifier against a `VerifiedMesh` (`Fanuc` / `Haas`):
+/// Checks (1) straight chord `a -> b`, (2) canonical equal-speed dog-leg polyline, (3) all 6 axis-order
+/// boundary polylines of `R_ab`, AND (4) the exact entire 3D rapid box `R_ab (+) C` (with triangle-guided
+/// interior witness probing and 3D box branch-and-bound + independent witness recheck).
+pub fn swept_cylinder_mesh_dog_leg_penetration(
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    radius: f64,
+    z_off_lo: f64,
+    z_off_hi: f64,
+    component: ToolComponent,
+    mesh: &VerifiedMesh,
+    max_gouge_mm: f64,
+) -> MeshSweepReport {
+    let eps_c = mesh.reference.eps_chord_mm;
+    let r_min = [
+        start_mm[0].min(end_mm[0]),
+        start_mm[1].min(end_mm[1]),
+        start_mm[2].min(end_mm[2]),
+    ];
+    let r_max = [
+        start_mm[0].max(end_mm[0]),
+        start_mm[1].max(end_mm[1]),
+        start_mm[2].max(end_mm[2]),
+    ];
+
+    // Fast broad-phase against mesh AABB.
+    let rapid_aabb = BoundsMm {
+        min: [r_min[0] - radius - eps_c, r_min[1] - radius - eps_c, r_min[2] + z_off_lo - eps_c],
+        max: [r_max[0] + radius + eps_c, r_max[1] + radius + eps_c, r_max[2] + z_off_hi + eps_c],
+    };
+    if !aabb_overlaps(&rapid_aabb, &mesh.bounds_mm) {
+        return MeshSweepReport {
+            verdict: BoundVerdict::Safe,
+            interval_mm: CertifiedInterval::exact(0.0),
+            witness: None,
+        };
+    }
+
+    // 1. Check straight chord `a -> b`.
+    let straight = swept_cylinder_mesh_penetration(
+        start_mm,
+        end_mm,
+        None,
+        radius,
+        z_off_lo,
+        z_off_hi,
+        component,
+        mesh,
+        max_gouge_mm,
+    );
+    if straight.verdict == BoundVerdict::Violated {
+        return straight;
+    }
+
+    // 2. Check canonical equal-speed Fanuc/Haas dog-leg polyline.
+    let poly = super::dialect::equal_speed_dog_leg_polyline(start_mm, end_mm);
+    for seg in poly.windows(2) {
+        let rep = swept_cylinder_mesh_penetration(
+            seg[0],
+            seg[1],
+            None,
+            radius,
+            z_off_lo,
+            z_off_hi,
+            component,
+            mesh,
+            max_gouge_mm,
+        );
+        if rep.verdict == BoundVerdict::Violated {
+            return rep;
+        }
+    }
+
+    // 3. Check all axis-order boundary polylines of `R_ab` (catches corner/edge collisions directly).
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for perm in PERMS {
+        let mut cur = start_mm;
+        for ax in perm {
+            if cur[ax] != end_mm[ax] {
+                let mut next = cur;
+                next[ax] = end_mm[ax];
+                let rep = swept_cylinder_mesh_penetration(
+                    cur,
+                    next,
+                    None,
+                    radius,
+                    z_off_lo,
+                    z_off_hi,
+                    component,
+                    mesh,
+                    max_gouge_mm,
+                );
+                if rep.verdict == BoundVerdict::Violated {
+                    return rep;
+                }
+                cur = next;
+            }
+        }
+    }
+
+    // 4. Exact 3D convex rapid-box `R_ab (+) C` certification + interior witness search / 3D B&B.
+    let mut cand_buf = Vec::with_capacity(64);
+    let safe_budget = max_gouge_mm - eps_c;
+    if safe_budget > 0.0
+        && let Some(box_hi) = rapid_box_penetration_upper_bound(
+            r_min,
+            r_max,
+            radius,
+            z_off_lo,
+            z_off_hi,
+            mesh,
+            safe_budget,
+            &mut cand_buf,
+        )
+    {
+        let hi = (box_hi + eps_c).max(0.0);
+        return MeshSweepReport {
+            verdict: BoundVerdict::Safe,
+            interval_mm: CertifiedInterval { lo: 0.0, hi },
+            witness: None,
+        };
+    }
+
+    // Something enters `R_ab (+) C_s`: probe interior poses in `R_ab` guided by overlapping triangles
+    // plus 3D box branch-and-bound so any interior island/boss is caught with a rechecked witness.
+    struct BestBoxPen {
+        pen_lo: f64,
+        pen_hi_at_w: f64,
+        tip: [f64; 3],
+        contact: [f64; 3],
+        interior: [f64; 3],
+        face_id: u32,
+        tri_id: u32,
+    }
+    let mut best = BestBoxPen {
+        pen_lo: 0.0,
+        pen_hi_at_w: 0.0,
+        tip: scale3(add3(r_min, r_max), 0.5),
+        contact: [0.0; 3],
+        interior: scale3(add3(r_min, r_max), 0.5),
+        face_id: 0,
+        tri_id: 0,
+    };
+
+    let eval_pose = |tip: [f64; 3], best: &mut BestBoxPen| -> CertifiedInterval {
+        let clamped = [
+            tip[0].clamp(r_min[0], r_max[0]),
+            tip[1].clamp(r_min[1], r_max[1]),
+            tip[2].clamp(r_min[2], r_max[2]),
+        ];
+        let (s_iv, contact, interior, fid, tid) =
+            cylinder_mesh_signed_distance(clamped, radius, z_off_lo, z_off_hi, mesh);
+        let p_lo = (-s_iv.hi - eps_c).max(0.0);
+        let p_hi = (-s_iv.lo + eps_c).max(0.0);
+        if p_lo > best.pen_lo || (p_lo == best.pen_lo && p_hi > best.pen_hi_at_w) {
+            best.pen_lo = p_lo;
+            best.pen_hi_at_w = p_hi;
+            best.tip = clamped;
+            best.contact = contact;
+            best.interior = interior;
+            best.face_id = fid;
+            best.tri_id = tid;
+        }
+        s_iv
+    };
+
+    eval_pose(scale3(add3(r_min, r_max), 0.5), &mut best);
+    if best.pen_lo <= max_gouge_mm {
+        mesh.query_aabb(&rapid_aabb, &mut cand_buf);
+        let tris_to_probe = cand_buf.clone();
+        let shift = (max_gouge_mm + eps_c + 0.05).min(radius);
+        for ti in tris_to_probe {
+            let tri = &mesh.triangles[ti as usize];
+            let centroid = scale3(add3(add3(tri.v[0], tri.v[1]), tri.v[2]), 1.0 / 3.0);
+            let neg_n = [-tri.normal[0], -tri.normal[1], -tri.normal[2]];
+            for q in [centroid, tri.v[0], tri.v[1], tri.v[2], add3(centroid, scale3(neg_n, shift))] {
+                eval_pose([q[0], q[1], q[2] - z_off_lo], &mut best);
+                if best.pen_lo > max_gouge_mm {
+                    break;
+                }
+                eval_pose([q[0], q[1], q[2] - 0.5 * (z_off_lo + z_off_hi)], &mut best);
+                if best.pen_lo > max_gouge_mm {
+                    break;
+                }
+            }
+            if best.pen_lo > max_gouge_mm {
+                break;
+            }
+        }
+    }
+
+    // 3D box branch-and-bound over `R_ab` if not already certified Violated.
+    let box_bound_hi = |b_min: [f64; 3], b_max: [f64; 3], best: &mut BestBoxPen, buf: &mut Vec<u32>| -> f64 {
+        let mid = scale3(add3(b_min, b_max), 0.5);
+        let s_iv = eval_pose(mid, best);
+        let half_diag = 0.5 * norm3(sub3(b_max, b_min));
+        let mut pen_hi = (-s_iv.lo + eps_c + half_diag).max(0.0);
+        if pen_hi > max_gouge_mm {
+            let target_budget = if best.pen_hi_at_w > max_gouge_mm {
+                (max_gouge_mm + eps_c - 1e-6).max(0.0)
+            } else {
+                (max_gouge_mm - eps_c).max(0.0)
+            };
+            if target_budget > 0.0
+                && let Some(b_hi) = rapid_box_penetration_upper_bound(
+                    b_min, b_max, radius, z_off_lo, z_off_hi, mesh, target_budget, buf,
+                )
+            {
+                pen_hi = pen_hi.min((b_hi + eps_c).max(0.0));
+            }
+        }
+        pen_hi
+    };
+
+    let mut stack: Vec<(f64, [f64; 3], [f64; 3], u32)> = Vec::with_capacity(64);
+    let mut unrefined_hi = best.pen_lo;
+    if best.pen_lo <= max_gouge_mm {
+        let root_hi = box_bound_hi(r_min, r_max, &mut best, &mut cand_buf);
+        stack.push((root_hi, r_min, r_max, 0));
+        let mut steps = 0usize;
+        while steps < 512 {
+            if best.pen_lo > max_gouge_mm {
+                break;
+            }
+            let Some((idx, &(top_hi, b_min, b_max, depth))) =
+                stack.iter().enumerate().max_by(|(_, x), (_, y)| x.0.total_cmp(&y.0))
+            else {
+                break;
+            };
+            let current_hi = top_hi.max(unrefined_hi);
+            if current_hi <= max_gouge_mm {
+                break;
+            }
+            if best.pen_hi_at_w > max_gouge_mm && current_hi < max_gouge_mm + 2.0 * eps_c - 1e-9 {
+                break;
+            }
+            if top_hi <= best.pen_lo {
+                break;
+            }
+            stack.swap_remove(idx);
+            let ext = [b_max[0] - b_min[0], b_max[1] - b_min[1], b_max[2] - b_min[2]];
+            let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+                0
+            } else if ext[1] >= ext[2] {
+                1
+            } else {
+                2
+            };
+            let mid_ax = 0.5 * (b_min[axis] + b_max[axis]);
+            if depth >= 18 || mid_ax <= b_min[axis] || mid_ax >= b_max[axis] {
+                unrefined_hi = unrefined_hi.max(top_hi);
+                continue;
+            }
+            steps += 1;
+            let mut l_max = b_max;
+            l_max[axis] = mid_ax;
+            let mut r_min_sub = b_min;
+            r_min_sub[axis] = mid_ax;
+            for (s_min, s_max) in [(b_min, l_max), (r_min_sub, b_max)] {
+                let s_hi = box_bound_hi(s_min, s_max, &mut best, &mut cand_buf);
+                if s_hi > best.pen_lo && s_hi > max_gouge_mm * 0.5 {
+                    stack.push((s_hi, s_min, s_max, depth + 1));
+                } else {
+                    unrefined_hi = unrefined_hi.max(s_hi);
+                }
+            }
+        }
+    }
+
+    let mut global_hi = unrefined_hi.max(best.pen_lo).max(best.pen_hi_at_w);
+    for &(hi, _, _, _) in &stack {
+        global_hi = global_hi.max(hi);
+    }
+    let interval = CertifiedInterval { lo: best.pen_lo, hi: global_hi };
+    let mut verdict = classify_penetration_bound(interval, max_gouge_mm);
+    let witness = if verdict == BoundVerdict::Violated || best.pen_lo > 0.0 || best.pen_hi_at_w > 0.0 {
+        let w = MeshContactWitness {
+            t: 0.5,
+            tip_setup_mm: best.tip,
+            contact_setup_mm: best.contact,
+            interior_point_setup_mm: best.interior,
+            face_id: best.face_id,
+            tri_id: best.tri_id,
+            lo_mm: best.pen_lo,
+            hi_mm: best.pen_hi_at_w.max(best.pen_lo),
+            eps_chord_mm: eps_c,
+            component: component.as_str().to_owned(),
+        };
+        if verdict == BoundVerdict::Violated
+            && !recheck_mesh_witness(&w, radius, z_off_lo, z_off_hi, mesh, max_gouge_mm)
+        {
+            verdict = BoundVerdict::Unknown;
+        }
+        Some(w)
+    } else {
+        None
+    };
+    MeshSweepReport { verdict, interval_mm: interval, witness }
+}
+
+/// Check a complete tool assembly (cutting shaft + holder) along a Fanuc/Haas dog-leg rapid
+/// (`DualStraightAndDogLeg`) against `VerifiedMesh`.
+pub fn swept_tool_mesh_dog_leg_penetration(
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    tool: &ContextTool,
+    mesh: &VerifiedMesh,
+    max_gouge_mm: f64,
+) -> MeshSweepReport {
+    let rep_shaft = swept_cylinder_mesh_dog_leg_penetration(
+        start_mm,
+        end_mm,
+        tool.diameter_mm * 0.5,
+        0.0,
+        tool.stickout_mm,
+        ToolComponent::CuttingFlute,
+        mesh,
+        max_gouge_mm,
+    );
+    if rep_shaft.verdict == BoundVerdict::Violated {
+        return rep_shaft;
+    }
+    let rep_holder = swept_cylinder_mesh_dog_leg_penetration(
+        start_mm,
+        end_mm,
+        tool.holder_diameter_mm * 0.5,
+        tool.stickout_mm,
+        tool.stickout_mm + tool.holder_length_mm,
+        ToolComponent::Holder,
+        mesh,
+        max_gouge_mm,
+    );
+    if rep_holder.verdict == BoundVerdict::Violated {
+        return rep_holder;
+    }
+    let verdict = if rep_shaft.verdict == BoundVerdict::Unknown || rep_holder.verdict == BoundVerdict::Unknown {
+        BoundVerdict::Unknown
+    } else {
+        BoundVerdict::Safe
+    };
+    let interval_mm = CertifiedInterval {
+        lo: rep_shaft.interval_mm.lo.max(rep_holder.interval_mm.lo),
+        hi: rep_shaft.interval_mm.hi.max(rep_holder.interval_mm.hi),
+    };
+    let witness = if rep_holder.interval_mm.hi > rep_shaft.interval_mm.hi {
+        rep_holder.witness
+    } else {
+        rep_shaft.witness
+    };
+    MeshSweepReport { verdict, interval_mm, witness }
+}
+
 /// Check a complete tool assembly (cutting shaft + holder) along one segment against `VerifiedMesh`.
 pub fn swept_tool_mesh_penetration(
     start_mm: [f64; 3],
@@ -1851,6 +2394,91 @@ impl DexelStock {
                     } else {
                         swept_cylinder_box_clearance_internal(start_mm, end_mm, cyl, &box_lo, 0.0, false, 0.0, None)
                     };
+                    if rep_lo.verdict == BoundVerdict::Violated {
+                        return rep_lo;
+                    }
+                    min_clr_hi = min_clr_hi.min(rep_lo.interval_mm.hi);
+                }
+                if unknown_witness.is_none() {
+                    unknown_witness = Some((rep_hi.interval_mm, rep_hi.witness));
+                }
+            }
+        }
+
+        if let Some((iv, w)) = unknown_witness {
+            LinearSweepReport {
+                verdict: BoundVerdict::Unknown,
+                interval_mm: CertifiedInterval { lo: iv.lo.min(0.0), hi: min_clr_hi.max(0.0_f64.next_up()) },
+                witness: w,
+            }
+        } else {
+            LinearSweepReport {
+                verdict: BoundVerdict::Safe,
+                interval_mm: CertifiedInterval { lo: min_clr_lo, hi: min_clr_hi.max(min_clr_lo) },
+                witness: None,
+            }
+        }
+    }
+
+    /// Check cylinder section clearance against the CURRENT time-dependent stock state over the
+    /// full dual straight + dog-leg rapid envelope (`a -> b`, equal-speed dog-leg, and 3D rapid box `R_ab`).
+    pub fn check_non_cutting_clearance_dog_leg(
+        &self,
+        start_mm: [f64; 3],
+        end_mm: [f64; 3],
+        radius: f64,
+        z_off_lo: f64,
+        z_off_hi: f64,
+        component: ToolComponent,
+    ) -> LinearSweepReport {
+        let min_x = start_mm[0].min(end_mm[0]) - radius;
+        let max_x = start_mm[0].max(end_mm[0]) + radius;
+        let min_y = start_mm[1].min(end_mm[1]) - radius;
+        let max_y = start_mm[1].max(end_mm[1]) + radius;
+        let min_z = start_mm[2].min(end_mm[2]);
+        let Some((ix0, ix1, iy0, iy1)) = self.cell_range(min_x, max_x, min_y, max_y) else {
+            return LinearSweepReport {
+                verdict: BoundVerdict::Safe,
+                interval_mm: CertifiedInterval::exact(f64::INFINITY),
+                witness: None,
+            };
+        };
+
+        let cyl = CylinderSpec {
+            radius,
+            z_off_lo,
+            z_off_hi,
+            component,
+            flute_length_for_label: None,
+        };
+        let mut min_clr_lo = f64::INFINITY;
+        let mut min_clr_hi = f64::INFINITY;
+        let mut unknown_witness: Option<(CertifiedInterval, Option<ContactWitness>)> = None;
+
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                let idx = iy * self.nx + ix;
+                let z_hi = self.z_top_hi[idx];
+                if z_hi <= self.bounds_mm.min[2] {
+                    continue;
+                }
+                let z_gap = (min_z + z_off_lo) - z_hi;
+                if z_gap > 0.0 && z_gap > 1e-9 {
+                    min_clr_lo = min_clr_lo.min(z_gap);
+                    min_clr_hi = min_clr_hi.min(z_gap);
+                    continue;
+                }
+                let box_hi = self.cell_bounds(ix, iy, z_hi);
+                let rep_hi = super::dialect::dog_leg_rapid_clearance(start_mm, end_mm, cyl, &box_hi, 0.0, false).report;
+                min_clr_lo = min_clr_lo.min(rep_hi.interval_mm.lo);
+                if rep_hi.verdict == BoundVerdict::Safe {
+                    min_clr_hi = min_clr_hi.min(rep_hi.interval_mm.hi);
+                    continue;
+                }
+                let z_lo = self.z_top_lo[idx];
+                if z_lo > self.bounds_mm.min[2] {
+                    let box_lo = self.cell_bounds(ix, iy, z_lo);
+                    let rep_lo = super::dialect::dog_leg_rapid_clearance(start_mm, end_mm, cyl, &box_lo, 0.0, false).report;
                     if rep_lo.verdict == BoundVerdict::Violated {
                         return rep_lo;
                     }

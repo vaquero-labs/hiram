@@ -1349,6 +1349,22 @@ fn dialect_canned_cycles_g81_g82_g83_g73_g98_vs_g99_clamp_crash() {
         let rep = verify_cvm_with_model(prog.as_bytes(), &ctx, &policy, None, None).unwrap();
         assert_eq!(rep.verdict, VerifyVerdict::Fail, "{bad_line}: {rep:?}");
     }
+
+    // L0 non-drilling canned cycle repeat count MUST fail closed to Unknown (never silently skip XY).
+    let prog_l0 = "\
+G21 G90 G17 G40 G94 G54
+T1 M6
+S4000 M3
+G0 X20.0 Y40.0 Z25.0
+G98 G81 X50.0 Y50.0 Z-10.0 R2.0 L0 F200.0
+G80
+M5
+M30
+";
+    let rep_l0 = verify_cvm_with_model(prog_l0.as_bytes(), &ctx, &policy, None, None).unwrap();
+    assert_eq!(rep_l0.verdict, VerifyVerdict::Unknown, "L0 must fail closed to Unknown: {rep_l0:?}");
+    assert_eq!(rep_l0.checks[0].status, VerifyVerdict::Unknown);
+    assert!(rep_l0.checks[0].reason.contains("unsupported_cycle_repeat"));
 }
 
 #[test]
@@ -1406,10 +1422,22 @@ M30
     assert_eq!(rep_h99.verdict, VerifyVerdict::Unknown, "{rep_h99:?}");
     assert_eq!(rep_h99.checks[0].status, VerifyVerdict::Unknown);
 
-    // 4. G43 without H fails deterministically.
+    // 4. G43 without H fails deterministically, and G43/G49 on a G2/G3 arc block fails deterministically.
     let prog_no_h = prog_ok.replace("G43 H1", "G43");
     let rep_no_h = verify_cvm_with_model(prog_no_h.as_bytes(), &ctx, &policy, None, None).unwrap();
     assert_eq!(rep_no_h.verdict, VerifyVerdict::Fail, "{rep_no_h:?}");
+
+    for (tag, arc_line) in [
+        ("g43_on_arc", "G43 H1 G2 X30.0 Y10.0 I10.0 J0.0 F300.0"),
+        ("g49_on_arc", "G49 G3 X30.0 Y10.0 I10.0 J0.0 F300.0"),
+    ] {
+        let prog_arc_h = format!(
+            "G21 G90 G17 G40 G94 G54\nT1 M6\nS6000 M3\nG0 X10.0 Y10.0 Z25.0\nG1 Z-1.0 F300.0\n{arc_line}\nM5\nM30\n"
+        );
+        let rep_ah = verify_cvm_with_model(prog_arc_h.as_bytes(), &ctx, &policy, None, None).unwrap();
+        assert_eq!(rep_ah.verdict, VerifyVerdict::Fail, "{tag}: {rep_ah:?}");
+        assert!(rep_ah.checks[0].reason.contains("g43_g49_with_arc"), "{tag}: {:?}", rep_ah.checks[0]);
+    }
 
     // 5. G54.1 P12 (X origin = 420) moving to X=90 -> machine X=510 > 500 -> FAIL motion_limits on exact line!
     let prog_p12_over = prog_ok.replace("G0 X50.0 Y10.0 Z25.0\nG54.1 P48", "G0 X90.0 Y10.0 Z25.0\nG54.1 P48");
@@ -1462,5 +1490,186 @@ M30
         for chk in &rep_u.checks[1..] {
             assert_eq!(chk.status, VerifyVerdict::Unknown, "{tag} downstream {}: {chk:?}", chk.id);
         }
+    }
+}
+
+#[test]
+fn dialect_dog_leg_rapid_vs_3d_mesh_boss_dexel_island_and_cycle_rapid() {
+    use hiram_cam_contract::{
+        BoundsMm,
+        verifier::{
+            dialect::{ControllerPolicy, verify_cvm_with_model},
+            model::{DexelStock, ModelReference, SurfaceFidelity, VerifiedMesh, recheck_mesh_witness},
+        },
+    };
+
+    let mut ctx = base_context();
+    ctx.fixtures.clear();
+    ctx.stock.bounds_mm = BoundsMm { min: [0.0, 0.0, -20.0], max: [100.0, 80.0, 0.0] };
+    let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let mk_mesh = |min: [f64; 3], max: [f64; 3]| {
+        let (v, t, f) = mesh_box(min, max);
+        VerifiedMesh::from_triangles(
+            &v,
+            &t,
+            &f,
+            ModelReference {
+                step_sha256: ctx.part.step_sha256.clone(),
+                step_bytes: ctx.part.step_bytes,
+                glb_sha256: None,
+                fidelity: SurfaceFidelity::CertifiedMesh,
+                eps_chord_mm: 0.005,
+                model_to_setup: identity,
+            },
+        )
+        .unwrap()
+    };
+
+    // Rapid from (10, 10, 25) -> (90, 30, 25):
+    // - Straight line passes through (30, 15, 25) and (75, 26.25, 25).
+    // - Equal-speed Fanuc/Haas dog-leg elbow is at (30, 30, 25).
+    // - Rapid box R_ab = [10..90] x [10..30] x [25..25].
+    let prog_g0 = "\
+G21 G90 G17 G40 G94 G54
+T1 M6
+S6000 M3
+G0 X10.0 Y10.0 Z25.0
+G0 X90.0 Y30.0 Z25.0
+G0 Z35.0
+M5
+M30
+";
+
+    // 1. 3D VerifiedMesh raised boss at equal-speed dog-leg elbow `(30, 30)`, clear of straight diagonal!
+    let boss_elbow = mk_mesh([26.0, 28.0, -20.0], [34.0, 38.0, 30.0]);
+    let rep_lin_elbow =
+        verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &ControllerPolicy::linuxcnc_default(), Some(&boss_elbow), None)
+            .unwrap();
+    assert_eq!(rep_lin_elbow.verdict, VerifyVerdict::Pass, "LinuxCNC straight rapid clears elbow boss: {rep_lin_elbow:?}");
+
+    let tool1 = &ctx.tools[0];
+    for (label, policy) in [
+        ("fanuc-elbow", ControllerPolicy::fanuc_0i_31i()),
+        ("haas-elbow", ControllerPolicy::haas_ngc()),
+    ] {
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_elbow), None).unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
+        let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
+        assert_eq!(mg.status, VerifyVerdict::Fail, "{label}: {mg:?}");
+        assert_eq!(mg.line_start, Some(5), "{label}");
+        let w = rep.material_witness.as_ref().expect("rechecked witness required");
+        assert!(recheck_mesh_witness(w, tool1.diameter_mm * 0.5, 0.0, tool1.stickout_mm, &boss_elbow, 0.05));
+    }
+
+    // 2. 3D VerifiedMesh raised island strictly in the INTERIOR of `R_ab` at `(68..74, 16..19)`,
+    //    clear of straight chord `(71, 25.25)` by > 6 mm AND clear of equal-speed polyline `(Y=30)`
+    //    AND clear of ALL 4 boundary edges of `R_ab` (`X=10, X=90, Y=10, Y=30`), yet reachable by
+    //    an independent-axis dog-leg rapid!
+    let boss_interior = mk_mesh([68.0, 16.0, -20.0], [74.0, 19.0, 30.0]);
+    let rep_lin_int = verify_cvm_with_model(
+        prog_g0.as_bytes(),
+        &ctx,
+        &ControllerPolicy::linuxcnc_default(),
+        Some(&boss_interior),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_lin_int.verdict, VerifyVerdict::Pass, "LinuxCNC straight rapid clears interior boss: {rep_lin_int:?}");
+    for (label, policy) in [
+        ("fanuc-interior", ControllerPolicy::fanuc_0i_31i()),
+        ("haas-interior", ControllerPolicy::haas_ngc()),
+    ] {
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, Some(&boss_interior), None).unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
+        let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
+        assert_eq!(mg.status, VerifyVerdict::Fail, "{label}: {mg:?}");
+        assert_eq!(mg.line_start, Some(5), "{label}");
+        let w = rep.material_witness.as_ref().expect("rechecked witness required");
+        assert!(recheck_mesh_witness(w, tool1.diameter_mm * 0.5, 0.0, tool1.stickout_mm, &boss_interior, 0.05));
+    }
+
+    // 3. DexelStock uncut island at dog-leg elbow `(30, 30)`:
+    //    Construct a stock `[0..100] x [0..60] x [-20..30]` whose cells are already lowered to Z=0
+    //    EXCEPT an uncut island `[26..34] x [28..38]` remaining at Z=30!
+    //    Straight rapid `(10, 10, 25) -> (90, 30, 25)` clears the island -> LinuxCNC PASSES;
+    //    Fanuc & Haas dog-leg rapid slams into the uncut DexelStock island -> FAIL `clearance`!
+    let make_island_dexel = || {
+        let mut s = DexelStock::new(BoundsMm { min: [0.0, 0.0, -20.0], max: [100.0, 60.0, 30.0] }, 2.0).unwrap();
+        for iy in 0..s.ny {
+            let yc = (iy as f64 + 0.5) * s.pitch_mm;
+            for ix in 0..s.nx {
+                let xc = (ix as f64 + 0.5) * s.pitch_mm;
+                let idx = iy * s.nx + ix;
+                if !(26.0..=34.0).contains(&xc) || !(28.0..=38.0).contains(&yc) {
+                    s.z_top_lo[idx] = 0.0;
+                    s.z_top_hi[idx] = 0.0;
+                }
+            }
+        }
+        s
+    };
+    let mut d_lin = make_island_dexel();
+    let rep_d_lin = verify_cvm_with_model(
+        prog_g0.as_bytes(),
+        &ctx,
+        &ControllerPolicy::linuxcnc_default(),
+        None,
+        Some(&mut d_lin),
+    )
+    .unwrap();
+    let clr_d_lin = rep_d_lin.checks.iter().find(|c| c.id == "clearance").unwrap();
+    assert_eq!(clr_d_lin.status, VerifyVerdict::Pass, "LinuxCNC clears DexelStock island: {clr_d_lin:?}");
+
+    for (label, policy) in [
+        ("fanuc-dexel", ControllerPolicy::fanuc_0i_31i()),
+        ("haas-dexel", ControllerPolicy::haas_ngc()),
+    ] {
+        let mut d = make_island_dexel();
+        let rep = verify_cvm_with_model(prog_g0.as_bytes(), &ctx, &policy, None, Some(&mut d)).unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
+        let clr = rep.checks.iter().find(|c| c.id == "clearance").unwrap();
+        assert_eq!(clr.status, VerifyVerdict::Fail, "{label}: {clr:?}");
+        assert_eq!(clr.line_start, Some(5), "{label}");
+    }
+
+    // 4. `G99 G81` `CycleRapidToXY` from Hole 1 `(10, 10)` to Hole 2 `(90, 30)` at `R = 25`:
+    //    Straight rapid between holes clears the raised elbow boss & raw stock block `[26..34] x [28..38] x [-20..30]`
+    //    -> LinuxCNC PASSES; Fanuc & Haas FAIL both `clearance` (raw stock) AND `material_gouge` (3D mesh) on Hole 2 line 6!
+    let mut ctx_cyc = ctx.clone();
+    ctx_cyc.stock.bounds_mm = BoundsMm { min: [26.0, 28.0, -20.0], max: [34.0, 38.0, 30.0] };
+    let prog_cyc = "\
+G21 G90 G17 G40 G94 G54
+T1 M6
+S6000 M3
+G0 X10.0 Y10.0 Z35.0
+G99 G81 X10.0 Y10.0 Z-5.0 R25.0 F200.0
+X90.0 Y30.0
+G80
+G0 Z35.0
+M5
+M30
+";
+    let rep_c_lin = verify_cvm_with_model(
+        prog_cyc.as_bytes(),
+        &ctx_cyc,
+        &ControllerPolicy::linuxcnc_default(),
+        Some(&boss_elbow),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_c_lin.verdict, VerifyVerdict::Pass, "LinuxCNC G99 CycleRapidToXY clears elbow: {rep_c_lin:?}");
+
+    for (label, policy) in [
+        ("fanuc-cycle", ControllerPolicy::fanuc_0i_31i()),
+        ("haas-cycle", ControllerPolicy::haas_ngc()),
+    ] {
+        let rep = verify_cvm_with_model(prog_cyc.as_bytes(), &ctx_cyc, &policy, Some(&boss_elbow), None).unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Fail, "{label}: {rep:?}");
+        let clr = rep.checks.iter().find(|c| c.id == "clearance").unwrap();
+        assert_eq!(clr.status, VerifyVerdict::Fail, "{label} clearance: {clr:?}");
+        assert_eq!(clr.line_start, Some(6), "{label} clearance must blame Hole 2 line 6");
+        let mg = rep.checks.iter().find(|c| c.id == "material_gouge").unwrap();
+        assert_eq!(mg.status, VerifyVerdict::Fail, "{label} material_gouge: {mg:?}");
+        assert_eq!(mg.line_start, Some(6), "{label} material_gouge must blame Hole 2 line 6");
     }
 }

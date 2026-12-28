@@ -4,7 +4,8 @@
 //! `G43 Hn`/`G49` tool length compensation, `G54.1 P1..P48` extended work offsets,
 //! fail-closed macro/mode holding, and unified `MODEL` + `DexelStock` verification.
 use super::model::{
-    DexelStock, MeshContactWitness, VerifiedMesh, swept_tool_mesh_penetration,
+    DexelStock, MeshContactWitness, VerifiedMesh, swept_tool_mesh_dog_leg_penetration,
+    swept_tool_mesh_penetration,
 };
 use super::*;
 use crate::{BoundsMm, ContextTool, VerifyCheckResult, VerifyContext, VerifyVerdict, valid_rigid_transform};
@@ -1085,8 +1086,18 @@ pub fn lower_to_cvm(program_bytes: &[u8], policy: &ControllerPolicy) -> CvmProgr
 
             let repeat_l: u32 = match word_l {
                 None => 1,
+                Some(lv) if lv == 0.0 => {
+                    push_diag(
+                        &mut out,
+                        line_no,
+                        "unsupported_cycle_repeat",
+                        CvmDiagnosticSeverity::Unknown,
+                        "canned cycle L0 non-drilling repeat count is unsupported; require L >= 1".into(),
+                    );
+                    break;
+                }
                 Some(lv) => {
-                    if lv.fract() != 0.0 || lv < 0.0 || lv > MAX_CYCLE_REPEAT_L as f64 {
+                    if lv.fract() != 0.0 || lv < 1.0 || lv > MAX_CYCLE_REPEAT_L as f64 {
                         push_diag(&mut out, line_no, "invalid_cycle_param", CvmDiagnosticSeverity::Fail, format!("invalid cycle repeat count L{lv}"));
                         break;
                     }
@@ -1547,6 +1558,16 @@ pub fn lower_to_cvm(program_bytes: &[u8], policy: &ControllerPolicy) -> CvmProgr
                     });
                 }
                 MotionMode::ArcCW | MotionMode::ArcCCW => {
+                    if block_g43 || block_g49 {
+                        push_diag(
+                            &mut out,
+                            line_no,
+                            "g43_g49_with_arc",
+                            CvmDiagnosticSeverity::Fail,
+                            "G43/G49 tool length offset change is prohibited on a G2/G3 arc block".into(),
+                        );
+                        break;
+                    }
                     if pos[0].is_none() || pos[1].is_none() || pos[2].is_none() {
                         push_diag(&mut out, line_no, "undefined_position", CvmDiagnosticSeverity::Fail, "arc move from undefined initial position".into());
                         break;
@@ -2016,11 +2037,18 @@ pub fn verify_cvm_with_model(
             if let Some(arc) = &op.arc {
                 for axis in 0..3 {
                     let ext = arc_machine_axis_bounds(arc, op.start_mm, op.end_mm, m, axis);
-                    let h_shift = if axis == 2 { op.tool_length_offset_mm } else { 0.0 };
-                    let min_lo = ext.min_mm.lo + h_shift;
-                    let min_hi = ext.min_mm.hi + h_shift;
-                    let max_lo = ext.max_mm.lo + h_shift;
-                    let max_hi = ext.max_mm.hi + h_shift;
+                    let (h_min, h_max) = if axis == 2 {
+                        (
+                            op.prev_tool_length_offset_mm.min(op.tool_length_offset_mm),
+                            op.prev_tool_length_offset_mm.max(op.tool_length_offset_mm),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let min_lo = ext.min_mm.lo + h_min;
+                    let min_hi = ext.min_mm.hi + h_min;
+                    let max_lo = ext.max_mm.lo + h_max;
+                    let max_hi = ext.max_mm.hi + h_max;
                     let ax = ['X', 'Y', 'Z'][axis];
                     if min_hi < tmin[axis] {
                         status = VerifyVerdict::Fail;
@@ -2328,7 +2356,7 @@ pub fn verify_cvm_with_model(
             //     including dog-leg XZ/YZ envelopes under `DualStraightAndDogLeg`).
             let has_xy = start_s[0] != end_s[0] || start_s[1] != end_s[1];
             if matches!(op.kind, CvmPrimitiveKind::RapidLinear | CvmPrimitiveKind::RapidDogLeg) && has_xy {
-                let violated = if op.kind == CvmPrimitiveKind::RapidDogLeg {
+                let rep_verdict = if op.kind == CvmPrimitiveKind::RapidDogLeg {
                     let z_floor = start_s[2]
                         .min(end_s[2])
                         .min(ctx.stock.bounds_mm.min[2])
@@ -2346,7 +2374,6 @@ pub fn verify_cvm_with_model(
                         flute_length_for_label: None,
                     };
                     dog_leg_rapid_clearance(start_s, end_s, cyl_tip, &virt_box, 0.0, true).report.verdict
-                        == BoundVerdict::Violated
                 } else {
                     swept_lateral_rapid_over_stock(
                         start_s,
@@ -2358,39 +2385,80 @@ pub fn verify_cvm_with_model(
                         None,
                     )
                     .verdict
-                        == BoundVerdict::Violated
                 };
-                if violated {
-                    status = VerifyVerdict::Fail;
-                    hit_line = Some(op.line);
-                    hit_measured = Some(round_nm(start_s[2].min(end_s[2])));
-                    hit_reason = format!(
-                        "lateral rapid over stock below safe retract Z={} mm",
-                        ctx.clearances.safe_retract_z_mm
-                    );
-                    break 'ops_clr;
+                match rep_verdict {
+                    BoundVerdict::Violated => {
+                        status = VerifyVerdict::Fail;
+                        hit_line = Some(op.line);
+                        hit_measured = Some(round_nm(start_s[2].min(end_s[2])));
+                        hit_reason = format!(
+                            "lateral rapid over stock below safe retract Z={} mm",
+                            ctx.clearances.safe_retract_z_mm
+                        );
+                        break 'ops_clr;
+                    }
+                    BoundVerdict::Unknown => {
+                        if status == VerifyVerdict::Pass {
+                            status = VerifyVerdict::Unknown;
+                            hit_line = Some(op.line);
+                            hit_reason = "lateral rapid over stock clearance bound straddles safe retract Z".into();
+                        }
+                    }
+                    BoundVerdict::Safe => {}
                 }
             } else if op.kind == CvmPrimitiveKind::CycleRapidToXY && has_xy && dexel_stock.is_none() {
-                // Without a dexel stock, cycle rapid XY must stay strictly above raw stock top.
-                let rep = swept_lateral_rapid_over_stock(
-                    start_s,
-                    end_s,
-                    tool_r,
-                    &ctx.stock.bounds_mm,
-                    ctx.stock.bounds_mm.max[2],
-                    0.0,
-                    None,
-                );
-                if rep.verdict == BoundVerdict::Violated {
-                    status = VerifyVerdict::Fail;
-                    hit_line = Some(op.line);
-                    hit_measured = Some(round_nm(start_s[2].min(end_s[2])));
-                    hit_reason = format!(
-                        "canned cycle lateral rapid at Z={} mm collides with uncut stock top {} mm",
-                        round_nm(start_s[2].min(end_s[2])),
-                        ctx.stock.bounds_mm.max[2]
-                    );
-                    break 'ops_clr;
+                // Without a dexel stock, cycle rapid XY must stay strictly above raw stock top
+                // across both straight and dog-leg rapid envelopes when `DualStraightAndDogLeg` is active.
+                let rep_verdict = if is_dog_leg_op {
+                    let z_floor = start_s[2]
+                        .min(end_s[2])
+                        .min(ctx.stock.bounds_mm.min[2])
+                        .min(ctx.stock.bounds_mm.max[2])
+                        - 1000.0;
+                    let virt_box = BoundsMm {
+                        min: [ctx.stock.bounds_mm.min[0], ctx.stock.bounds_mm.min[1], z_floor],
+                        max: [ctx.stock.bounds_mm.max[0], ctx.stock.bounds_mm.max[1], ctx.stock.bounds_mm.max[2]],
+                    };
+                    let cyl_tip = CylinderSpec {
+                        radius: tool_r,
+                        z_off_lo: 0.0,
+                        z_off_hi: 1.0,
+                        component: ToolComponent::CuttingFlute,
+                        flute_length_for_label: None,
+                    };
+                    dog_leg_rapid_clearance(start_s, end_s, cyl_tip, &virt_box, 0.0, true).report.verdict
+                } else {
+                    swept_lateral_rapid_over_stock(
+                        start_s,
+                        end_s,
+                        tool_r,
+                        &ctx.stock.bounds_mm,
+                        ctx.stock.bounds_mm.max[2],
+                        0.0,
+                        None,
+                    )
+                    .verdict
+                };
+                match rep_verdict {
+                    BoundVerdict::Violated => {
+                        status = VerifyVerdict::Fail;
+                        hit_line = Some(op.line);
+                        hit_measured = Some(round_nm(start_s[2].min(end_s[2])));
+                        hit_reason = format!(
+                            "canned cycle lateral rapid at Z={} mm collides with uncut stock top {} mm",
+                            round_nm(start_s[2].min(end_s[2])),
+                            ctx.stock.bounds_mm.max[2]
+                        );
+                        break 'ops_clr;
+                    }
+                    BoundVerdict::Unknown => {
+                        if status == VerifyVerdict::Pass {
+                            status = VerifyVerdict::Unknown;
+                            hit_line = Some(op.line);
+                            hit_reason = "canned cycle lateral rapid clearance bound straddles stock top".into();
+                        }
+                    }
+                    BoundVerdict::Safe => {}
                 }
             }
 
@@ -2425,15 +2493,21 @@ pub fn verify_cvm_with_model(
                 }
 
                 for (r_sec, z0_sec, z1_sec, comp) in check_sections {
-                    let rep = stock.check_non_cutting_clearance(
-                        start_s,
-                        end_s,
-                        arc_s.as_ref(),
-                        r_sec,
-                        z0_sec,
-                        z1_sec,
-                        comp,
-                    );
+                    let rep = if is_dog_leg_op {
+                        stock.check_non_cutting_clearance_dog_leg(
+                            start_s, end_s, r_sec, z0_sec, z1_sec, comp,
+                        )
+                    } else {
+                        stock.check_non_cutting_clearance(
+                            start_s,
+                            end_s,
+                            arc_s.as_ref(),
+                            r_sec,
+                            z0_sec,
+                            z1_sec,
+                            comp,
+                        )
+                    };
                     match rep.verdict {
                         BoundVerdict::Violated => {
                             status = VerifyVerdict::Fail;
@@ -2547,14 +2621,28 @@ pub fn verify_cvm_with_model(
                     );
                     break;
                 };
-                let rep = swept_tool_mesh_penetration(
-                    start_s,
-                    end_s,
-                    arc_s.as_ref(),
-                    tool,
-                    mesh,
-                    ctx.clearances.max_gouge_mm,
-                );
+                let is_dog_leg_op = op.kind == CvmPrimitiveKind::RapidDogLeg
+                    || (op.kind == CvmPrimitiveKind::CycleRapidToXY
+                        && policy.rapid_interpolation == RapidInterpolationPolicy::DualStraightAndDogLeg
+                        && (start_s[0] != end_s[0] && start_s[1] != end_s[1]));
+                let rep = if is_dog_leg_op {
+                    swept_tool_mesh_dog_leg_penetration(
+                        start_s,
+                        end_s,
+                        tool,
+                        mesh,
+                        ctx.clearances.max_gouge_mm,
+                    )
+                } else {
+                    swept_tool_mesh_penetration(
+                        start_s,
+                        end_s,
+                        arc_s.as_ref(),
+                        tool,
+                        mesh,
+                        ctx.clearances.max_gouge_mm,
+                    )
+                };
                 worst_hi = worst_hi.max(rep.interval_mm.hi);
                 match rep.verdict {
                     BoundVerdict::Violated => {
