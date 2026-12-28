@@ -1,10 +1,12 @@
 # <img src="docs/logo.svg" alt="" width="32"> [Hiram](https://hiram.sh/)
 
-**One Hiram executable serves three local manufacturing profiles.** Each active profile owns a process, a durable SQLite journal and a queue. Each job runs in its own process group.
+**Toolchain to analyze CAD models, slice parts for 3D printing, and verify CNC programs.**
 
-- [**FDM**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
-- [**CAM preview**](workers/cam/README.md) measures [four NIST STEP models](workers/cam/examples/README.md) and creates a 3D preview with a face map.
-- [**NC verification**](workers/cam/README.md#verify-external-nc) checks a limited 3-axis dialect against a pinned setup. Engineering review stays separate from machine control.
+- [**CAD analysis**](workers/cam/README.md) measures [four NIST STEP models](workers/cam/examples/README.md) and creates a 3D preview with a face map.
+- [**3D printing**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
+- [**CNC verification**](workers/cam/README.md#verify-external-nc) checks a limited 3-axis NC dialect against a pinned setup. Hiram does not operate machines.
+
+One executable runs all three profiles locally. Each active profile owns a process, a durable SQLite journal, and a queue. Each job runs in its own process group.
 
 [Quick start](#quick-start) · [Build from source](#build-from-source) · [API](#api-compatibility) · [Technical specs](https://hiram.sh/docs/specs) · [CLI reference](https://hiram.sh/docs/cli)
 
