@@ -28,7 +28,7 @@ use std::{
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::ExitCode,
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -60,9 +60,11 @@ const V2_CVM_IR_TAG: &str = "hiram-cvm-ir-v1";
 const V2_RULES_TAG: &str = "3axis-model-rules-v2";
 const V2_SIMULATOR_TAG: &str = "verified-mesh-dexel-v2";
 const EXE_STAMP_ENV: &str = "HIRAM_CAM_EXE_STAMP";
+const EXE_CDHASH_ENV: &str = "HIRAM_CAM_EXE_CDHASH";
+const OCCT_LIB_DIR_ENV: &str = "HIRAM_OCCT_LIB_DIR";
 
 // ---------------------------------------------------------------------------
-// PINS: Startup exe identity cache + FileStamp (0 B re-hash on hot path)
+// PINS: Startup PinnedExecutable FD + csops(CS_OPS_CDHASH) + lib/occt manifest
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,16 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    fn from_exe_stamp(s: &platform::pin_fs::ExeFileStamp) -> Self {
+        Self {
+            dev: s.dev,
+            ino: s.ino,
+            mtime: s.mtime_sec,
+            mtime_nsec: s.mtime_nsec,
+            size: s.size,
+        }
+    }
+
     fn from_path(path: &Path) -> Result<Self> {
         let meta = fs::metadata(path).map_err(|_| "worker_mismatch")?;
         if !meta.is_file() || meta.len() == 0 {
@@ -107,13 +119,7 @@ impl FileStamp {
     }
 }
 
-struct ExeIdentity {
-    path: PathBuf,
-    sha256: String,
-    stamp: FileStamp,
-}
-
-static EXE_IDENTITY: OnceLock<ExeIdentity> = OnceLock::new();
+static PINNED_EXE: OnceLock<platform::pin_fs::PinnedExecutable> = OnceLock::new();
 static EXE_HASH_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn hash_exe_uncached(path: &Path) -> Result<String> {
@@ -121,42 +127,38 @@ fn hash_exe_uncached(path: &Path) -> Result<String> {
     platform::installed_digest(path).map_err(|_| "worker_mismatch")
 }
 
-/// Read startup exe SHA-256 + `(dev, ino, mtime, size)` file stamp once per supervisor process.
-/// Verifies stamp before and after hashing so there is zero startup TOCTOU window.
-fn startup_exe_identity() -> Result<&'static ExeIdentity> {
-    if let Some(id) = EXE_IDENTITY.get() {
-        return Ok(id);
+/// Pin `current_exe()` once per supervisor process via `pin_fs::PinnedExecutable`
+/// (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW` FD + `ExeFileStamp` + Linux `fs-verity` / macOS `csops`).
+fn startup_pinned_exe() -> Result<&'static platform::pin_fs::PinnedExecutable> {
+    if let Some(pinned) = PINNED_EXE.get() {
+        return Ok(pinned);
     }
-    let path = env::current_exe().map_err(|_| "worker_mismatch")?;
-    let before = FileStamp::from_path(&path)?;
-    let digest_hex = hash_exe_uncached(&path)?;
-    let after = FileStamp::from_path(&path)?;
-    if before != after {
-        return Err("worker_mismatch");
-    }
-    let _ = EXE_IDENTITY.set(ExeIdentity { path, sha256: digest_hex, stamp: after });
-    Ok(EXE_IDENTITY.get().unwrap())
+    EXE_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
+    let pinned =
+        platform::pin_fs::PinnedExecutable::open_current_exe().map_err(|_| "worker_mismatch")?;
+    let _ = PINNED_EXE.set(pinned);
+    Ok(PINNED_EXE.get().unwrap())
 }
 
-/// Verify the running executable against `expected_pin` using its cached `FileStamp`.
-/// - Hot path (stamp unchanged): 1 `stat(2)` call, `0 B` hashed.
-/// - Drift path (stamp changed): re-hashes executable on disk and fails closed on mismatch.
-fn verify_exe_for_spawn(expected_pin: &str) -> Result<(PathBuf, FileStamp)> {
-    let id = startup_exe_identity()?;
-    let cur = FileStamp::from_path(&id.path)?;
-    if cur == id.stamp {
-        if id.sha256 != expected_pin {
+/// Verify the startup-pinned executable against `expected_pin` with `0 B` re-hashed on hot path:
+/// checks pinned FD + on-disk inode/stamp + Linux `fs-verity` + macOS `csops(CS_OPS_CDHASH)`.
+fn verify_exe_for_spawn(expected_pin: &str) -> Result<&'static platform::pin_fs::PinnedExecutable> {
+    let pinned = startup_pinned_exe()?;
+    if pinned.verify_unchanged().is_ok() {
+        if pinned.sha256() != expected_pin {
             return Err("worker_mismatch");
         }
-        return Ok((id.path.clone(), cur));
+        #[cfg(target_os = "macos")]
+        if let Some(expected_cdhash) = pinned.cdhash()
+            && platform::pin_fs::current_process_cdhash().as_deref() != Some(expected_cdhash)
+        {
+            return Err("worker_mismatch");
+        }
+        return Ok(pinned);
     }
-    // Executable stamp changed on disk: re-hash and fail closed on any content drift.
-    let rehashed = hash_exe_uncached(&id.path)?;
-    let after = FileStamp::from_path(&id.path)?;
-    if rehashed != expected_pin || rehashed != id.sha256 || after != cur {
-        return Err("worker_mismatch");
-    }
-    Ok((id.path.clone(), after))
+    // Stamp or inode changed on disk: re-hash and fail closed on any content/inode drift.
+    let _ = hash_exe_uncached(pinned.path());
+    Err("worker_mismatch")
 }
 
 /// Verify a candidate executable path against an expected `(sha256, stamp)` pair.
@@ -184,17 +186,92 @@ fn verify_path_with_stamp(
 }
 
 fn worker_hash() -> Result<String> {
-    let id = startup_exe_identity()?;
-    let cur = FileStamp::from_path(&id.path)?;
-    if cur == id.stamp {
-        return Ok(id.sha256.clone());
+    let pinned = startup_pinned_exe()?;
+    if pinned.verify_unchanged().is_ok() {
+        return Ok(pinned.sha256().to_owned());
     }
-    hash_exe_uncached(&id.path)
+    hash_exe_uncached(pinned.path())
 }
 
 /// Number of full executable SHA-256 reads performed in this process.
 pub fn exe_hash_count() -> usize {
     EXE_HASH_CALLS.load(Ordering::Relaxed)
+}
+
+fn is_shared_occt_lib_name(rel_path: &str) -> bool {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    name.starts_with("libTK")
+        && (name.ends_with(".dylib") || name.ends_with(".so") || name.contains(".so."))
+}
+
+fn dir_has_shared_occt_libs(dir: &Path) -> bool {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read_dir.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && is_shared_occt_lib_name(name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locate the shared OCCT library directory (`lib/occt/`) when present (either via explicit
+/// `HIRAM_OCCT_LIB_DIR` or standard rpath sibling `../lib/occt` / `./lib/occt`).
+fn discover_shared_occt_dir(exe_path: &Path) -> Result<Option<PathBuf>> {
+    if let Some(raw) = env::var_os(OCCT_LIB_DIR_ENV) {
+        if raw.is_empty() {
+            return Err("invalid_pack");
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_dir() {
+            return Err("invalid_pack");
+        }
+        return Ok(Some(path));
+    }
+    let Some(exe_dir) = exe_path.parent() else {
+        return Ok(None);
+    };
+    let candidates = [exe_dir.parent().map(|p| p.join("lib/occt")), Some(exe_dir.join("lib/occt"))];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_dir() && dir_has_shared_occt_libs(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    if crate::notices::occt_link_mode() == "shared" && !cfg!(test) {
+        return Err("invalid_pack");
+    }
+    Ok(None)
+}
+
+fn load_shared_occt_manifest(dir: &Path) -> Result<platform::pin_fs::PackManifestV2> {
+    let manifest = platform::pin_fs::build_pack_manifest_v2(dir)?;
+    let has_occt_lib = manifest.entries.iter().any(|e| {
+        matches!(
+            e.kind,
+            platform::pin_fs::PackEntryKind::File | platform::pin_fs::PackEntryKind::Symlink
+        ) && is_shared_occt_lib_name(&e.path)
+    });
+    if !has_occt_lib {
+        return Err("invalid_pack");
+    }
+    Ok(manifest)
+}
+
+fn compute_brep_pack_sha256(
+    version: &str,
+    worker_sha256: &str,
+    shared_manifest: Option<&platform::pin_fs::PackManifestV2>,
+) -> String {
+    match shared_manifest {
+        Some(m) => sha256(
+            format!("hiram-step/occt-8.0.1/{version}/{worker_sha256}/occt-shared/{}", m.tree_sha256)
+                .as_bytes(),
+        ),
+        None => sha256(format!("hiram-step/occt-8.0.1/{version}/{worker_sha256}").as_bytes()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,7 +797,6 @@ fn supervise(
     cancel: &AtomicBool,
     lock: File,
 ) -> Result<()> {
-    use std::os::unix::process::CommandExt;
     let failed = match mode {
         "__step" | "__step_v2" => "analysis_failed",
         _ => "verification_failed",
@@ -728,21 +804,31 @@ fn supervise(
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled");
     }
-    let (exe_path, verified_stamp) = verify_exe_for_spawn(worker).map_err(|_| "invalid_pack")?;
-    let mut cmd = Command::new(exe_path);
-    cmd.arg0("hiram-cam")
-        .env_clear()
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("TMPDIR", dir)
-        .env(EXE_STAMP_ENV, format!("{worker}:{}", verified_stamp.encode()))
-        .stdin(Stdio::null());
+    let pinned = verify_exe_for_spawn(worker).map_err(|_| "invalid_pack")?;
+    let verified_stamp = FileStamp::from_exe_stamp(pinned.stamp());
+    let dir_str = dir.to_str().ok_or("invalid_pack")?.to_owned();
+    let mut envs = vec![
+        ("HOME", dir_str.clone()),
+        ("TMPDIR", dir_str),
+        (EXE_STAMP_ENV, format!("{worker}:{}", verified_stamp.encode())),
+    ];
+    if let Some(cdhash) = pinned.cdhash() {
+        envs.push((EXE_CDHASH_ENV, cdhash.to_owned()));
+    }
     #[cfg(not(test))]
-    cmd.args([mode, worker]);
+    let args = vec![mode.to_owned(), worker.to_owned()];
     #[cfg(test)]
-    cmd.args(["--exact", "cli::tests::child_entry"]).env("TEST_MODE", mode).env("TEST_PIN", worker);
-    let monitored = platform::run_monitored(
-        &mut cmd,
+    let args = {
+        envs.push(("TEST_MODE", mode.to_owned()));
+        envs.push(("TEST_PIN", worker.to_owned()));
+        vec!["--exact".to_owned(), "cli::tests::child_entry".to_owned()]
+    };
+    let monitored = platform::run_monitored_pinned_exec(
+        pinned,
+        "hiram-cam",
+        &args,
+        dir,
+        &envs,
         timeout,
         Some(cancel),
         Some(lock),
@@ -764,6 +850,7 @@ fn supervise(
 struct Engine {
     pins: AnalysisPins,
     active: PathBuf,
+    shared_occt: Option<(PathBuf, platform::pin_fs::PackManifestV2)>,
 }
 
 impl Engine {
@@ -771,18 +858,35 @@ impl Engine {
         if !cfg!(feature = "native-occt") {
             return Err("engine_unavailable");
         }
+        let pinned = startup_pinned_exe()?;
         let worker_sha256 = worker_hash()?;
-        let pins = AnalysisPins {
-            brep_pack_sha256: sha256(format!("hiram-step/occt-8.0.1/v1/{worker_sha256}").as_bytes()),
-            worker_sha256,
+        let shared_occt = match discover_shared_occt_dir(pinned.path())? {
+            Some(dir) => {
+                let manifest = load_shared_occt_manifest(&dir)?;
+                Some((dir, manifest))
+            }
+            None => None,
         };
+        let brep_pack_sha256 = compute_brep_pack_sha256(
+            "v1",
+            &worker_sha256,
+            shared_occt.as_ref().map(|(_, m)| m),
+        );
+        let pins = AnalysisPins { brep_pack_sha256, worker_sha256 };
         if require_pins
             && (env::var("HIRAM_CAM_BREP_PACK_SHA256").as_ref() != Ok(&pins.brep_pack_sha256)
                 || env::var("HIRAM_CAM_WORKER_SHA256").as_ref() != Ok(&pins.worker_sha256))
         {
             return Err("pin_mismatch");
         }
-        Ok(Self { pins, active: home.join("data/active") })
+        Ok(Self { pins, active: home.join("data/active"), shared_occt })
+    }
+
+    fn verify_shared_occt(&self) -> Result<()> {
+        if let Some((ref dir, ref expected)) = self.shared_occt {
+            platform::pin_fs::verify_pack_manifest_v2(dir, expected)?;
+        }
+        Ok(())
     }
 }
 
@@ -912,6 +1016,7 @@ impl Executor<VerifyAdapter> for VerifyEngine {
 struct AnalyzeV2Engine {
     pins: AnalysisV2Pins,
     active: PathBuf,
+    shared_occt: Option<(PathBuf, platform::pin_fs::PackManifestV2)>,
 }
 
 impl AnalyzeV2Engine {
@@ -923,9 +1028,20 @@ impl AnalyzeV2Engine {
         }
         #[cfg(feature = "native-occt")]
         {
+            let pinned = startup_pinned_exe()?;
             let worker_sha256 = worker_hash()?;
-            let brep_pack_sha256 =
-                sha256(format!("hiram-step/occt-8.0.1/v2/{worker_sha256}").as_bytes());
+            let shared_occt = match discover_shared_occt_dir(pinned.path())? {
+                Some(dir) => {
+                    let manifest = load_shared_occt_manifest(&dir)?;
+                    Some((dir, manifest))
+                }
+                None => None,
+            };
+            let brep_pack_sha256 = compute_brep_pack_sha256(
+                "v2",
+                &worker_sha256,
+                shared_occt.as_ref().map(|(_, m)| m),
+            );
             let occt_fp_sha256 = sha256(
                 format!("{}\0{}", native::bridge_compiler_flags(), native::occt_compiler_flags())
                     .as_bytes(),
@@ -943,8 +1059,15 @@ impl AnalyzeV2Engine {
                     }
                 }
             }
-            Ok(Self { pins, active: home.join("data/active") })
+            Ok(Self { pins, active: home.join("data/active"), shared_occt })
         }
+    }
+
+    fn verify_shared_occt(&self) -> Result<()> {
+        if let Some((ref dir, ref expected)) = self.shared_occt {
+            platform::pin_fs::verify_pack_manifest_v2(dir, expected)?;
+        }
+        Ok(())
     }
 }
 
@@ -1032,6 +1155,7 @@ impl Executor<AnalyzeV2Adapter> for AnalyzeV2Engine {
         if cancel.load(Ordering::Acquire) {
             return Err("cancelled");
         }
+        self.verify_shared_occt()?;
         let step_bytes = &inputs[0];
         if step_bytes.len() != manifest.step.bytes || sha256(step_bytes) != manifest.step.sha256 {
             return Err("integrity_lost");
@@ -1301,6 +1425,7 @@ impl Executor<Analysis> for Engine {
         let Manifest::Analyze { step, .. } = manifest else {
             return Err("bad_manifest");
         };
+        self.verify_shared_occt()?;
         let dir = Scratch::new(&self.active)?;
         fs::write(dir.path().join("input.step"), &inputs[0]).map_err(|_| "storage_pressure")?;
         supervise(dir.path(), "__step", &self.pins.worker_sha256, timeout, cancel, lock)?;
@@ -1596,6 +1721,12 @@ fn verify_child_pin(pin: &str) -> Result<()> {
     if !digest(pin) {
         return Err("worker_mismatch");
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(expected_cdhash) = env::var(EXE_CDHASH_ENV)
+        && platform::pin_fs::current_process_cdhash().as_deref() != Some(expected_cdhash.as_str())
+    {
+        return Err("worker_mismatch");
+    }
     let exe = env::current_exe().map_err(|_| "worker_mismatch")?;
     let actual_stamp = FileStamp::from_path(&exe)?;
     if let Ok(stamped) = env::var(EXE_STAMP_ENV)
@@ -1847,12 +1978,54 @@ pub fn entry(args: Vec<String>) -> ExitCode {
     }
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!(
-            "Hiram CAM · NIST STEP analysis & independent NC verification\n  install | demo [--out NEW_DIR] | doctor | serve [--stdio]\n  analyze-v2 doctor | analyze-v2 serve [--stdio]\n  verify doctor | verify serve [--stdio]\n  verify-v2 doctor | verify-v2 serve [--stdio]"
+            "Hiram CAM · NIST STEP analysis & independent NC verification\n  install | demo [--out NEW_DIR] | doctor | serve [--stdio]\n  analyze-v2 doctor | analyze-v2 serve [--stdio]\n  verify doctor | verify serve [--stdio]\n  verify-v2 doctor | verify-v2 serve [--stdio]\n  notices [--json] | inventory [--json]"
         );
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] || args == ["-V"] {
         println!("hiram-cam {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("notices") {
+        let json_mode = match args.as_slice() {
+            [_] => false,
+            [_, flag] if flag == "--json" => true,
+            _ => {
+                eprintln!("hiram-cam: bad_arguments");
+                return ExitCode::from(2);
+            }
+        };
+        let has_occt = cfg!(feature = "native-occt");
+        let occt_link = crate::notices::occt_link_mode();
+        let license = env!("CARGO_PKG_LICENSE");
+        if json_mode {
+            let payload = json!({
+                "artifact": "hiram-cam",
+                "version": env!("CARGO_PKG_VERSION"),
+                "license": license,
+                "linksOcct": has_occt,
+                "occtLinkMode": if has_occt { occt_link } else { "none" },
+                "notices": crate::notices::render_notices_with_flags(has_occt, occt_link, license),
+                "fullNotices": crate::notices::render_full_notices_with_flags(has_occt, occt_link, license),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            print!("{}", crate::notices::render_full_notices_with_flags(has_occt, occt_link, license));
+        }
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("inventory") {
+        let valid = match args.as_slice() {
+            [_] => true,
+            [_, flag] if flag == "--json" => true,
+            _ => false,
+        };
+        if !valid {
+            eprintln!("hiram-cam: bad_arguments");
+            return ExitCode::from(2);
+        }
+        let inv = crate::notices::content_inventory();
+        println!("{}", serde_json::to_string_pretty(&inv).unwrap());
         return ExitCode::SUCCESS;
     }
     if let Err(code) = run(&args) {
@@ -1896,6 +2069,113 @@ mod w2_unit_tests {
         let before_drift = exe_hash_count();
         assert_eq!(verify_path_with_stamp(&fake_exe, &pin, stamp, &pin).unwrap_err(), "worker_mismatch");
         assert!(exe_hash_count() > before_drift, "stamp drift must trigger full re-hash");
+    }
+
+    #[test]
+    fn pinned_exe_and_shared_occt_mutation_blocks_admission_while_preserving_retained_reads() {
+        // 1. PinnedExecutable verifies current exe with 0 B re-hashed on warm path.
+        let pinned = startup_pinned_exe().unwrap();
+        let before = exe_hash_count();
+        let verified = verify_exe_for_spawn(pinned.sha256()).unwrap();
+        assert_eq!(verified.sha256(), pinned.sha256());
+        assert_eq!(exe_hash_count(), before, "verify_exe_for_spawn must hash 0 B on warm path");
+        assert_eq!(verify_exe_for_spawn(&"0".repeat(64)).err(), Some("worker_mismatch"));
+
+        // 2. Shared OCCT lib/occt/ manifest hashes into brepPackSha256 and detects 1-byte tamper.
+        let dir = Scratch::new(&env::temp_dir()).unwrap();
+        let occt_dir = dir.path().join("lib/occt");
+        fs::create_dir_all(&occt_dir).unwrap();
+        let dylib_path = occt_dir.join("libTKDESTEP.8.0.1.dylib");
+        fs::write(&dylib_path, b"MachO-mock-TKDESTEP-payload-v1").unwrap();
+        fs::write(occt_dir.join("libTKernel.8.0.1.dylib"), b"MachO-mock-TKernel-v1").unwrap();
+
+        let manifest_v1 = load_shared_occt_manifest(&occt_dir).unwrap();
+        let brep_v1 = compute_brep_pack_sha256("v1", pinned.sha256(), Some(&manifest_v1));
+        let brep_static = compute_brep_pack_sha256("v1", pinned.sha256(), None);
+        assert_ne!(brep_v1, brep_static, "shared OCCT manifest must bind into brepPackSha256");
+
+        // Commit a retained receipt in Journal<Analysis> under the valid enrolled pins.
+        let jdir = dir.path().join("journal");
+        let db = Journal::<Analysis>::open(&jdir, QUEUE).unwrap();
+        let pins = AnalysisPins {
+            worker_sha256: pinned.sha256().to_owned(),
+            brep_pack_sha256: brep_v1.clone(),
+        };
+        let step = include_bytes!("../examples/fixtures/nist_ftc_09_asme1_rd.stp");
+        let raw_manifest = serde_json::to_vec(&json!({
+            "kind": "analyze.v1",
+            "pins": pins,
+            "step": {"bytes": step.len(), "sha256": sha256(step)},
+        }))
+        .unwrap();
+        let mh = sha256(&raw_manifest);
+        db.handle(
+            Op::Put(Put { kind: "step".into(), bytes: step.len(), sha256: sha256(step) }, step.to_vec()),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        db.handle(
+            Op::Put(Put { kind: "manifest".into(), bytes: raw_manifest.len(), sha256: mh.clone() }, raw_manifest),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        db.handle(Op::Submit("retained-key".into(), mh.clone(), Labels::default()), Some(&pins), &Value::Null)
+            .unwrap();
+        let claim = db.claim(&pins).unwrap().unwrap();
+        db.finish(
+            "retained-key",
+            &claim.token,
+            Ok(vec![
+                ("metrics", br#"{"ok":1}"#.to_vec()),
+                ("features", br#"{"ok":2}"#.to_vec()),
+                ("glb", b"glb".to_vec()),
+                ("face_map", br#"{"ok":3}"#.to_vec()),
+            ]),
+        )
+        .unwrap();
+        let retained_snap = db.handle(Op::Lookup("retained-key".into()), None, &Value::Null).unwrap().0;
+        let receipt_sha = retained_snap["receiptSha256"].as_str().unwrap().to_owned();
+
+        // Mutate 1 byte of libTKDESTEP.8.0.1.dylib!
+        fs::write(&dylib_path, b"MachO-mock-TKDESTEP-payload-vX").unwrap();
+
+        // (a) Manifest changes -> brepPackSha256 drifts -> new admission with enrolled pins blocked fail-closed!
+        let manifest_mut = load_shared_occt_manifest(&occt_dir).unwrap();
+        let brep_mut = compute_brep_pack_sha256("v1", pinned.sha256(), Some(&manifest_mut));
+        assert_ne!(brep_mut, brep_v1, "1-byte dylib mutation must change brepPackSha256");
+
+        let engine = Engine {
+            pins: pins.clone(),
+            active: dir.path().join("active"),
+            shared_occt: Some((occt_dir.clone(), manifest_v1)),
+        };
+        assert_eq!(engine.verify_shared_occt(), Err("invalid_pack"));
+        assert!(<Engine as Executor<Analysis>>::blocks_queue("invalid_pack"));
+
+        // Passing `None` (engine blocked on drift) refuses fresh Submit while preserving Lookup & Get!
+        assert_eq!(
+            db.handle(Op::Submit("post-tamper-key".into(), mh, Labels::default()), None, &Value::Null).err(),
+            Some("worker_blocked")
+        );
+        let lookup_after = db.handle(Op::Lookup("retained-key".into()), None, &Value::Null).unwrap().0;
+        assert_eq!(lookup_after["state"], "succeeded");
+        let metrics_bytes = db
+            .handle(Op::Get("retained-key".into(), receipt_sha, "metrics".into()), None, &Value::Null)
+            .unwrap()
+            .1;
+        assert_eq!(metrics_bytes, br#"{"ok":1}"#);
+    }
+
+    #[test]
+    fn cli_notices_and_inventory_entries_return_expected_exit_codes() {
+        assert_eq!(entry(vec!["notices".into()]), ExitCode::SUCCESS);
+        assert_eq!(entry(vec!["notices".into(), "--json".into()]), ExitCode::SUCCESS);
+        assert_eq!(entry(vec!["notices".into(), "--bad".into()]), ExitCode::from(2));
+        assert_eq!(entry(vec!["inventory".into()]), ExitCode::SUCCESS);
+        assert_eq!(entry(vec!["inventory".into(), "--json".into()]), ExitCode::SUCCESS);
+        assert_eq!(entry(vec!["inventory".into(), "--bad".into()]), ExitCode::from(2));
     }
 
     #[test]

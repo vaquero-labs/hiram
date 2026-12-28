@@ -1,4 +1,5 @@
 //! Keep platform interfaces out of the wire format and state machine.
+pub mod entitlement;
 pub mod pin_fs;
 pub mod sandbox_linux;
 pub mod sandbox_macos;
@@ -413,9 +414,38 @@ fn prepare_child(
     handshake: Option<(RawFd, RawFd)>,
     limits: ProcessLimits,
 ) {
+    prepare_child_inner(cmd, live_write_fd, handshake, limits, None);
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxPinnedExec {
+    exe_fd: RawFd,
+    argv_ptrs: Vec<*const libc::c_char>,
+    envp_ptrs: Vec<*const libc::c_char>,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: pointers reference NUL-terminated CStrings kept alive on the spawning thread
+// until after `cmd.spawn()` completes; `pre_exec` runs only in the forked child.
+unsafe impl Send for LinuxPinnedExec {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for LinuxPinnedExec {}
+
+#[cfg(not(target_os = "linux"))]
+struct LinuxPinnedExec;
+
+fn prepare_child_inner(
+    cmd: &mut Command,
+    live_write_fd: Option<RawFd>,
+    handshake: Option<(RawFd, RawFd)>,
+    limits: ProcessLimits,
+    pinned_exec: Option<LinuxPinnedExec>,
+) {
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
     let parent = std::process::id() as i32;
+    #[cfg(not(target_os = "linux"))]
+    let _ = &pinned_exec;
     // SAFETY: only async-signal-safe syscalls between fork and exec.
     // The journal worker.lock stays FD_CLOEXEC and is never inherited.
     unsafe {
@@ -470,6 +500,15 @@ fn prepare_child(
                 if got != 1 || gate[0] != b'G' {
                     libc::_exit(127);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ref pexec) = pinned_exec {
+                let _ = pin_fs::execveat_empty_path(
+                    pexec.exe_fd,
+                    pexec.argv_ptrs.as_ptr(),
+                    pexec.envp_ptrs.as_ptr(),
+                );
+                return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
@@ -1311,6 +1350,98 @@ pub fn run_monitored_with_options(
     options: MonitorOptions,
     capture: OutputCapture,
 ) -> crate::Result<MonitoredOutput> {
+    run_monitored_inner(cmd, timeout_secs, cancel, fence, options, capture, None)
+}
+
+/// Run a startup-pinned executable (`pin_fs::PinnedExecutable`) under the trusted
+/// process monitor with zero per-job binary re-hashing (`PINS`):
+/// - Verifies `pinned.verify_unchanged()` (`fstat` + `stat` + `fs-verity`) before launch.
+/// - On macOS: cross-checks `csops(CS_OPS_CDHASH)` against the startup CDHash.
+/// - On Linux: executes directly from `pinned.raw_fd()` via `execveat(AT_EMPTY_PATH)`
+///   with zero post-startup path lookup.
+#[allow(clippy::too_many_arguments)]
+pub fn run_monitored_pinned_exec(
+    pinned: &pin_fs::PinnedExecutable,
+    arg0: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, String)],
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    fence: Option<File>,
+    limits: ProcessLimits,
+    capture: OutputCapture,
+) -> crate::Result<MonitoredOutput> {
+    pinned.verify_unchanged().map_err(|_| "invalid_pack")?;
+    #[cfg(target_os = "macos")]
+    if let Some(expected_cdhash) = pinned.cdhash()
+        && pin_fs::current_process_cdhash().as_deref() != Some(expected_cdhash)
+    {
+        return Err("invalid_pack");
+    }
+
+    let max_rss_bytes = std::env::var("HIRAM_CHILD_MAX_RSS_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let options = MonitorOptions { limits, max_rss_bytes, stdin_bytes: None };
+
+    let mut cmd = Command::new(pinned.path());
+    cmd.arg0(arg0).env_clear().current_dir(cwd).stdin(Stdio::null());
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        let mut argv_storage = Vec::with_capacity(args.len() + 1);
+        argv_storage.push(CString::new(arg0).map_err(|_| "bad_arguments")?);
+        for a in args {
+            argv_storage.push(CString::new(a.as_str()).map_err(|_| "bad_arguments")?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> =
+            argv_storage.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut envp_storage = Vec::with_capacity(envs.len());
+        for (k, v) in envs {
+            envp_storage.push(CString::new(format!("{k}={v}")).map_err(|_| "bad_arguments")?);
+        }
+        let mut envp_ptrs: Vec<*const libc::c_char> =
+            envp_storage.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        let res = run_monitored_inner(
+            &mut cmd,
+            timeout_secs,
+            cancel,
+            fence,
+            options,
+            capture,
+            Some(LinuxPinnedExec { exe_fd: pinned.raw_fd(), argv_ptrs, envp_ptrs }),
+        );
+        drop(argv_storage);
+        drop(envp_storage);
+        res
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        run_monitored_inner(&mut cmd, timeout_secs, cancel, fence, options, capture, None)
+    }
+}
+
+fn run_monitored_inner(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    fence: Option<File>,
+    options: MonitorOptions,
+    capture: OutputCapture,
+    pinned_exec: Option<LinuxPinnedExec>,
+) -> crate::Result<MonitoredOutput> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("cancelled");
     }
@@ -1409,11 +1540,12 @@ pub fn run_monitored_with_options(
             return Err("engine_unavailable");
         }
 
-        prepare_child(
+        prepare_child_inner(
             cmd,
             Some(live_w.as_raw_fd()),
             Some((ready_w.as_raw_fd(), go_r.as_raw_fd())),
             limits,
+            pinned_exec,
         );
         if stdin_payload.is_some() {
             cmd.stdin(Stdio::piped());
