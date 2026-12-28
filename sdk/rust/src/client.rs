@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
+use crate::transport::{ClientError, EventStream, Transport, base64_encode, sha256_hex};
 use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
 use serde_json::{Value, json};
 
@@ -163,14 +163,39 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
-    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+    /// Open an incremental pre-EOF SSE stream. Events arrive as soon as each frame completes
+    /// before the server closes the TCP connection; dropping or calling `close()` disconnects early.
+    pub fn open_event_stream(&self, key: &str, last_event_id: Option<&str>) -> Result<EventStream, ClientError> {
         let mut hdrs = Vec::new();
         if let Some(id) = last_event_id {
             hdrs.push(("Last-Event-ID", id));
         }
-        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/events"), &hdrs, None, &[])?;
-        let text = String::from_utf8(resp.body).map_err(|e| ClientError { status: 200, code: "bad_utf8".into(), message: e.to_string(), retryable: false })?;
-        Ok(parse_sse_events(&text))
+        self.transport.open_sse_stream(&format!("/v1/async/operations/{key}/events"), &hdrs)
+    }
+
+    /// Stream SSE events incrementally via callback; return `false` to stop early and close immediately.
+    pub fn stream_events_with<F>(&self, key: &str, last_event_id: Option<&str>, mut on_event: F) -> Result<(), ClientError>
+    where
+        F: FnMut(OperationEvent) -> bool,
+    {
+        let mut stream = self.open_event_stream(key, last_event_id)?;
+        for item in &mut stream {
+            let ev = item?;
+            if !on_event(ev) {
+                stream.close();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+        let stream = self.open_event_stream(key, last_event_id)?;
+        let mut events = Vec::new();
+        for item in stream {
+            events.push(item?);
+        }
+        Ok(events)
     }
 }
 

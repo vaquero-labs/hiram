@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
+// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and incremental SSE transport for hiram-client.
 use crate::types::{ApiErrorDetail, OperationEvent};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,43 +228,466 @@ impl Transport {
         }
         Ok(RawHttpResponse { status, headers, body: resp_body })
     }
+
+    pub fn open_sse_stream(
+        &self,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<EventStream, ClientError> {
+        let mut stream = TcpStream::connect(&self.host_port).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let mut head = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n",
+            self.host_port
+        );
+        if !self.token.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
+        }
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ClientError {
+                status: 0,
+                code: "bad_response".into(),
+                message: format!("invalid status line: {status_line:?}"),
+                retryable: false,
+            })?;
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let mut body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            StreamBody::Chunked {
+                reader,
+                chunk_rem: 0,
+                need_crlf: false,
+                finished: false,
+            }
+        } else if let Some(cl) = headers.get("content-length") {
+            let remaining: usize = cl.parse().map_err(|_| ClientError {
+                status: 0,
+                code: "bad_response".into(),
+                message: format!("invalid Content-Length `{cl}`"),
+                retryable: false,
+            })?;
+            StreamBody::Fixed { reader, remaining }
+        } else {
+            StreamBody::Identity(reader)
+        };
+
+        if !(200..300).contains(&status) {
+            let mut err_body = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = body.read_chunk(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                err_body.extend_from_slice(&buf[..n]);
+                if err_body.len() > 262_144 {
+                    break;
+                }
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(&err_body)
+                && let Ok(detail) = serde_json::from_value::<ApiErrorDetail>(v["error"].clone())
+            {
+                return Err(ClientError {
+                    status,
+                    code: detail.code,
+                    message: detail.message,
+                    retryable: detail.retryable,
+                });
+            }
+            return Err(ClientError {
+                status,
+                code: "http_error".into(),
+                message: String::from_utf8_lossy(&err_body).into_owned(),
+                retryable: status >= 500,
+            });
+        }
+
+        Ok(EventStream {
+            body,
+            decoder: SseDecoder::new(),
+            pending: VecDeque::new(),
+            eof: false,
+            closed: false,
+        })
+    }
+}
+
+enum StreamBody {
+    Identity(BufReader<TcpStream>),
+    Fixed {
+        reader: BufReader<TcpStream>,
+        remaining: usize,
+    },
+    Chunked {
+        reader: BufReader<TcpStream>,
+        chunk_rem: usize,
+        need_crlf: bool,
+        finished: bool,
+    },
+}
+
+impl StreamBody {
+    fn stream_ref(&self) -> &TcpStream {
+        match self {
+            Self::Identity(r) | Self::Fixed { reader: r, .. } | Self::Chunked { reader: r, .. } => {
+                r.get_ref()
+            }
+        }
+    }
+
+    fn close(&self) {
+        let _ = self.stream_ref().shutdown(Shutdown::Both);
+    }
+
+    fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize, ClientError> {
+        match self {
+            Self::Identity(reader) => reader.read(dst).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            }),
+            Self::Fixed { reader, remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let max = dst.len().min(*remaining);
+                let n = reader.read(&mut dst[..max]).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                *remaining = remaining.saturating_sub(n);
+                Ok(n)
+            }
+            Self::Chunked {
+                reader,
+                chunk_rem,
+                need_crlf,
+                finished,
+            } => {
+                if *finished {
+                    return Ok(0);
+                }
+                while *chunk_rem == 0 {
+                    if *need_crlf {
+                        let mut crlf = [0u8; 2];
+                        reader.read_exact(&mut crlf).map_err(|e| ClientError {
+                            status: 0,
+                            code: "transport".into(),
+                            message: e.to_string(),
+                            retryable: true,
+                        })?;
+                        if crlf != *b"\r\n" {
+                            return Err(ClientError {
+                                status: 0,
+                                code: "bad_response".into(),
+                                message: "invalid chunk terminator".into(),
+                                retryable: false,
+                            });
+                        }
+                        *need_crlf = false;
+                    }
+                    let mut sz = String::new();
+                    let read_n = reader.read_line(&mut sz).map_err(|e| ClientError {
+                        status: 0,
+                        code: "transport".into(),
+                        message: e.to_string(),
+                        retryable: true,
+                    })?;
+                    if read_n == 0 {
+                        *finished = true;
+                        return Ok(0);
+                    }
+                    let hex = sz.trim().split(';').next().unwrap_or("");
+                    let len = usize::from_str_radix(hex, 16).map_err(|_| ClientError {
+                        status: 0,
+                        code: "bad_response".into(),
+                        message: format!("invalid chunk size `{hex}`"),
+                        retryable: false,
+                    })?;
+                    if len == 0 {
+                        // Drain optional chunk trailers through terminating blank line.
+                        loop {
+                            let mut trailer = String::new();
+                            let tn = reader.read_line(&mut trailer).map_err(|e| ClientError {
+                                status: 0,
+                                code: "transport".into(),
+                                message: e.to_string(),
+                                retryable: true,
+                            })?;
+                            if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                                break;
+                            }
+                        }
+                        *finished = true;
+                        return Ok(0);
+                    }
+                    *chunk_rem = len;
+                }
+                let max = dst.len().min(*chunk_rem);
+                let n = reader.read(&mut dst[..max]).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                if n == 0 {
+                    return Err(ClientError {
+                        status: 0,
+                        code: "transport".into(),
+                        message: "unexpected EOF inside HTTP chunk".into(),
+                        retryable: true,
+                    });
+                }
+                *chunk_rem -= n;
+                if *chunk_rem == 0 {
+                    *need_crlf = true;
+                }
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Incremental UTF-8-safe Server-Sent Events decoder supporting split multi-byte UTF-8,
+/// multiline `data:` fields, `:comment` keepalives, `id:`, and `event:` fields.
+#[derive(Clone, Debug, Default)]
+pub struct SseDecoder {
+    buf: Vec<u8>,
+    started: bool,
+    last_event_id: String,
+    event_type: String,
+    data_lines: Vec<String>,
+    has_data: bool,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OperationEvent>, ClientError> {
+        self.buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            line.pop(); // strip '\n'
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if let Some(ev) = self.process_line(&line)? {
+                events.push(ev);
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn finish(&mut self) -> Result<Option<OperationEvent>, ClientError> {
+        if !self.buf.is_empty() {
+            let mut tail = std::mem::take(&mut self.buf);
+            if tail.last() == Some(&b'\r') {
+                tail.pop();
+            }
+            if let Some(ev) = self.process_line(&tail)? {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(self.flush_event())
+    }
+
+    fn process_line(&mut self, raw_line: &[u8]) -> Result<Option<OperationEvent>, ClientError> {
+        let mut slice = raw_line;
+        if !self.started {
+            self.started = true;
+            if let Some(stripped) = slice.strip_prefix(b"\xef\xbb\xbf") {
+                slice = stripped;
+            }
+        }
+        let line = std::str::from_utf8(slice).map_err(|e| ClientError {
+            status: 200,
+            code: "bad_utf8".into(),
+            message: e.to_string(),
+            retryable: false,
+        })?;
+        if line.is_empty() {
+            return Ok(self.flush_event());
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        let (field, raw_val) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "id" => {
+                if !raw_val.contains('\0') {
+                    self.last_event_id = raw_val.to_string();
+                }
+            }
+            "event" => {
+                self.event_type = raw_val.to_string();
+            }
+            "data" => {
+                self.data_lines.push(raw_val.to_string());
+                self.has_data = true;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn flush_event(&mut self) -> Option<OperationEvent> {
+        let event = if self.event_type.is_empty() {
+            "message".to_string()
+        } else {
+            std::mem::take(&mut self.event_type)
+        };
+        if !self.has_data {
+            return None;
+        }
+        self.has_data = false;
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        Some(OperationEvent {
+            id: self.last_event_id.clone(),
+            event,
+            data,
+        })
+    }
+}
+
+/// Live incremental pre-EOF SSE stream iterator. Dropping or calling `close()`
+/// tears down the TCP connection immediately without waiting for server EOF.
+pub struct EventStream {
+    body: StreamBody,
+    decoder: SseDecoder,
+    pending: VecDeque<OperationEvent>,
+    eof: bool,
+    closed: bool,
+}
+
+impl EventStream {
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.body.stream_ref().set_read_timeout(timeout);
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.body.close();
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Iterator for EventStream {
+    type Item = Result<OperationEvent, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Some(Ok(ev));
+        }
+        if self.eof || self.closed {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.body.read_chunk(&mut buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    return match self.decoder.finish() {
+                        Ok(Some(ev)) => Some(Ok(ev)),
+                        Ok(None) => None,
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+                Ok(n) => match self.decoder.push(&buf[..n]) {
+                    Ok(events) => {
+                        self.pending.extend(events);
+                        if let Some(ev) = self.pending.pop_front() {
+                            return Some(Ok(ev));
+                        }
+                    }
+                    Err(e) => {
+                        self.close();
+                        return Some(Err(e));
+                    }
+                },
+                Err(e) => {
+                    self.close();
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
 }
 
 pub fn parse_sse_events(raw: &str) -> Vec<OperationEvent> {
-    let mut events = Vec::new();
-    let mut id = String::new();
-    let mut event = String::new();
-    let mut data_lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !data_lines.is_empty() {
-                events.push(OperationEvent {
-                    id: std::mem::take(&mut id),
-                    event: if event.is_empty() { "message".into() } else { std::mem::take(&mut event) },
-                    data: data_lines.join("\n"),
-                });
-                data_lines.clear();
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("id:") {
-            id = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("event:") {
-            event = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-        }
-    }
-    if !data_lines.is_empty() {
-        events.push(OperationEvent {
-            id,
-            event: if event.is_empty() { "message".into() } else { event },
-            data: data_lines.join("\n"),
-        });
+    let mut dec = SseDecoder::new();
+    let mut events = dec.push(raw.as_bytes()).unwrap_or_default();
+    if let Ok(Some(last)) = dec.finish() {
+        events.push(last);
     }
     events
 }
@@ -304,8 +727,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
     let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -333,18 +756,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(delta);
         }
     };
-    let mut chunks = data.chunks_exact(64);
-    for c in &mut chunks {
-        compress(&mut h, c.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<64>();
+    for c in chunks {
+        compress(&mut h, c);
     }
-    let rem = chunks.remainder();
     let mut pad = [0u8; 128];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;
     let end = if rem.len() < 56 { 64 } else { 128 };
     pad[end - 8..end].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in pad[..end].chunks_exact(64) {
-        compress(&mut h, block.try_into().unwrap());
+    for block in pad[..end].as_chunks::<64>().0 {
+        compress(&mut h, block);
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);

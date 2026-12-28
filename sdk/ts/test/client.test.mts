@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
   CATALOG_OPERATIONS,
   HiramApiError,
   HiramClient,
+  SseDecoder,
   parseSseEvents,
   sha256Hex,
   verifyBytes,
@@ -43,6 +45,22 @@ test("catalog metadata and byte verification", () => {
   assert.equal(events.length, 1);
   assert.equal(events[0].id, "3");
   assert.equal(events[0].event, "snapshot");
+
+  const dec = new SseDecoder();
+  const evs = dec.push(
+    new Uint8Array([
+      0xef, 0xbb, 0xbf,
+      ...new TextEncoder().encode("id: 7\ndata: a\n\n:keepalive\n\nid: bad\0id\ndata: b\n\n"),
+    ]),
+  );
+  assert.deepEqual(
+    evs.map((e) => [e.id, e.data]),
+    [["7", "a"], ["7", "b"]],
+  );
+  assert.throws(
+    () => new SseDecoder().push(new Uint8Array([0xff, 0xfe, 0x0a])),
+    (err: unknown) => err instanceof HiramApiError && err.code === "bad_utf8",
+  );
 });
 
 test("negative and wave 2 vectors offline", async () => {
@@ -127,6 +145,113 @@ test("negative and wave 2 vectors offline", async () => {
   }
 });
 
+test("incremental pre-EOF SSE streaming (chunked + raw, split UTF-8, multiline, early stop)", async () => {
+  for (const chunked of [true, false]) {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let markClosed!: () => void;
+    const peerClosed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    let seenLastId = false;
+
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      let reqBuf = "";
+      const onData = (chunk: Buffer): void => {
+        reqBuf += chunk.toString("utf8");
+        if (!reqBuf.includes("\r\n\r\n")) return;
+        socket.off("data", onData);
+        if (reqBuf.toLowerCase().includes("last-event-id: 0")) {
+          seenLastId = true;
+        }
+        const writePart = (data: Uint8Array | string): void => {
+          const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+          if (chunked) {
+            socket.write(`${buf.byteLength.toString(16)}\r\n`);
+            socket.write(buf);
+            socket.write("\r\n");
+          } else {
+            socket.write(buf);
+          }
+        };
+        if (chunked) {
+          socket.write(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+          );
+        } else {
+          socket.write(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+          );
+        }
+        writePart(':keepalive\n\nid: 1\nevent: snapshot\ndata: {"revision":1}\n\n');
+        void gate.then(() => {
+          const mu = Buffer.from("\u00b5", "utf8");
+          const wrench = Buffer.from("\u{1f527}", "utf8");
+          writePart(":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ");
+          writePart(mu.subarray(0, 1));
+          writePart(mu.subarray(1));
+          writePart("\r\ndata:  line-2 ");
+          writePart(wrench.subarray(0, 2));
+          writePart(wrench.subarray(2));
+          writePart("\r\n\r\n");
+        });
+      };
+      socket.on("data", onData);
+      socket.on("error", () => markClosed());
+      socket.on("close", () => markClosed());
+      socket.on("end", () => markClosed());
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const client = new HiramClient(`http://127.0.0.1:${port}`, "tok");
+      const received: Array<{ id: string; event: string; data: string }> = [];
+      const startedAt = Date.now();
+      for await (const ev of client.iterEvents("k-sse", { lastEventId: "0" })) {
+        received.push(ev);
+        if (received.length === 1) {
+          assert.ok(Date.now() - startedAt < 2000, "event 1 waited for EOF");
+          assert.deepEqual(ev, { id: "1", event: "snapshot", data: '{"revision":1}' });
+          releaseGate();
+        } else if (received.length === 2) {
+          assert.deepEqual(ev, {
+            id: "2",
+            event: "progress",
+            data: "line-1 \u00b5\n line-2 \u{1f527}",
+          });
+          // Break early BEFORE server sends EOF!
+          break;
+        }
+      }
+      assert.equal(received.length, 2);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          peerClosed,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`server did not see early close (chunked=${chunked})`)),
+              3000,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      assert.ok(seenLastId, "missing Last-Event-ID header");
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+});
+
 test("live gateway replay if configured", async (t) => {
   const url = process.env["HIRAM_TEST_API_URL"];
   if (!url) return t.skip("HIRAM_TEST_API_URL is unset");
@@ -147,4 +272,24 @@ test("live gateway replay if configured", async (t) => {
   };
   assert.ok(metrics.volumeMm3 > 0);
   assert.ok(metrics.areaMm2 > 0);
+  let sawSnapshot = false;
+  for await (const ev of client.iterEvents(key)) {
+    assert.equal(ev.event, "snapshot");
+    const snap = JSON.parse(ev.data) as { receiptSha256?: string };
+    assert.equal(snap.receiptSha256, expectedReceipt);
+    sawSnapshot = true;
+    break;
+  }
+  assert.ok(sawSnapshot, "expected live SSE snapshot");
+  const tamperUrl = process.env["HIRAM_TEST_TAMPER_URL"];
+  if (tamperUrl) {
+    const tclient = new HiramClient(tamperUrl, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
+    await assert.rejects(tclient.getReceipt("missing-header"), { code: "digest_mismatch" });
+    await assert.rejects(tclient.getReceipt("wrong-expected", "0".repeat(64)), {
+      code: "digest_mismatch",
+    });
+    await assert.rejects(tclient.getArtifact("altered-desc", "metrics"), {
+      code: "digest_mismatch",
+    });
+  }
 });

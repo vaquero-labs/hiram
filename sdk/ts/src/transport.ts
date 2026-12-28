@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
+// Hand-checked zero-dependency fetch, SHA-256 verification, and incremental SSE transport for @hiram/sdk.
 import { createHash } from "node:crypto";
 import type { OperationEvent } from "./types.ts";
 
@@ -44,34 +44,125 @@ export function verifyBytes(
   return actual;
 }
 
-export function parseSseEvents(raw: string): OperationEvent[] {
-  const events: OperationEvent[] = [];
-  let id = "";
-  let event = "";
-  let data: string[] = [];
-  const flush = (): void => {
-    if (data.length === 0) return;
-    events.push({ id, event: event || "message", data: data.join("\n") });
-    id = "";
-    event = "";
-    data = [];
-  };
-  for (const rawLine of raw.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (line === "") {
-      flush();
-      continue;
+/**
+ * Incremental UTF-8-safe Server-Sent Events parser for arbitrary byte chunks,
+ * preserving split multi-byte UTF-8 sequences, multiline `data:` fields, and comments.
+ */
+export class SseDecoder {
+  private buf: Uint8Array = new Uint8Array(0);
+  private started = false;
+  private lastEventId = "";
+  private eventType = "";
+  private dataLines: string[] = [];
+  private hasData = false;
+  private readonly utf8 = new TextDecoder("utf-8", { fatal: true });
+
+  push(chunk: Uint8Array): OperationEvent[] {
+    if (chunk.byteLength === 0) return [];
+    const merged = new Uint8Array(this.buf.byteLength + chunk.byteLength);
+    merged.set(this.buf, 0);
+    merged.set(chunk, this.buf.byteLength);
+    this.buf = merged;
+
+    const events: OperationEvent[] = [];
+    let start = 0;
+    for (let i = 0; i < this.buf.byteLength; i++) {
+      if (this.buf[i] === 0x0a) {
+        let end = i;
+        if (end > start && this.buf[end - 1] === 0x0d) end--;
+        const ev = this.processLine(this.buf.subarray(start, end));
+        if (ev) events.push(ev);
+        start = i + 1;
+      }
     }
-    if (line.startsWith(":")) continue;
-    if (line.startsWith("id:")) id = line.slice(3).trim();
-    else if (line.startsWith("event:")) event = line.slice(6).trim();
-    else if (line.startsWith("data:")) {
-      const rest = line.slice(5);
-      data.push(rest.startsWith(" ") ? rest.slice(1) : rest);
-    }
+    this.buf = start > 0 ? this.buf.slice(start) : this.buf;
+    return events;
   }
-  flush();
+
+  finish(): OperationEvent | null {
+    if (this.buf.byteLength > 0) {
+      let end = this.buf.byteLength;
+      if (this.buf[end - 1] === 0x0d) end--;
+      const tail = this.buf.subarray(0, end);
+      this.buf = new Uint8Array(0);
+      const ev = this.processLine(tail);
+      if (ev) return ev;
+    }
+    return this.flushEvent();
+  }
+
+  private processLine(rawLine: Uint8Array): OperationEvent | null {
+    let slice = rawLine;
+    if (!this.started) {
+      this.started = true;
+      if (
+        slice.byteLength >= 3 &&
+        slice[0] === 0xef &&
+        slice[1] === 0xbb &&
+        slice[2] === 0xbf
+      ) {
+        slice = slice.subarray(3);
+      }
+    }
+    let line: string;
+    try {
+      line = this.utf8.decode(slice);
+    } catch (err) {
+      throw new HiramApiError(200, "bad_utf8", String(err));
+    }
+    if (line === "") return this.flushEvent();
+    if (line.startsWith(":")) return null;
+    const colon = line.indexOf(":");
+    const field = colon >= 0 ? line.slice(0, colon) : line;
+    const rawVal = colon >= 0 ? line.slice(colon + 1) : "";
+    const val = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
+    if (field === "id") {
+      if (!val.includes("\0")) this.lastEventId = val;
+    } else if (field === "event") {
+      this.eventType = val;
+    } else if (field === "data") {
+      this.dataLines.push(val);
+      this.hasData = true;
+    }
+    return null;
+  }
+
+  private flushEvent(): OperationEvent | null {
+    const evName = this.eventType || "message";
+    this.eventType = "";
+    if (!this.hasData) return null;
+    this.hasData = false;
+    const data = this.dataLines.join("\n");
+    this.dataLines = [];
+    return { id: this.lastEventId, event: evName, data };
+  }
+}
+
+export function parseSseEvents(raw: string): OperationEvent[] {
+  const dec = new SseDecoder();
+  const events = dec.push(new TextEncoder().encode(raw));
+  const tail = dec.finish();
+  if (tail) events.push(tail);
   return events;
+}
+
+function decodeApiError(status: number, bytes: Uint8Array): HiramApiError {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+      error?: { code?: string; message?: string; retryable?: boolean };
+    };
+    if (parsed.error?.code) {
+      return new HiramApiError(
+        status,
+        parsed.error.code,
+        parsed.error.message ?? "",
+        Boolean(parsed.error.retryable),
+      );
+    }
+  } catch {
+    // Fall through to generic http_error.
+  }
+  return new HiramApiError(status, "http_error", new TextDecoder().decode(bytes));
 }
 
 export interface RawResponse {
@@ -104,23 +195,75 @@ export class HttpTransport {
     });
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (!res.ok) {
-      try {
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
-          error?: { code?: string; message?: string; retryable?: boolean };
-        };
-        if (parsed.error?.code) {
-          throw new HiramApiError(
-            res.status,
-            parsed.error.code,
-            parsed.error.message ?? "",
-            Boolean(parsed.error.retryable),
-          );
-        }
-      } catch (err) {
-        if (err instanceof HiramApiError) throw err;
-      }
-      throw new HiramApiError(res.status, "http_error", new TextDecoder().decode(bytes));
+      throw decodeApiError(res.status, bytes);
     }
     return { status: res.status, headers: res.headers, bytes };
+  }
+
+  async *openSseStream(
+    path: string,
+    headers: Record<string, string> = {},
+    signal?: AbortSignal,
+  ): AsyncGenerator<OperationEvent, void, void> {
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const reqHeaders: Record<string, string> = {
+      Accept: "text/event-stream",
+      ...headers,
+    };
+    if (this.token) reqHeaders["Authorization"] = `Bearer ${this.token}`;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let finished = false;
+    try {
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method: "GET",
+        headers: reqHeaders,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        throw decodeApiError(res.status, bytes);
+      }
+      if (!res.body) {
+        finished = true;
+        return;
+      }
+      reader = res.body.getReader();
+      const decoder = new SseDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          finished = true;
+          const tail = decoder.finish();
+          if (tail) yield tail;
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          for (const ev of decoder.push(value)) {
+            yield ev;
+          }
+        }
+      }
+    } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (!finished) {
+        controller.abort();
+      }
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancellation errors during teardown.
+        }
+        reader.releaseLock();
+      }
+    }
   }
 }

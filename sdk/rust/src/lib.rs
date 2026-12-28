@@ -7,5 +7,5 @@ pub mod transport;
 pub mod types;
 
 pub use client::{Client, verify_bytes};
-pub use transport::{ClientError, parse_sse_events, sha256_hex};
+pub use transport::{ClientError, EventStream, SseDecoder, parse_sse_events, sha256_hex};
 pub use types::*;

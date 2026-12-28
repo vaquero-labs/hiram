@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import { HiramApiError, HttpTransport, verifyBytes } from "./transport.ts";
 import type {
   ArtifactDescriptor,
   AsyncOperationResponse,
@@ -213,10 +213,24 @@ export class HiramClient {
     return decodeJson<AsyncOperationResponse>(res.bytes);
   }
 
-  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+  /**
+   * Open a live incremental pre-EOF SSE stream for `key`.
+   * Breaking out of `for await` or aborting `options.signal` closes the stream immediately.
+   */
+  iterEvents(
+    key: string,
+    options?: { lastEventId?: string; signal?: AbortSignal },
+  ): AsyncGenerator<OperationEvent, void, void> {
     const hdrs: Record<string, string> = {};
-    if (lastEventId) hdrs["Last-Event-ID"] = lastEventId;
-    const res = await this.tx.request("GET", `/v1/async/operations/${key}/events`, hdrs);
-    return parseSseEvents(new TextDecoder().decode(res.bytes));
+    if (options?.lastEventId) hdrs["Last-Event-ID"] = options.lastEventId;
+    return this.tx.openSseStream(`/v1/async/operations/${key}/events`, hdrs, options?.signal);
+  }
+
+  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+    const events: OperationEvent[] = [];
+    for await (const ev of this.iterEvents(key, { lastEventId })) {
+      events.push(ev);
+    }
+    return events;
   }
 }

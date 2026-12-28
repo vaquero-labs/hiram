@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use hiram_client::{CATALOG_OPERATIONS, Client, parse_sse_events, sha256_hex, verify_bytes};
+use hiram_client::{CATALOG_OPERATIONS, Client, SseDecoder, parse_sse_events, sha256_hex, verify_bytes};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::thread;
 
+type MockResponse = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
 fn spawn_mock_http(
-    responses: Vec<(u16, Vec<(&'static str, String)>, Vec<u8>)>,
+    responses: Vec<MockResponse>,
 ) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -79,6 +81,17 @@ fn sdk_metadata_and_byte_verification() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].id, "3");
     assert_eq!(events[0].event, "snapshot");
+
+    // Incremental SseDecoder edge controls: UTF-8 BOM, comment preserving last_event_id,
+    // NUL in id ignored, and invalid UTF-8 rejected fail-closed.
+    let mut dec = SseDecoder::new();
+    let evs = dec
+        .push(b"\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\0id\ndata: b\n\n")
+        .unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!((evs[0].id.as_str(), evs[0].data.as_str()), ("7", "a"));
+    assert_eq!((evs[1].id.as_str(), evs[1].data.as_str()), ("7", "b"));
+    assert_eq!(SseDecoder::new().push(&[0xff, 0xfe, b'\n']).unwrap_err().code, "bad_utf8");
 }
 
 #[test]
@@ -174,6 +187,102 @@ fn sdk_negative_vectors_headers_descriptors_receipt_bad_density_and_fdm_unavaila
 }
 
 #[test]
+fn sdk_incremental_pre_eof_sse_chunked_and_raw_split_utf8_multiline_and_early_stop() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    for chunked in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<bool>();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut seen_last_id = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("last-event-id: 0") {
+                    seen_last_id = true;
+                }
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            assert!(seen_last_id, "missing Last-Event-ID header");
+            let write_part = |s: &mut std::net::TcpStream, data: &[u8]| {
+                if chunked {
+                    let _ = write!(s, "{:x}\r\n", data.len());
+                    let _ = s.write_all(data);
+                    let _ = s.write_all(b"\r\n");
+                } else {
+                    let _ = s.write_all(data);
+                }
+                let _ = s.flush();
+            };
+
+            let hdrs = if chunked {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            };
+            stream.write_all(hdrs.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            // Event 1: arrives BEFORE server releases gate or closes TCP!
+            write_part(&mut stream, b":keepalive-initial\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n");
+            // Block until client proves it already decoded Event 1 pre-EOF!
+            gate_rx.recv_timeout(Duration::from_secs(5)).expect("client never received event 1 pre-EOF");
+
+            // Event 2: comment keepalive + multiline data + split 4-byte UTF-8 (U+1F527) and 2-byte UTF-8 (U+00B5) across chunks!
+            let prefix = b":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ";
+            let mu = "\u{00b5}".as_bytes(); // [0xC2, 0xB5]
+            let mid = b"\r\ndata:  line-2 ";
+            let wrench = "\u{1f527}".as_bytes(); // [0xF0, 0x9F, 0x94, 0xA7]
+            write_part(&mut stream, prefix);
+            write_part(&mut stream, &mu[..1]);
+            write_part(&mut stream, &mu[1..]);
+            write_part(&mut stream, mid);
+            write_part(&mut stream, &wrench[..2]);
+            write_part(&mut stream, &wrench[2..]);
+            write_part(&mut stream, b"\r\n\r\n");
+
+            // Hold connection open — client MUST close early without waiting for EOF!
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut probe = [0u8; 1];
+            let peer_closed = matches!(stream.read(&mut probe), Ok(0) | Err(_));
+            let _ = closed_tx.send(peer_closed);
+        });
+
+        let client = Client::new(&format!("http://{addr}"), "tok").unwrap();
+        let mut stream = client.open_event_stream("k-sse", Some("0")).unwrap();
+        let t0 = Instant::now();
+        let ev1 = stream.next().unwrap().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "event 1 waited for EOF");
+        assert_eq!(ev1.id, "1");
+        assert_eq!(ev1.event, "snapshot");
+        assert_eq!(ev1.data, "{\"revision\":1}");
+
+        // Release server to send Event 2 while TCP remains open.
+        gate_tx.send(()).unwrap();
+        let ev2 = stream.next().unwrap().unwrap();
+        assert_eq!(ev2.id, "2");
+        assert_eq!(ev2.event, "progress");
+        assert_eq!(ev2.data, "line-1 \u{00b5}\n line-2 \u{1f527}");
+
+        // Early stop BEFORE server closes TCP.
+        stream.close();
+        drop(stream);
+        assert!(closed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), "server did not observe early close (chunked={chunked})");
+        srv.join().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "requires a running gateway and receipt via HIRAM_TEST_API_URL"]
 fn live_gateway_replay() {
     let url = std::env::var("HIRAM_TEST_API_URL").unwrap();
@@ -192,4 +301,31 @@ fn live_gateway_replay() {
     let metrics: serde_json::Value = serde_json::from_slice(&metrics_bytes).unwrap();
     assert!(metrics["volumeMm3"].as_f64().unwrap() > 0.0);
     assert!(metrics["areaMm2"].as_f64().unwrap() > 0.0);
+    let mut events = client.open_event_stream(&key, None).unwrap();
+    let first = events.next().expect("expected SSE snapshot event").unwrap();
+    assert_eq!(first.event, "snapshot");
+    let snap: serde_json::Value = serde_json::from_str(&first.data).unwrap();
+    assert_eq!(snap["receiptSha256"].as_str(), Some(expected_receipt.as_str()));
+
+    if let Ok(tamper_url) = std::env::var("HIRAM_TEST_TAMPER_URL") {
+        let tclient = Client::new(&tamper_url, &token).unwrap();
+        // 1. Missing X-Hiram-Receipt-Sha256 header -> digest_mismatch
+        assert_eq!(
+            tclient.get_receipt("missing-header", None).unwrap_err().code,
+            "digest_mismatch"
+        );
+        // 2. Wrong expected receipt digest -> digest_mismatch
+        assert_eq!(
+            tclient
+                .get_receipt("wrong-expected", Some(&"0".repeat(64)))
+                .unwrap_err()
+                .code,
+            "digest_mismatch"
+        );
+        // 3. Altered artifact descriptor in receipt -> digest_mismatch on artifact download
+        assert_eq!(
+            tclient.get_artifact("altered-desc", "metrics").unwrap_err().code,
+            "digest_mismatch"
+        );
+    }
 }

@@ -212,12 +212,12 @@ pub struct OperationEvent {{
     );
 
     let transport_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
-// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
+// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and incremental SSE transport for hiram-client.
 use crate::types::{ApiErrorDetail, OperationEvent};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,43 +441,466 @@ impl Transport {
         }
         Ok(RawHttpResponse { status, headers, body: resp_body })
     }
+
+    pub fn open_sse_stream(
+        &self,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<EventStream, ClientError> {
+        let mut stream = TcpStream::connect(&self.host_port).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let mut head = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n",
+            self.host_port
+        );
+        if !self.token.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
+        }
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ClientError {
+                status: 0,
+                code: "bad_response".into(),
+                message: format!("invalid status line: {status_line:?}"),
+                retryable: false,
+            })?;
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let mut body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            StreamBody::Chunked {
+                reader,
+                chunk_rem: 0,
+                need_crlf: false,
+                finished: false,
+            }
+        } else if let Some(cl) = headers.get("content-length") {
+            let remaining: usize = cl.parse().map_err(|_| ClientError {
+                status: 0,
+                code: "bad_response".into(),
+                message: format!("invalid Content-Length `{cl}`"),
+                retryable: false,
+            })?;
+            StreamBody::Fixed { reader, remaining }
+        } else {
+            StreamBody::Identity(reader)
+        };
+
+        if !(200..300).contains(&status) {
+            let mut err_body = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = body.read_chunk(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                err_body.extend_from_slice(&buf[..n]);
+                if err_body.len() > 262_144 {
+                    break;
+                }
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(&err_body)
+                && let Ok(detail) = serde_json::from_value::<ApiErrorDetail>(v["error"].clone())
+            {
+                return Err(ClientError {
+                    status,
+                    code: detail.code,
+                    message: detail.message,
+                    retryable: detail.retryable,
+                });
+            }
+            return Err(ClientError {
+                status,
+                code: "http_error".into(),
+                message: String::from_utf8_lossy(&err_body).into_owned(),
+                retryable: status >= 500,
+            });
+        }
+
+        Ok(EventStream {
+            body,
+            decoder: SseDecoder::new(),
+            pending: VecDeque::new(),
+            eof: false,
+            closed: false,
+        })
+    }
+}
+
+enum StreamBody {
+    Identity(BufReader<TcpStream>),
+    Fixed {
+        reader: BufReader<TcpStream>,
+        remaining: usize,
+    },
+    Chunked {
+        reader: BufReader<TcpStream>,
+        chunk_rem: usize,
+        need_crlf: bool,
+        finished: bool,
+    },
+}
+
+impl StreamBody {
+    fn stream_ref(&self) -> &TcpStream {
+        match self {
+            Self::Identity(r) | Self::Fixed { reader: r, .. } | Self::Chunked { reader: r, .. } => {
+                r.get_ref()
+            }
+        }
+    }
+
+    fn close(&self) {
+        let _ = self.stream_ref().shutdown(Shutdown::Both);
+    }
+
+    fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize, ClientError> {
+        match self {
+            Self::Identity(reader) => reader.read(dst).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            }),
+            Self::Fixed { reader, remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let max = dst.len().min(*remaining);
+                let n = reader.read(&mut dst[..max]).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                *remaining = remaining.saturating_sub(n);
+                Ok(n)
+            }
+            Self::Chunked {
+                reader,
+                chunk_rem,
+                need_crlf,
+                finished,
+            } => {
+                if *finished {
+                    return Ok(0);
+                }
+                while *chunk_rem == 0 {
+                    if *need_crlf {
+                        let mut crlf = [0u8; 2];
+                        reader.read_exact(&mut crlf).map_err(|e| ClientError {
+                            status: 0,
+                            code: "transport".into(),
+                            message: e.to_string(),
+                            retryable: true,
+                        })?;
+                        if crlf != *b"\r\n" {
+                            return Err(ClientError {
+                                status: 0,
+                                code: "bad_response".into(),
+                                message: "invalid chunk terminator".into(),
+                                retryable: false,
+                            });
+                        }
+                        *need_crlf = false;
+                    }
+                    let mut sz = String::new();
+                    let read_n = reader.read_line(&mut sz).map_err(|e| ClientError {
+                        status: 0,
+                        code: "transport".into(),
+                        message: e.to_string(),
+                        retryable: true,
+                    })?;
+                    if read_n == 0 {
+                        *finished = true;
+                        return Ok(0);
+                    }
+                    let hex = sz.trim().split(';').next().unwrap_or("");
+                    let len = usize::from_str_radix(hex, 16).map_err(|_| ClientError {
+                        status: 0,
+                        code: "bad_response".into(),
+                        message: format!("invalid chunk size `{hex}`"),
+                        retryable: false,
+                    })?;
+                    if len == 0 {
+                        // Drain optional chunk trailers through terminating blank line.
+                        loop {
+                            let mut trailer = String::new();
+                            let tn = reader.read_line(&mut trailer).map_err(|e| ClientError {
+                                status: 0,
+                                code: "transport".into(),
+                                message: e.to_string(),
+                                retryable: true,
+                            })?;
+                            if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                                break;
+                            }
+                        }
+                        *finished = true;
+                        return Ok(0);
+                    }
+                    *chunk_rem = len;
+                }
+                let max = dst.len().min(*chunk_rem);
+                let n = reader.read(&mut dst[..max]).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                if n == 0 {
+                    return Err(ClientError {
+                        status: 0,
+                        code: "transport".into(),
+                        message: "unexpected EOF inside HTTP chunk".into(),
+                        retryable: true,
+                    });
+                }
+                *chunk_rem -= n;
+                if *chunk_rem == 0 {
+                    *need_crlf = true;
+                }
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Incremental UTF-8-safe Server-Sent Events decoder supporting split multi-byte UTF-8,
+/// multiline `data:` fields, `:comment` keepalives, `id:`, and `event:` fields.
+#[derive(Clone, Debug, Default)]
+pub struct SseDecoder {
+    buf: Vec<u8>,
+    started: bool,
+    last_event_id: String,
+    event_type: String,
+    data_lines: Vec<String>,
+    has_data: bool,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OperationEvent>, ClientError> {
+        self.buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            line.pop(); // strip '\n'
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if let Some(ev) = self.process_line(&line)? {
+                events.push(ev);
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn finish(&mut self) -> Result<Option<OperationEvent>, ClientError> {
+        if !self.buf.is_empty() {
+            let mut tail = std::mem::take(&mut self.buf);
+            if tail.last() == Some(&b'\r') {
+                tail.pop();
+            }
+            if let Some(ev) = self.process_line(&tail)? {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(self.flush_event())
+    }
+
+    fn process_line(&mut self, raw_line: &[u8]) -> Result<Option<OperationEvent>, ClientError> {
+        let mut slice = raw_line;
+        if !self.started {
+            self.started = true;
+            if let Some(stripped) = slice.strip_prefix(b"\xef\xbb\xbf") {
+                slice = stripped;
+            }
+        }
+        let line = std::str::from_utf8(slice).map_err(|e| ClientError {
+            status: 200,
+            code: "bad_utf8".into(),
+            message: e.to_string(),
+            retryable: false,
+        })?;
+        if line.is_empty() {
+            return Ok(self.flush_event());
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        let (field, raw_val) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "id" => {
+                if !raw_val.contains('\0') {
+                    self.last_event_id = raw_val.to_string();
+                }
+            }
+            "event" => {
+                self.event_type = raw_val.to_string();
+            }
+            "data" => {
+                self.data_lines.push(raw_val.to_string());
+                self.has_data = true;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn flush_event(&mut self) -> Option<OperationEvent> {
+        let event = if self.event_type.is_empty() {
+            "message".to_string()
+        } else {
+            std::mem::take(&mut self.event_type)
+        };
+        if !self.has_data {
+            return None;
+        }
+        self.has_data = false;
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        Some(OperationEvent {
+            id: self.last_event_id.clone(),
+            event,
+            data,
+        })
+    }
+}
+
+/// Live incremental pre-EOF SSE stream iterator. Dropping or calling `close()`
+/// tears down the TCP connection immediately without waiting for server EOF.
+pub struct EventStream {
+    body: StreamBody,
+    decoder: SseDecoder,
+    pending: VecDeque<OperationEvent>,
+    eof: bool,
+    closed: bool,
+}
+
+impl EventStream {
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.body.stream_ref().set_read_timeout(timeout);
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.body.close();
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Iterator for EventStream {
+    type Item = Result<OperationEvent, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Some(Ok(ev));
+        }
+        if self.eof || self.closed {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.body.read_chunk(&mut buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    return match self.decoder.finish() {
+                        Ok(Some(ev)) => Some(Ok(ev)),
+                        Ok(None) => None,
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+                Ok(n) => match self.decoder.push(&buf[..n]) {
+                    Ok(events) => {
+                        self.pending.extend(events);
+                        if let Some(ev) = self.pending.pop_front() {
+                            return Some(Ok(ev));
+                        }
+                    }
+                    Err(e) => {
+                        self.close();
+                        return Some(Err(e));
+                    }
+                },
+                Err(e) => {
+                    self.close();
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
 }
 
 pub fn parse_sse_events(raw: &str) -> Vec<OperationEvent> {
-    let mut events = Vec::new();
-    let mut id = String::new();
-    let mut event = String::new();
-    let mut data_lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !data_lines.is_empty() {
-                events.push(OperationEvent {
-                    id: std::mem::take(&mut id),
-                    event: if event.is_empty() { "message".into() } else { std::mem::take(&mut event) },
-                    data: data_lines.join("\n"),
-                });
-                data_lines.clear();
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("id:") {
-            id = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("event:") {
-            event = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-        }
-    }
-    if !data_lines.is_empty() {
-        events.push(OperationEvent {
-            id,
-            event: if event.is_empty() { "message".into() } else { event },
-            data: data_lines.join("\n"),
-        });
+    let mut dec = SseDecoder::new();
+    let mut events = dec.push(raw.as_bytes()).unwrap_or_default();
+    if let Ok(Some(last)) = dec.finish() {
+        events.push(last);
     }
     events
 }
@@ -517,8 +940,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
     let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -546,18 +969,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(delta);
         }
     };
-    let mut chunks = data.chunks_exact(64);
-    for c in &mut chunks {
-        compress(&mut h, c.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<64>();
+    for c in chunks {
+        compress(&mut h, c);
     }
-    let rem = chunks.remainder();
     let mut pad = [0u8; 128];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;
     let end = if rem.len() < 56 { 64 } else { 128 };
     pad[end - 8..end].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in pad[..end].chunks_exact(64) {
-        compress(&mut h, block.try_into().unwrap());
+    for block in pad[..end].as_chunks::<64>().0 {
+        compress(&mut h, block);
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -574,7 +996,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
     let client_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
+use crate::transport::{ClientError, EventStream, Transport, base64_encode, sha256_hex};
 use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
 use serde_json::{Value, json};
 
@@ -737,14 +1159,39 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
-    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+    /// Open an incremental pre-EOF SSE stream. Events arrive as soon as each frame completes
+    /// before the server closes the TCP connection; dropping or calling `close()` disconnects early.
+    pub fn open_event_stream(&self, key: &str, last_event_id: Option<&str>) -> Result<EventStream, ClientError> {
         let mut hdrs = Vec::new();
         if let Some(id) = last_event_id {
             hdrs.push(("Last-Event-ID", id));
         }
-        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/events"), &hdrs, None, &[])?;
-        let text = String::from_utf8(resp.body).map_err(|e| ClientError { status: 200, code: "bad_utf8".into(), message: e.to_string(), retryable: false })?;
-        Ok(parse_sse_events(&text))
+        self.transport.open_sse_stream(&format!("/v1/async/operations/{key}/events"), &hdrs)
+    }
+
+    /// Stream SSE events incrementally via callback; return `false` to stop early and close immediately.
+    pub fn stream_events_with<F>(&self, key: &str, last_event_id: Option<&str>, mut on_event: F) -> Result<(), ClientError>
+    where
+        F: FnMut(OperationEvent) -> bool,
+    {
+        let mut stream = self.open_event_stream(key, last_event_id)?;
+        for item in &mut stream {
+            let ev = item?;
+            if !on_event(ev) {
+                stream.close();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+        let stream = self.open_event_stream(key, last_event_id)?;
+        let mut events = Vec::new();
+        for item in stream {
+            events.push(item?);
+        }
+        Ok(events)
     }
 }
 
@@ -788,20 +1235,22 @@ pub mod transport;
 pub mod types;
 
 pub use client::{Client, verify_bytes};
-pub use transport::{ClientError, parse_sse_events, sha256_hex};
+pub use transport::{ClientError, EventStream, SseDecoder, parse_sse_events, sha256_hex};
 pub use types::*;
 "#
     .to_string();
 
     let test_rs = r#"// SPDX-License-Identifier: AGPL-3.0-only
-use hiram_client::{CATALOG_OPERATIONS, Client, parse_sse_events, sha256_hex, verify_bytes};
+use hiram_client::{CATALOG_OPERATIONS, Client, SseDecoder, parse_sse_events, sha256_hex, verify_bytes};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::thread;
 
+type MockResponse = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
 fn spawn_mock_http(
-    responses: Vec<(u16, Vec<(&'static str, String)>, Vec<u8>)>,
+    responses: Vec<MockResponse>,
 ) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -874,6 +1323,17 @@ fn sdk_metadata_and_byte_verification() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].id, "3");
     assert_eq!(events[0].event, "snapshot");
+
+    // Incremental SseDecoder edge controls: UTF-8 BOM, comment preserving last_event_id,
+    // NUL in id ignored, and invalid UTF-8 rejected fail-closed.
+    let mut dec = SseDecoder::new();
+    let evs = dec
+        .push(b"\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\0id\ndata: b\n\n")
+        .unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!((evs[0].id.as_str(), evs[0].data.as_str()), ("7", "a"));
+    assert_eq!((evs[1].id.as_str(), evs[1].data.as_str()), ("7", "b"));
+    assert_eq!(SseDecoder::new().push(&[0xff, 0xfe, b'\n']).unwrap_err().code, "bad_utf8");
 }
 
 #[test]
@@ -969,6 +1429,102 @@ fn sdk_negative_vectors_headers_descriptors_receipt_bad_density_and_fdm_unavaila
 }
 
 #[test]
+fn sdk_incremental_pre_eof_sse_chunked_and_raw_split_utf8_multiline_and_early_stop() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    for chunked in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<bool>();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut seen_last_id = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("last-event-id: 0") {
+                    seen_last_id = true;
+                }
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            assert!(seen_last_id, "missing Last-Event-ID header");
+            let write_part = |s: &mut std::net::TcpStream, data: &[u8]| {
+                if chunked {
+                    let _ = write!(s, "{:x}\r\n", data.len());
+                    let _ = s.write_all(data);
+                    let _ = s.write_all(b"\r\n");
+                } else {
+                    let _ = s.write_all(data);
+                }
+                let _ = s.flush();
+            };
+
+            let hdrs = if chunked {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            };
+            stream.write_all(hdrs.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            // Event 1: arrives BEFORE server releases gate or closes TCP!
+            write_part(&mut stream, b":keepalive-initial\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n");
+            // Block until client proves it already decoded Event 1 pre-EOF!
+            gate_rx.recv_timeout(Duration::from_secs(5)).expect("client never received event 1 pre-EOF");
+
+            // Event 2: comment keepalive + multiline data + split 4-byte UTF-8 (U+1F527) and 2-byte UTF-8 (U+00B5) across chunks!
+            let prefix = b":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ";
+            let mu = "\u{00b5}".as_bytes(); // [0xC2, 0xB5]
+            let mid = b"\r\ndata:  line-2 ";
+            let wrench = "\u{1f527}".as_bytes(); // [0xF0, 0x9F, 0x94, 0xA7]
+            write_part(&mut stream, prefix);
+            write_part(&mut stream, &mu[..1]);
+            write_part(&mut stream, &mu[1..]);
+            write_part(&mut stream, mid);
+            write_part(&mut stream, &wrench[..2]);
+            write_part(&mut stream, &wrench[2..]);
+            write_part(&mut stream, b"\r\n\r\n");
+
+            // Hold connection open — client MUST close early without waiting for EOF!
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut probe = [0u8; 1];
+            let peer_closed = matches!(stream.read(&mut probe), Ok(0) | Err(_));
+            let _ = closed_tx.send(peer_closed);
+        });
+
+        let client = Client::new(&format!("http://{addr}"), "tok").unwrap();
+        let mut stream = client.open_event_stream("k-sse", Some("0")).unwrap();
+        let t0 = Instant::now();
+        let ev1 = stream.next().unwrap().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "event 1 waited for EOF");
+        assert_eq!(ev1.id, "1");
+        assert_eq!(ev1.event, "snapshot");
+        assert_eq!(ev1.data, "{\"revision\":1}");
+
+        // Release server to send Event 2 while TCP remains open.
+        gate_tx.send(()).unwrap();
+        let ev2 = stream.next().unwrap().unwrap();
+        assert_eq!(ev2.id, "2");
+        assert_eq!(ev2.event, "progress");
+        assert_eq!(ev2.data, "line-1 \u{00b5}\n line-2 \u{1f527}");
+
+        // Early stop BEFORE server closes TCP.
+        stream.close();
+        drop(stream);
+        assert!(closed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), "server did not observe early close (chunked={chunked})");
+        srv.join().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "requires a running gateway and receipt via HIRAM_TEST_API_URL"]
 fn live_gateway_replay() {
     let url = std::env::var("HIRAM_TEST_API_URL").unwrap();
@@ -987,6 +1543,33 @@ fn live_gateway_replay() {
     let metrics: serde_json::Value = serde_json::from_slice(&metrics_bytes).unwrap();
     assert!(metrics["volumeMm3"].as_f64().unwrap() > 0.0);
     assert!(metrics["areaMm2"].as_f64().unwrap() > 0.0);
+    let mut events = client.open_event_stream(&key, None).unwrap();
+    let first = events.next().expect("expected SSE snapshot event").unwrap();
+    assert_eq!(first.event, "snapshot");
+    let snap: serde_json::Value = serde_json::from_str(&first.data).unwrap();
+    assert_eq!(snap["receiptSha256"].as_str(), Some(expected_receipt.as_str()));
+
+    if let Ok(tamper_url) = std::env::var("HIRAM_TEST_TAMPER_URL") {
+        let tclient = Client::new(&tamper_url, &token).unwrap();
+        // 1. Missing X-Hiram-Receipt-Sha256 header -> digest_mismatch
+        assert_eq!(
+            tclient.get_receipt("missing-header", None).unwrap_err().code,
+            "digest_mismatch"
+        );
+        // 2. Wrong expected receipt digest -> digest_mismatch
+        assert_eq!(
+            tclient
+                .get_receipt("wrong-expected", Some(&"0".repeat(64)))
+                .unwrap_err()
+                .code,
+            "digest_mismatch"
+        );
+        // 3. Altered artifact descriptor in receipt -> digest_mismatch on artifact download
+        assert_eq!(
+            tclient.get_artifact("altered-desc", "metrics").unwrap_err().code,
+            "digest_mismatch"
+        );
+    }
 }
 "#
     .to_string();
@@ -1062,12 +1645,13 @@ class HiramApiError(Exception):
     );
 
     let transport_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
-"""Zero-dependency Python stdlib HTTP, SHA-256 verification, and SSE transport."""
+"""Zero-dependency Python stdlib HTTP, SHA-256 verification, and incremental SSE transport."""
+from collections import deque
 import hashlib
 import json
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from .types import HiramApiError, OperationEvent
 
@@ -1097,31 +1681,162 @@ def verify_bytes(
     return actual
 
 
-def parse_sse_events(raw: str) -> List[OperationEvent]:
-    events: List[OperationEvent] = []
-    event_id = ""
-    event_name = ""
-    data_lines: List[str] = []
-    for line in raw.splitlines():
+class SseDecoder:
+    """Incremental UTF-8-safe Server-Sent Events parser for arbitrary byte chunks."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._started = False
+        self._last_event_id = ""
+        self._event_name = ""
+        self._data_lines: List[str] = []
+        self._has_data = False
+
+    def push(self, chunk: bytes) -> List[OperationEvent]:
+        self._buf.extend(chunk)
+        events: List[OperationEvent] = []
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx < 0:
+                break
+            raw_line = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            ev = self._process_line(raw_line)
+            if ev is not None:
+                events.append(ev)
+        return events
+
+    def finish(self) -> Optional[OperationEvent]:
+        if self._buf:
+            raw_line = bytes(self._buf)
+            self._buf.clear()
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            ev = self._process_line(raw_line)
+            if ev is not None:
+                return ev
+        return self._flush_event()
+
+    def _process_line(self, raw_line: bytes) -> Optional[OperationEvent]:
+        if not self._started:
+            self._started = True
+            if raw_line.startswith(b"\xef\xbb\xbf"):
+                raw_line = raw_line[3:]
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HiramApiError(200, "bad_utf8", str(exc)) from None
         if line == "":
-            if data_lines:
-                events.append(OperationEvent(event_id, event_name or "message", "\n".join(data_lines)))
-                event_id = ""
-                event_name = ""
-                data_lines = []
-            continue
+            return self._flush_event()
         if line.startswith(":"):
-            continue
-        if line.startswith("id:"):
-            event_id = line[3:].strip()
-        elif line.startswith("event:"):
-            event_name = line[6:].strip()
-        elif line.startswith("data:"):
-            val = line[5:]
-            data_lines.append(val[1:] if val.startswith(" ") else val)
-    if data_lines:
-        events.append(OperationEvent(event_id, event_name or "message", "\n".join(data_lines)))
+            return None
+        if ":" in line:
+            field, raw_val = line.split(":", 1)
+            val = raw_val[1:] if raw_val.startswith(" ") else raw_val
+        else:
+            field, val = line, ""
+        if field == "id":
+            if "\x00" not in val:
+                self._last_event_id = val
+        elif field == "event":
+            self._event_name = val
+        elif field == "data":
+            self._data_lines.append(val)
+            self._has_data = True
+        return None
+
+    def _flush_event(self) -> Optional[OperationEvent]:
+        ev_name = self._event_name or "message"
+        self._event_name = ""
+        if not self._has_data:
+            return None
+        self._has_data = False
+        data = "\n".join(self._data_lines)
+        self._data_lines = []
+        return OperationEvent(self._last_event_id, ev_name, data)
+
+
+class EventStream:
+    """Live incremental pre-EOF SSE iterator. Closing tears down the socket immediately."""
+
+    def __init__(self, response: Any) -> None:
+        self._resp = response
+        self._decoder = SseDecoder()
+        self._pending: Deque[OperationEvent] = deque()
+        self._eof = False
+        self._closed = False
+
+    def __enter__(self) -> "EventStream":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __iter__(self) -> Iterator[OperationEvent]:
+        return self
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            resp = self._resp
+            self._resp = None
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+    def __next__(self) -> OperationEvent:
+        if self._pending:
+            return self._pending.popleft()
+        if self._eof or self._closed or self._resp is None:
+            raise StopIteration
+        read_fn = getattr(self._resp, "read1", self._resp.read)
+        while True:
+            chunk = read_fn(4096)
+            if not chunk:
+                self._eof = True
+                self.close()
+                tail = self._decoder.finish()
+                if tail is not None:
+                    return tail
+                raise StopIteration
+            try:
+                events = self._decoder.push(chunk)
+            except Exception:
+                self.close()
+                raise
+            if events:
+                self._pending.extend(events)
+                return self._pending.popleft()
+
+
+def parse_sse_events(raw: str) -> List[OperationEvent]:
+    dec = SseDecoder()
+    events = dec.push(raw.encode("utf-8"))
+    tail = dec.finish()
+    if tail is not None:
+        events.append(tail)
     return events
+
+
+def _decode_http_error(exc: urllib.error.HTTPError) -> HiramApiError:
+    raw = exc.read()
+    try:
+        err = json.loads(raw.decode("utf-8"))["error"]
+        return HiramApiError(
+            exc.code,
+            err.get("code", "http_error"),
+            err.get("message", raw.decode("utf-8", errors="replace")),
+            bool(err.get("retryable", False)),
+        )
+    except Exception:
+        return HiramApiError(exc.code, "http_error", raw.decode("utf-8", errors="replace"))
 
 
 class HttpTransport:
@@ -1150,19 +1865,26 @@ class HttpTransport:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, resp_headers, resp.read()
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            try:
-                err = json.loads(raw.decode("utf-8"))["error"]
-                raise HiramApiError(
-                    exc.code,
-                    err.get("code", "http_error"),
-                    err.get("message", raw.decode("utf-8", errors="replace")),
-                    bool(err.get("retryable", False)),
-                ) from None
-            except HiramApiError:
-                raise
-            except Exception:
-                raise HiramApiError(exc.code, "http_error", raw.decode("utf-8", errors="replace")) from None
+            raise _decode_http_error(exc) from None
+
+    def open_sse_stream(
+        self,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> EventStream:
+        req_headers: Dict[str, str] = {"Accept": "text/event-stream"}
+        if self.token:
+            req_headers["Authorization"] = f"Bearer {self.token}"
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            f"{self.base_url}{path}", headers=req_headers, method="GET"
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
+            return EventStream(resp)
+        except urllib.error.HTTPError as exc:
+            raise _decode_http_error(exc) from None
 "#
     .to_string();
 
@@ -1172,7 +1894,7 @@ import base64
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
-from .transport import HttpTransport, parse_sse_events, verify_bytes
+from .transport import EventStream, HttpTransport, verify_bytes
 from .types import HiramApiError, OperationEvent
 
 
@@ -1415,17 +2137,21 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
-    def stream_events(self, key: str, last_event_id: Optional[str] = None) -> List[OperationEvent]:
+    def iter_events(self, key: str, last_event_id: Optional[str] = None) -> EventStream:
+        """Open a live incremental pre-EOF SSE stream for `key`."""
         hdrs = {"Last-Event-ID": last_event_id} if last_event_id else None
-        _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/events", headers=hdrs)
-        return parse_sse_events(raw.decode("utf-8"))
+        return self._http.open_sse_stream(f"/v1/async/operations/{key}/events", headers=hdrs)
+
+    def stream_events(self, key: str, last_event_id: Optional[str] = None) -> List[OperationEvent]:
+        with self.iter_events(key, last_event_id=last_event_id) as stream:
+            return list(stream)
 "#
     .to_string();
 
     let init_py = r#"# SPDX-License-Identifier: AGPL-3.0-only
 """Hiram Manufacturing Toolchain Python SDK."""
 from .client import HiramClient
-from .transport import parse_sse_events, sha256_hex, verify_bytes
+from .transport import EventStream, SseDecoder, parse_sse_events, sha256_hex, verify_bytes
 from .types import (
     API_VERSION,
     CATALOG_OPERATIONS,
@@ -1442,9 +2168,11 @@ __all__ = [
     "CATALOG_SHA256",
     "OPENAPI_31_SHA256",
     "OPENAPI_32_SHA256",
+    "EventStream",
     "HiramApiError",
     "HiramClient",
     "OperationEvent",
+    "SseDecoder",
     "parse_sse_events",
     "sha256_hex",
     "verify_bytes",
@@ -1456,13 +2184,16 @@ __all__ = [
 import http.server
 import json
 import os
+import socket
 import threading
+import time
 import unittest
 
 from hiram_sdk import (
     CATALOG_OPERATIONS,
     HiramApiError,
     HiramClient,
+    SseDecoder,
     parse_sse_events,
     sha256_hex,
     verify_bytes,
@@ -1496,6 +2227,13 @@ class HiramPythonSdkTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].id, "3")
         self.assertEqual(events[0].event, "snapshot")
+
+        dec = SseDecoder()
+        evs = dec.push(b"\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\x00id\ndata: b\n\n")
+        self.assertEqual([(e.id, e.data) for e in evs], [("7", "a"), ("7", "b")])
+        with self.assertRaises(HiramApiError) as bad_u8:
+            SseDecoder().push(b"\xff\xfe\n")
+        self.assertEqual(bad_u8.exception.code, "bad_utf8")
 
     def test_negative_and_wave2_vectors_offline(self) -> None:
         artifact = b'{"totalMassG":27.0}'
@@ -1588,6 +2326,84 @@ class HiramPythonSdkTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_incremental_pre_eof_sse_chunked_and_raw_split_utf8_and_early_stop(self) -> None:
+        for chunked in (True, False):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.listen(1)
+
+            gate = threading.Event()
+            peer_closed = threading.Event()
+            seen_last_id = [False]
+
+            def serve(chunked: bool = chunked) -> None:
+                conn, _ = sock.accept()
+                try:
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        req += part
+                    if b"last-event-id: 0" in req.lower():
+                        seen_last_id[0] = True
+
+                    def send_part(data: bytes) -> None:
+                        if chunked:
+                            conn.sendall(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                        else:
+                            conn.sendall(data)
+
+                    if chunked:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            b"Transfer-Encoding: chunked\r\n\r\n"
+                        )
+                    else:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            b"Connection: close\r\n\r\n"
+                        )
+                    send_part(b":keepalive\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n")
+                    if not gate.wait(5.0):
+                        return
+                    mu = "\u00b5".encode("utf-8")
+                    wrench = "\U0001f527".encode("utf-8")
+                    send_part(b":comment-between\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ")
+                    send_part(mu[:1])
+                    send_part(mu[1:])
+                    send_part(b"\r\ndata:  line-2 ")
+                    send_part(wrench[:2])
+                    send_part(wrench[2:])
+                    send_part(b"\r\n\r\n")
+                    conn.settimeout(3.0)
+                    try:
+                        if conn.recv(1) == b"":
+                            peer_closed.set()
+                    except OSError:
+                        peer_closed.set()
+                finally:
+                    conn.close()
+                    sock.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            client = HiramClient(f"http://127.0.0.1:{port}", "tok", timeout=5.0)
+            with client.iter_events("k-sse", last_event_id="0") as stream:
+                t0 = time.monotonic()
+                ev1 = next(stream)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertEqual((ev1.id, ev1.event, ev1.data), ("1", "snapshot", '{"revision":1}'))
+                gate.set()
+                ev2 = next(stream)
+                self.assertEqual((ev2.id, ev2.event, ev2.data), ("2", "progress", "line-1 \u00b5\n line-2 \U0001f527"))
+            # Exiting `with` closes early before server sends EOF.
+            self.assertTrue(peer_closed.wait(3.0), f"server did not see early close (chunked={chunked})")
+            self.assertTrue(seen_last_id[0])
+            t.join(timeout=3.0)
+
     def test_live_replay_if_configured(self) -> None:
         url = os.environ.get("HIRAM_TEST_API_URL")
         if not url:
@@ -1607,6 +2423,22 @@ class HiramPythonSdkTest(unittest.TestCase):
         metrics = json.loads(metrics_bytes.decode("utf-8"))
         self.assertGreater(metrics["volumeMm3"], 0.0)
         self.assertGreater(metrics["areaMm2"], 0.0)
+        with client.iter_events(key) as stream:
+            ev = next(stream)
+            self.assertEqual(ev.event, "snapshot")
+            self.assertEqual(json.loads(ev.data)["receiptSha256"], expected_receipt)
+        tamper_url = os.environ.get("HIRAM_TEST_TAMPER_URL")
+        if tamper_url:
+            tclient = HiramClient(tamper_url, os.environ["HIRAM_TEST_API_TOKEN"])
+            with self.assertRaises(HiramApiError) as t1:
+                tclient.get_receipt("missing-header")
+            self.assertEqual(t1.exception.code, "digest_mismatch")
+            with self.assertRaises(HiramApiError) as t2:
+                tclient.get_receipt("wrong-expected", "0" * 64)
+            self.assertEqual(t2.exception.code, "digest_mismatch")
+            with self.assertRaises(HiramApiError) as t3:
+                tclient.get_artifact("altered-desc", "metrics")
+            self.assertEqual(t3.exception.code, "digest_mismatch")
 
 
 if __name__ == "__main__":
@@ -1728,19 +2560,22 @@ type OperationEvent struct {{
     );
 
     let transport_go = r#"// SPDX-License-Identifier: AGPL-3.0-only
-// Hand-checked stdlib HTTP, SHA-256 verification, and SSE transport for hiram-go.
+// Hand-checked stdlib HTTP, SHA-256 verification, and incremental SSE transport for hiram-go.
 package hiram
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type APIError struct {
@@ -1778,46 +2613,196 @@ func VerifyBytes(data []byte, expectedSHA string, expectedLen int) (string, erro
 	return actual, nil
 }
 
+// SSEDecoder incrementally decodes Server-Sent Events across arbitrary byte chunks,
+// preserving split multi-byte UTF-8 sequences, multiline data fields, and comments.
+type SSEDecoder struct {
+	buf         []byte
+	started     bool
+	lastEventID string
+	eventType   string
+	dataLines   []string
+	hasData     bool
+}
+
+func NewSSEDecoder() *SSEDecoder {
+	return &SSEDecoder{}
+}
+
+func (d *SSEDecoder) Push(chunk []byte) ([]OperationEvent, error) {
+	d.buf = append(d.buf, chunk...)
+	var out []OperationEvent
+	for {
+		idx := bytes.IndexByte(d.buf, '\n')
+		if idx < 0 {
+			break
+		}
+		line := d.buf[:idx]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		ev, err := d.processLine(line)
+		d.buf = d.buf[idx+1:]
+		if err != nil {
+			return nil, err
+		}
+		if ev != nil {
+			out = append(out, *ev)
+		}
+	}
+	return out, nil
+}
+
+func (d *SSEDecoder) Finish() (*OperationEvent, error) {
+	if len(d.buf) > 0 {
+		line := d.buf
+		d.buf = nil
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		ev, err := d.processLine(line)
+		if err != nil {
+			return nil, err
+		}
+		if ev != nil {
+			return ev, nil
+		}
+	}
+	return d.flushEvent(), nil
+}
+
+func (d *SSEDecoder) processLine(rawLine []byte) (*OperationEvent, error) {
+	if !d.started {
+		d.started = true
+		rawLine = bytes.TrimPrefix(rawLine, []byte{0xef, 0xbb, 0xbf})
+	}
+	if !utf8.Valid(rawLine) {
+		return nil, &APIError{Status: 200, Code: "bad_utf8", Message: "invalid UTF-8 in SSE stream"}
+	}
+	line := string(rawLine)
+	if line == "" {
+		return d.flushEvent(), nil
+	}
+	if strings.HasPrefix(line, ":") {
+		return nil, nil
+	}
+	field, val := line, ""
+	if idx := strings.IndexByte(line, ':'); idx >= 0 {
+		field = line[:idx]
+		val = strings.TrimPrefix(line[idx+1:], " ")
+	}
+	switch field {
+	case "id":
+		if !strings.ContainsRune(val, '\x00') {
+			d.lastEventID = val
+		}
+	case "event":
+		d.eventType = val
+	case "data":
+		d.dataLines = append(d.dataLines, val)
+		d.hasData = true
+	}
+	return nil, nil
+}
+
+func (d *SSEDecoder) flushEvent() *OperationEvent {
+	evName := d.eventType
+	d.eventType = ""
+	if !d.hasData {
+		return nil
+	}
+	d.hasData = false
+	if evName == "" {
+		evName = "message"
+	}
+	data := strings.Join(d.dataLines, "\n")
+	d.dataLines = nil
+	return &OperationEvent{ID: d.lastEventID, Event: evName, Data: data}
+}
+
 func ParseSSEEvents(raw string) []OperationEvent {
-	var events []OperationEvent
-	var id, event string
-	var data []string
-	flush := func() {
-		if len(data) == 0 {
-			return
-		}
-		ev := event
-		if ev == "" {
-			ev = "message"
-		}
-		events = append(events, OperationEvent{ID: id, Event: ev, Data: strings.Join(data, "\n")})
-		id, event, data = "", "", nil
+	dec := NewSSEDecoder()
+	events, _ := dec.Push([]byte(raw))
+	if last, err := dec.Finish(); err == nil && last != nil {
+		events = append(events, *last)
 	}
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if rest, ok := strings.CutPrefix(line, "id:"); ok {
-			id = strings.TrimSpace(rest)
-		} else if rest, ok := strings.CutPrefix(line, "event:"); ok {
-			event = strings.TrimSpace(rest)
-		} else if rest, ok := strings.CutPrefix(line, "data:"); ok {
-			data = append(data, strings.TrimPrefix(rest, " "))
-		}
-	}
-	flush()
 	return events
 }
 
+// EventStream yields SSE events incrementally before the HTTP connection reaches EOF.
+// Calling Close() cancels the request context and closes the connection immediately.
+type EventStream struct {
+	resp    *http.Response
+	cancel  context.CancelFunc
+	dec     *SSEDecoder
+	pending []OperationEvent
+	eof     bool
+	closed  bool
+	buf     []byte
+}
+
+func (s *EventStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.resp != nil && s.resp.Body != nil {
+		return s.resp.Body.Close()
+	}
+	return nil
+}
+
+func (s *EventStream) Next() (OperationEvent, bool, error) {
+	if len(s.pending) > 0 {
+		ev := s.pending[0]
+		s.pending = s.pending[1:]
+		return ev, true, nil
+	}
+	if s.eof || s.closed {
+		return OperationEvent{}, false, nil
+	}
+	for {
+		n, readErr := s.resp.Body.Read(s.buf)
+		if n > 0 {
+			events, decErr := s.dec.Push(s.buf[:n])
+			if decErr != nil {
+				_ = s.Close()
+				return OperationEvent{}, false, decErr
+			}
+			if len(events) > 0 {
+				if errors.Is(readErr, io.EOF) {
+					s.eof = true
+				}
+				s.pending = append(s.pending, events[1:]...)
+				return events[0], true, nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				s.eof = true
+				_ = s.Close()
+				last, decErr := s.dec.Finish()
+				if decErr != nil {
+					return OperationEvent{}, false, decErr
+				}
+				if last != nil {
+					return *last, true, nil
+				}
+				return OperationEvent{}, false, nil
+			}
+			_ = s.Close()
+			return OperationEvent{}, false, readErr
+		}
+	}
+}
+
 type transport struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL    string
+	token      string
+	http       *http.Client
+	streamHTTP *http.Client
 }
 
 func newTransport(baseURL, token string) *transport {
@@ -1825,6 +2810,36 @@ func newTransport(baseURL, token string) *transport {
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
 		http:    &http.Client{Timeout: 60 * time.Second},
+		streamHTTP: &http.Client{
+			Timeout: 0,
+			Transport: &http.Transport{
+				DisableCompression:    true,
+				ResponseHeaderTimeout: 30 * time.Second,
+			},
+		},
+	}
+}
+
+func decodeHTTPError(status int, raw []byte) error {
+	var envelope struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil && envelope.Error.Code != "" {
+		return &APIError{
+			Status:    status,
+			Code:      envelope.Error.Code,
+			Message:   envelope.Error.Message,
+			Retryable: envelope.Error.Retryable,
+		}
+	}
+	return &APIError{
+		Status:  status,
+		Code:    "http_error",
+		Message: string(raw),
 	}
 }
 
@@ -1853,28 +2868,45 @@ func (t *transport) do(method, path string, headers map[string]string, body []by
 		return resp.StatusCode, resp.Header, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var envelope struct {
-			Error struct {
-				Code      string `json:"code"`
-				Message   string `json:"message"`
-				Retryable bool   `json:"retryable"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(raw, &envelope) == nil && envelope.Error.Code != "" {
-			return resp.StatusCode, resp.Header, raw, &APIError{
-				Status:    resp.StatusCode,
-				Code:      envelope.Error.Code,
-				Message:   envelope.Error.Message,
-				Retryable: envelope.Error.Retryable,
-			}
-		}
-		return resp.StatusCode, resp.Header, raw, &APIError{
-			Status:  resp.StatusCode,
-			Code:    "http_error",
-			Message: string(raw),
-		}
+		return resp.StatusCode, resp.Header, raw, decodeHTTPError(resp.StatusCode, raw)
 	}
 	return resp.StatusCode, resp.Header, raw, nil
+}
+
+func (t *transport) openSSEStream(ctx context.Context, path string, headers map[string]string) (*EventStream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(streamCtx, "GET", t.baseURL+path, nil)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if t.token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := t.streamHTTP.Do(req)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 262144))
+		_ = resp.Body.Close()
+		cancel()
+		return nil, decodeHTTPError(resp.StatusCode, raw)
+	}
+	return &EventStream{
+		resp:   resp,
+		cancel: cancel,
+		dec:    NewSSEDecoder(),
+		buf:    make([]byte, 4096),
+	}, nil
 }
 "#
     .to_string();
@@ -1884,6 +2916,7 @@ func (t *transport) do(method, path string, headers map[string]string, body []by
 package hiram
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -2126,16 +3159,33 @@ func (c *Client) AckOperation(key, receiptSHA string) (*AsyncOperationResponse, 
 	return &out, nil
 }
 
-func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+// OpenEventStream opens a live incremental pre-EOF SSE stream for `key`.
+// Cancel `ctx` or call `stream.Close()` to stop early without waiting for EOF.
+func (c *Client) OpenEventStream(ctx context.Context, key, lastEventID string) (*EventStream, error) {
 	hdrs := map[string]string{}
 	if lastEventID != "" {
 		hdrs["Last-Event-ID"] = lastEventID
 	}
-	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/events", hdrs, nil)
+	return c.tx.openSSEStream(ctx, "/v1/async/operations/"+key+"/events", hdrs)
+}
+
+func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+	stream, err := c.OpenEventStream(context.Background(), key, lastEventID)
 	if err != nil {
 		return nil, err
 	}
-	return ParseSSEEvents(string(raw)), nil
+	defer stream.Close()
+	var events []OperationEvent
+	for {
+		ev, ok, err := stream.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return events, nil
+		}
+		events = append(events, ev)
+	}
 }
 "#
     .to_string();
@@ -2144,12 +3194,17 @@ func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error)
 package hiram
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCatalogAndByteVerification(t *testing.T) {
@@ -2180,6 +3235,14 @@ func TestCatalogAndByteVerification(t *testing.T) {
 	events := ParseSSEEvents(":keepalive\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n")
 	if len(events) != 1 || events[0].ID != "3" || events[0].Event != "snapshot" {
 		t.Fatalf("unexpected SSE events: %+v", events)
+	}
+	dec := NewSSEDecoder()
+	evs, err := dec.Push([]byte("\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\x00id\ndata: b\n\n"))
+	if err != nil || len(evs) != 2 || evs[0].ID != "7" || evs[1].ID != "7" || evs[1].Data != "b" {
+		t.Fatalf("unexpected incremental SSE decode: %v %+v", err, evs)
+	}
+	if _, err := NewSSEDecoder().Push([]byte{0xff, 0xfe, '\n'}); err == nil || err.(*APIError).Code != "bad_utf8" {
+		t.Fatalf("expected bad_utf8 on invalid UTF-8, got %v", err)
 	}
 }
 
@@ -2261,6 +3324,119 @@ func TestNegativeAndWave2VectorsOffline(t *testing.T) {
 	}
 }
 
+func TestIncrementalPreEOFSSEChunkedAndRawSplitUTF8AndEarlyClose(t *testing.T) {
+	for _, chunked := range []bool{true, false} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := make(chan struct{})
+		peerClosed := make(chan bool, 1)
+		seenLastID := make(chan bool, 1)
+
+		go func(chunked bool) {
+			defer ln.Close()
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			rd := bufio.NewReader(conn)
+			gotLastID := false
+			for {
+				line, err := rd.ReadString('\n')
+				if err != nil {
+					break
+				}
+				if strings.HasPrefix(strings.ToLower(line), "last-event-id: 0") {
+					gotLastID = true
+				}
+				if strings.TrimRight(line, "\r\n") == "" {
+					break
+				}
+			}
+			seenLastID <- gotLastID
+
+			writePart := func(b []byte) {
+				if chunked {
+					_, _ = fmt.Fprintf(conn, "%x\r\n", len(b))
+					_, _ = conn.Write(b)
+					_, _ = conn.Write([]byte("\r\n"))
+				} else {
+					_, _ = conn.Write(b)
+				}
+			}
+			if chunked {
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"))
+			} else {
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"))
+			}
+			writePart([]byte(":keepalive\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n"))
+			select {
+			case <-gate:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			mu := []byte("\u00b5")
+			wrench := []byte("\U0001f527")
+			writePart([]byte(":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 "))
+			writePart(mu[:1])
+			writePart(mu[1:])
+			writePart([]byte("\r\ndata:  line-2 "))
+			writePart(wrench[:2])
+			writePart(wrench[2:])
+			writePart([]byte("\r\n\r\n"))
+
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var probe [1]byte
+			_, readErr := conn.Read(probe[:])
+			peerClosed <- (readErr != nil)
+		}(chunked)
+
+		client := NewClient("http://"+ln.Addr().String(), "tok")
+		ctx, cancel := context.WithCancel(context.Background())
+		stream, err := client.OpenEventStream(ctx, "k-sse", "0")
+		if err != nil {
+			cancel()
+			t.Fatalf("chunked=%v open failed: %v", chunked, err)
+		}
+		start := time.Now()
+		ev1, ok, err := stream.Next()
+		if err != nil || !ok {
+			t.Fatalf("chunked=%v event 1 failed: ok=%v err=%v", chunked, ok, err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("chunked=%v event 1 waited for EOF", chunked)
+		}
+		if ev1.ID != "1" || ev1.Event != "snapshot" || ev1.Data != `{"revision":1}` {
+			t.Fatalf("unexpected ev1: %+v", ev1)
+		}
+		close(gate)
+		ev2, ok, err := stream.Next()
+		if err != nil || !ok {
+			t.Fatalf("chunked=%v event 2 failed: ok=%v err=%v", chunked, ok, err)
+		}
+		wantData := "line-1 \u00b5\n line-2 \U0001f527"
+		if ev2.ID != "2" || ev2.Event != "progress" || ev2.Data != wantData {
+			t.Fatalf("unexpected ev2: %+v (want data %q)", ev2, wantData)
+		}
+		// Close/cancel early BEFORE server sends EOF.
+		cancel()
+		_ = stream.Close()
+		select {
+		case closed := <-peerClosed:
+			if !closed {
+				t.Fatalf("chunked=%v server did not detect early close", chunked)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("chunked=%v timed out waiting for server close detection", chunked)
+		}
+		if !<-seenLastID {
+			t.Fatalf("chunked=%v missing Last-Event-ID header", chunked)
+		}
+	}
+}
+
 func TestLiveReplayIfConfigured(t *testing.T) {
 	url := os.Getenv("HIRAM_TEST_API_URL")
 	if url == "" {
@@ -2298,6 +3474,33 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	}
 	if metrics.VolumeMm3 <= 0 || metrics.AreaMm2 <= 0 {
 		t.Fatalf("unexpected metrics: %+v", metrics)
+	}
+	stream, err := client.OpenEventStream(context.Background(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	ev, ok, err := stream.Next()
+	if err != nil || !ok || ev.Event != "snapshot" {
+		t.Fatalf("unexpected live SSE snapshot: ok=%v err=%v ev=%+v", ok, err, ev)
+	}
+	var snap struct {
+		ReceiptSHA256 string `json:"receiptSha256"`
+	}
+	if err := json.Unmarshal([]byte(ev.Data), &snap); err != nil || snap.ReceiptSHA256 != expectedReceipt {
+		t.Fatalf("unexpected SSE snapshot receipt: %v %s", err, ev.Data)
+	}
+	if tamperURL := os.Getenv("HIRAM_TEST_TAMPER_URL"); tamperURL != "" {
+		tclient := NewClient(tamperURL, os.Getenv("HIRAM_TEST_API_TOKEN"))
+		if _, err := tclient.GetReceipt("missing-header", ""); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper missing header not rejected: %v", err)
+		}
+		if _, err := tclient.GetReceipt("wrong-expected", strings.Repeat("0", 64)); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper wrong expected receipt not rejected: %v", err)
+		}
+		if _, _, err := tclient.GetArtifact("altered-desc", "metrics"); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper altered artifact descriptor not rejected: %v", err)
+		}
 	}
 }
 "#
@@ -2433,7 +3636,7 @@ export interface OperationEvent {{
     );
 
     let transport_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
-// Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
+// Hand-checked zero-dependency fetch, SHA-256 verification, and incremental SSE transport for @hiram/sdk.
 import { createHash } from "node:crypto";
 import type { OperationEvent } from "./types.ts";
 
@@ -2478,34 +3681,125 @@ export function verifyBytes(
   return actual;
 }
 
-export function parseSseEvents(raw: string): OperationEvent[] {
-  const events: OperationEvent[] = [];
-  let id = "";
-  let event = "";
-  let data: string[] = [];
-  const flush = (): void => {
-    if (data.length === 0) return;
-    events.push({ id, event: event || "message", data: data.join("\n") });
-    id = "";
-    event = "";
-    data = [];
-  };
-  for (const rawLine of raw.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (line === "") {
-      flush();
-      continue;
+/**
+ * Incremental UTF-8-safe Server-Sent Events parser for arbitrary byte chunks,
+ * preserving split multi-byte UTF-8 sequences, multiline `data:` fields, and comments.
+ */
+export class SseDecoder {
+  private buf: Uint8Array = new Uint8Array(0);
+  private started = false;
+  private lastEventId = "";
+  private eventType = "";
+  private dataLines: string[] = [];
+  private hasData = false;
+  private readonly utf8 = new TextDecoder("utf-8", { fatal: true });
+
+  push(chunk: Uint8Array): OperationEvent[] {
+    if (chunk.byteLength === 0) return [];
+    const merged = new Uint8Array(this.buf.byteLength + chunk.byteLength);
+    merged.set(this.buf, 0);
+    merged.set(chunk, this.buf.byteLength);
+    this.buf = merged;
+
+    const events: OperationEvent[] = [];
+    let start = 0;
+    for (let i = 0; i < this.buf.byteLength; i++) {
+      if (this.buf[i] === 0x0a) {
+        let end = i;
+        if (end > start && this.buf[end - 1] === 0x0d) end--;
+        const ev = this.processLine(this.buf.subarray(start, end));
+        if (ev) events.push(ev);
+        start = i + 1;
+      }
     }
-    if (line.startsWith(":")) continue;
-    if (line.startsWith("id:")) id = line.slice(3).trim();
-    else if (line.startsWith("event:")) event = line.slice(6).trim();
-    else if (line.startsWith("data:")) {
-      const rest = line.slice(5);
-      data.push(rest.startsWith(" ") ? rest.slice(1) : rest);
-    }
+    this.buf = start > 0 ? this.buf.slice(start) : this.buf;
+    return events;
   }
-  flush();
+
+  finish(): OperationEvent | null {
+    if (this.buf.byteLength > 0) {
+      let end = this.buf.byteLength;
+      if (this.buf[end - 1] === 0x0d) end--;
+      const tail = this.buf.subarray(0, end);
+      this.buf = new Uint8Array(0);
+      const ev = this.processLine(tail);
+      if (ev) return ev;
+    }
+    return this.flushEvent();
+  }
+
+  private processLine(rawLine: Uint8Array): OperationEvent | null {
+    let slice = rawLine;
+    if (!this.started) {
+      this.started = true;
+      if (
+        slice.byteLength >= 3 &&
+        slice[0] === 0xef &&
+        slice[1] === 0xbb &&
+        slice[2] === 0xbf
+      ) {
+        slice = slice.subarray(3);
+      }
+    }
+    let line: string;
+    try {
+      line = this.utf8.decode(slice);
+    } catch (err) {
+      throw new HiramApiError(200, "bad_utf8", String(err));
+    }
+    if (line === "") return this.flushEvent();
+    if (line.startsWith(":")) return null;
+    const colon = line.indexOf(":");
+    const field = colon >= 0 ? line.slice(0, colon) : line;
+    const rawVal = colon >= 0 ? line.slice(colon + 1) : "";
+    const val = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
+    if (field === "id") {
+      if (!val.includes("\0")) this.lastEventId = val;
+    } else if (field === "event") {
+      this.eventType = val;
+    } else if (field === "data") {
+      this.dataLines.push(val);
+      this.hasData = true;
+    }
+    return null;
+  }
+
+  private flushEvent(): OperationEvent | null {
+    const evName = this.eventType || "message";
+    this.eventType = "";
+    if (!this.hasData) return null;
+    this.hasData = false;
+    const data = this.dataLines.join("\n");
+    this.dataLines = [];
+    return { id: this.lastEventId, event: evName, data };
+  }
+}
+
+export function parseSseEvents(raw: string): OperationEvent[] {
+  const dec = new SseDecoder();
+  const events = dec.push(new TextEncoder().encode(raw));
+  const tail = dec.finish();
+  if (tail) events.push(tail);
   return events;
+}
+
+function decodeApiError(status: number, bytes: Uint8Array): HiramApiError {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+      error?: { code?: string; message?: string; retryable?: boolean };
+    };
+    if (parsed.error?.code) {
+      return new HiramApiError(
+        status,
+        parsed.error.code,
+        parsed.error.message ?? "",
+        Boolean(parsed.error.retryable),
+      );
+    }
+  } catch {
+    // Fall through to generic http_error.
+  }
+  return new HiramApiError(status, "http_error", new TextDecoder().decode(bytes));
 }
 
 export interface RawResponse {
@@ -2538,24 +3832,76 @@ export class HttpTransport {
     });
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (!res.ok) {
-      try {
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
-          error?: { code?: string; message?: string; retryable?: boolean };
-        };
-        if (parsed.error?.code) {
-          throw new HiramApiError(
-            res.status,
-            parsed.error.code,
-            parsed.error.message ?? "",
-            Boolean(parsed.error.retryable),
-          );
-        }
-      } catch (err) {
-        if (err instanceof HiramApiError) throw err;
-      }
-      throw new HiramApiError(res.status, "http_error", new TextDecoder().decode(bytes));
+      throw decodeApiError(res.status, bytes);
     }
     return { status: res.status, headers: res.headers, bytes };
+  }
+
+  async *openSseStream(
+    path: string,
+    headers: Record<string, string> = {},
+    signal?: AbortSignal,
+  ): AsyncGenerator<OperationEvent, void, void> {
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const reqHeaders: Record<string, string> = {
+      Accept: "text/event-stream",
+      ...headers,
+    };
+    if (this.token) reqHeaders["Authorization"] = `Bearer ${this.token}`;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let finished = false;
+    try {
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method: "GET",
+        headers: reqHeaders,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        throw decodeApiError(res.status, bytes);
+      }
+      if (!res.body) {
+        finished = true;
+        return;
+      }
+      reader = res.body.getReader();
+      const decoder = new SseDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          finished = true;
+          const tail = decoder.finish();
+          if (tail) yield tail;
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          for (const ev of decoder.push(value)) {
+            yield ev;
+          }
+        }
+      }
+    } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (!finished) {
+        controller.abort();
+      }
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancellation errors during teardown.
+        }
+        reader.releaseLock();
+      }
+    }
   }
 }
 "#
@@ -2563,7 +3909,7 @@ export class HttpTransport {
 
     let client_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
-import { HiramApiError, HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import { HiramApiError, HttpTransport, verifyBytes } from "./transport.ts";
 import type {
   ArtifactDescriptor,
   AsyncOperationResponse,
@@ -2776,11 +4122,25 @@ export class HiramClient {
     return decodeJson<AsyncOperationResponse>(res.bytes);
   }
 
-  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+  /**
+   * Open a live incremental pre-EOF SSE stream for `key`.
+   * Breaking out of `for await` or aborting `options.signal` closes the stream immediately.
+   */
+  iterEvents(
+    key: string,
+    options?: { lastEventId?: string; signal?: AbortSignal },
+  ): AsyncGenerator<OperationEvent, void, void> {
     const hdrs: Record<string, string> = {};
-    if (lastEventId) hdrs["Last-Event-ID"] = lastEventId;
-    const res = await this.tx.request("GET", `/v1/async/operations/${key}/events`, hdrs);
-    return parseSseEvents(new TextDecoder().decode(res.bytes));
+    if (options?.lastEventId) hdrs["Last-Event-ID"] = options.lastEventId;
+    return this.tx.openSseStream(`/v1/async/operations/${key}/events`, hdrs, options?.signal);
+  }
+
+  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+    const events: OperationEvent[] = [];
+    for await (const ev of this.iterEvents(key, { lastEventId })) {
+      events.push(ev);
+    }
+    return events;
   }
 }
 "#
@@ -2789,7 +4149,7 @@ export class HiramClient {
     let index_ts = r#"// SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen.
 export { HiramClient } from "./client.ts";
-export { HiramApiError, parseSseEvents, sha256Hex, verifyBytes } from "./transport.ts";
+export { HiramApiError, SseDecoder, parseSseEvents, sha256Hex, verifyBytes } from "./transport.ts";
 export {
   API_VERSION,
   CATALOG_OPERATIONS,
@@ -2812,12 +4172,14 @@ export type {
     let test_mts = r#"// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
   CATALOG_OPERATIONS,
   HiramApiError,
   HiramClient,
+  SseDecoder,
   parseSseEvents,
   sha256Hex,
   verifyBytes,
@@ -2854,6 +4216,22 @@ test("catalog metadata and byte verification", () => {
   assert.equal(events.length, 1);
   assert.equal(events[0].id, "3");
   assert.equal(events[0].event, "snapshot");
+
+  const dec = new SseDecoder();
+  const evs = dec.push(
+    new Uint8Array([
+      0xef, 0xbb, 0xbf,
+      ...new TextEncoder().encode("id: 7\ndata: a\n\n:keepalive\n\nid: bad\0id\ndata: b\n\n"),
+    ]),
+  );
+  assert.deepEqual(
+    evs.map((e) => [e.id, e.data]),
+    [["7", "a"], ["7", "b"]],
+  );
+  assert.throws(
+    () => new SseDecoder().push(new Uint8Array([0xff, 0xfe, 0x0a])),
+    (err: unknown) => err instanceof HiramApiError && err.code === "bad_utf8",
+  );
 });
 
 test("negative and wave 2 vectors offline", async () => {
@@ -2938,6 +4316,113 @@ test("negative and wave 2 vectors offline", async () => {
   }
 });
 
+test("incremental pre-EOF SSE streaming (chunked + raw, split UTF-8, multiline, early stop)", async () => {
+  for (const chunked of [true, false]) {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let markClosed!: () => void;
+    const peerClosed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    let seenLastId = false;
+
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      let reqBuf = "";
+      const onData = (chunk: Buffer): void => {
+        reqBuf += chunk.toString("utf8");
+        if (!reqBuf.includes("\r\n\r\n")) return;
+        socket.off("data", onData);
+        if (reqBuf.toLowerCase().includes("last-event-id: 0")) {
+          seenLastId = true;
+        }
+        const writePart = (data: Uint8Array | string): void => {
+          const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+          if (chunked) {
+            socket.write(`${buf.byteLength.toString(16)}\r\n`);
+            socket.write(buf);
+            socket.write("\r\n");
+          } else {
+            socket.write(buf);
+          }
+        };
+        if (chunked) {
+          socket.write(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+          );
+        } else {
+          socket.write(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+          );
+        }
+        writePart(':keepalive\n\nid: 1\nevent: snapshot\ndata: {"revision":1}\n\n');
+        void gate.then(() => {
+          const mu = Buffer.from("\u00b5", "utf8");
+          const wrench = Buffer.from("\u{1f527}", "utf8");
+          writePart(":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ");
+          writePart(mu.subarray(0, 1));
+          writePart(mu.subarray(1));
+          writePart("\r\ndata:  line-2 ");
+          writePart(wrench.subarray(0, 2));
+          writePart(wrench.subarray(2));
+          writePart("\r\n\r\n");
+        });
+      };
+      socket.on("data", onData);
+      socket.on("error", () => markClosed());
+      socket.on("close", () => markClosed());
+      socket.on("end", () => markClosed());
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const client = new HiramClient(`http://127.0.0.1:${port}`, "tok");
+      const received: Array<{ id: string; event: string; data: string }> = [];
+      const startedAt = Date.now();
+      for await (const ev of client.iterEvents("k-sse", { lastEventId: "0" })) {
+        received.push(ev);
+        if (received.length === 1) {
+          assert.ok(Date.now() - startedAt < 2000, "event 1 waited for EOF");
+          assert.deepEqual(ev, { id: "1", event: "snapshot", data: '{"revision":1}' });
+          releaseGate();
+        } else if (received.length === 2) {
+          assert.deepEqual(ev, {
+            id: "2",
+            event: "progress",
+            data: "line-1 \u00b5\n line-2 \u{1f527}",
+          });
+          // Break early BEFORE server sends EOF!
+          break;
+        }
+      }
+      assert.equal(received.length, 2);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          peerClosed,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`server did not see early close (chunked=${chunked})`)),
+              3000,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      assert.ok(seenLastId, "missing Last-Event-ID header");
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+});
+
 test("live gateway replay if configured", async (t) => {
   const url = process.env["HIRAM_TEST_API_URL"];
   if (!url) return t.skip("HIRAM_TEST_API_URL is unset");
@@ -2958,6 +4443,26 @@ test("live gateway replay if configured", async (t) => {
   };
   assert.ok(metrics.volumeMm3 > 0);
   assert.ok(metrics.areaMm2 > 0);
+  let sawSnapshot = false;
+  for await (const ev of client.iterEvents(key)) {
+    assert.equal(ev.event, "snapshot");
+    const snap = JSON.parse(ev.data) as { receiptSha256?: string };
+    assert.equal(snap.receiptSha256, expectedReceipt);
+    sawSnapshot = true;
+    break;
+  }
+  assert.ok(sawSnapshot, "expected live SSE snapshot");
+  const tamperUrl = process.env["HIRAM_TEST_TAMPER_URL"];
+  if (tamperUrl) {
+    const tclient = new HiramClient(tamperUrl, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
+    await assert.rejects(tclient.getReceipt("missing-header"), { code: "digest_mismatch" });
+    await assert.rejects(tclient.getReceipt("wrong-expected", "0".repeat(64)), {
+      code: "digest_mismatch",
+    });
+    await assert.rejects(tclient.getArtifact("altered-desc", "metrics"), {
+      code: "digest_mismatch",
+    });
+  }
 });
 "#
     .to_string();

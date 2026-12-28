@@ -2,13 +2,16 @@
 import http.server
 import json
 import os
+import socket
 import threading
+import time
 import unittest
 
 from hiram_sdk import (
     CATALOG_OPERATIONS,
     HiramApiError,
     HiramClient,
+    SseDecoder,
     parse_sse_events,
     sha256_hex,
     verify_bytes,
@@ -42,6 +45,13 @@ class HiramPythonSdkTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].id, "3")
         self.assertEqual(events[0].event, "snapshot")
+
+        dec = SseDecoder()
+        evs = dec.push(b"\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\x00id\ndata: b\n\n")
+        self.assertEqual([(e.id, e.data) for e in evs], [("7", "a"), ("7", "b")])
+        with self.assertRaises(HiramApiError) as bad_u8:
+            SseDecoder().push(b"\xff\xfe\n")
+        self.assertEqual(bad_u8.exception.code, "bad_utf8")
 
     def test_negative_and_wave2_vectors_offline(self) -> None:
         artifact = b'{"totalMassG":27.0}'
@@ -134,6 +144,84 @@ class HiramPythonSdkTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_incremental_pre_eof_sse_chunked_and_raw_split_utf8_and_early_stop(self) -> None:
+        for chunked in (True, False):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.listen(1)
+
+            gate = threading.Event()
+            peer_closed = threading.Event()
+            seen_last_id = [False]
+
+            def serve(chunked: bool = chunked) -> None:
+                conn, _ = sock.accept()
+                try:
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        req += part
+                    if b"last-event-id: 0" in req.lower():
+                        seen_last_id[0] = True
+
+                    def send_part(data: bytes) -> None:
+                        if chunked:
+                            conn.sendall(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                        else:
+                            conn.sendall(data)
+
+                    if chunked:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            b"Transfer-Encoding: chunked\r\n\r\n"
+                        )
+                    else:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                            b"Connection: close\r\n\r\n"
+                        )
+                    send_part(b":keepalive\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n")
+                    if not gate.wait(5.0):
+                        return
+                    mu = "\u00b5".encode("utf-8")
+                    wrench = "\U0001f527".encode("utf-8")
+                    send_part(b":comment-between\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 ")
+                    send_part(mu[:1])
+                    send_part(mu[1:])
+                    send_part(b"\r\ndata:  line-2 ")
+                    send_part(wrench[:2])
+                    send_part(wrench[2:])
+                    send_part(b"\r\n\r\n")
+                    conn.settimeout(3.0)
+                    try:
+                        if conn.recv(1) == b"":
+                            peer_closed.set()
+                    except OSError:
+                        peer_closed.set()
+                finally:
+                    conn.close()
+                    sock.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            client = HiramClient(f"http://127.0.0.1:{port}", "tok", timeout=5.0)
+            with client.iter_events("k-sse", last_event_id="0") as stream:
+                t0 = time.monotonic()
+                ev1 = next(stream)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertEqual((ev1.id, ev1.event, ev1.data), ("1", "snapshot", '{"revision":1}'))
+                gate.set()
+                ev2 = next(stream)
+                self.assertEqual((ev2.id, ev2.event, ev2.data), ("2", "progress", "line-1 \u00b5\n line-2 \U0001f527"))
+            # Exiting `with` closes early before server sends EOF.
+            self.assertTrue(peer_closed.wait(3.0), f"server did not see early close (chunked={chunked})")
+            self.assertTrue(seen_last_id[0])
+            t.join(timeout=3.0)
+
     def test_live_replay_if_configured(self) -> None:
         url = os.environ.get("HIRAM_TEST_API_URL")
         if not url:
@@ -153,6 +241,22 @@ class HiramPythonSdkTest(unittest.TestCase):
         metrics = json.loads(metrics_bytes.decode("utf-8"))
         self.assertGreater(metrics["volumeMm3"], 0.0)
         self.assertGreater(metrics["areaMm2"], 0.0)
+        with client.iter_events(key) as stream:
+            ev = next(stream)
+            self.assertEqual(ev.event, "snapshot")
+            self.assertEqual(json.loads(ev.data)["receiptSha256"], expected_receipt)
+        tamper_url = os.environ.get("HIRAM_TEST_TAMPER_URL")
+        if tamper_url:
+            tclient = HiramClient(tamper_url, os.environ["HIRAM_TEST_API_TOKEN"])
+            with self.assertRaises(HiramApiError) as t1:
+                tclient.get_receipt("missing-header")
+            self.assertEqual(t1.exception.code, "digest_mismatch")
+            with self.assertRaises(HiramApiError) as t2:
+                tclient.get_receipt("wrong-expected", "0" * 64)
+            self.assertEqual(t2.exception.code, "digest_mismatch")
+            with self.assertRaises(HiramApiError) as t3:
+                tclient.get_artifact("altered-desc", "metrics")
+            self.assertEqual(t3.exception.code, "digest_mismatch")
 
 
 if __name__ == "__main__":
