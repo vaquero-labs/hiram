@@ -6,8 +6,17 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hiram-gateway = { path = "../crates/gateway" }
 hiram-orca = { path = "../workers/orca" }
-hiram-cam = { path = "../workers/cam" }
+hiram-cam = { path = "../workers/cam", default-features = false }
+
+[dev-dependencies]
+hiram-wire = { path = "../crates/wire" }
+serde_json.workspace = true
+
+[features]
+default = ["native-occt"]
+native-occt = ["hiram-cam/native-occt"]
 
 [[bin]]
 name = "hiram"

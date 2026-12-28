@@ -1,0 +1,143 @@
+// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
+use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    transport: Transport,
+}
+
+impl Client {
+    pub fn new(base_url: &str, token: &str) -> Result<Self, ClientError> {
+        Ok(Self { transport: Transport::new(base_url, token)? })
+    }
+
+    pub fn capabilities(&self) -> Result<CapabilitiesResponse, ClientError> {
+        let resp = self.transport.send("GET", "/v1/capabilities", &[], None, &[])?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_analyze(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/analyze", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_volume(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step", "outputUnit": "mm3"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/volume", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_surface_area(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step", "outputUnit": "mm2"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/surface-area", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_convert(&self, key: &str, target_format: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": "preview-v1"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_convert_from_analysis(&self, key: &str, source_analysis_key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": "glb", "sourceAnalysisKey": source_analysis_key, "policy": "preview-v1"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn cam_verify(&self, key: &str, program: &[u8], context: &[u8], reference: Option<&[u8]>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = json!({"programBase64": base64_encode(program), "contextBase64": base64_encode(context)});
+        if let Some(r) = reference {
+            obj["referenceBase64"] = json!(base64_encode(r));
+        }
+        let body = serde_json::to_vec(&obj).unwrap();
+        let resp = self.transport.send("POST", "/v1/cam/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn fdm_slice(&self, key: &str, project: &[u8], plate: u8, plan_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"projectBase64": base64_encode(project), "plate": plate, "planSha256": plan_sha256})).unwrap();
+        let resp = self.transport.send("POST", "/v1/fdm/slice", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn lookup_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}"), &[], None, &[])?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn cancel_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let resp = self.transport.send("POST", &format!("/v1/async/operations/{key}/cancel"), &[], Some("application/json"), b"{}")?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    /// Fetch raw receipt bytes and verify SHA-256 before returning.
+    pub fn get_receipt(&self, key: &str, expected_sha256: Option<&str>) -> Result<Vec<u8>, ClientError> {
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/receipt"), &[], None, &[])?;
+        verify_bytes(&resp.body, expected_sha256.or_else(|| resp.header("x-hiram-receipt-sha256")), None)?;
+        Ok(resp.body)
+    }
+
+    /// Fetch raw artifact bytes for `role` and strictly verify digest and byte length against the receipt.
+    pub fn get_artifact(&self, key: &str, role: &str) -> Result<(Vec<u8>, String), ClientError> {
+        let receipt_bytes = self.get_receipt(key, None)?;
+        let receipt: Value = serde_json::from_slice(&receipt_bytes).map_err(|e| decode_err(200, e))?;
+        let item = receipt["artifacts"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|a| a["role"].as_str() == Some(role)))
+            .ok_or_else(|| ClientError { status: 404, code: "not_found".into(), message: format!("role {role} missing"), retryable: false })?;
+        let expected_sha = item["sha256"].as_str();
+        let expected_len = item["bytes"].as_u64().map(|n| n as usize);
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/artifacts/{role}"), &[], None, &[])?;
+        let actual = verify_bytes(&resp.body, expected_sha, expected_len)?;
+        Ok((resp.body, actual))
+    }
+
+    pub fn ack_operation(&self, key: &str, receipt_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"receiptSha256": receipt_sha256})).unwrap();
+        let resp = self.transport.send("POST", &format!("/v1/async/operations/{key}/ack"), &[], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+        let mut hdrs = Vec::new();
+        if let Some(id) = last_event_id {
+            hdrs.push(("Last-Event-ID", id));
+        }
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/events"), &hdrs, None, &[])?;
+        let text = String::from_utf8(resp.body).map_err(|e| ClientError { status: 200, code: "bad_utf8".into(), message: e.to_string(), retryable: false })?;
+        Ok(parse_sse_events(&text))
+    }
+}
+
+pub fn verify_bytes(bytes: &[u8], expected_sha: Option<&str>, expected_len: Option<usize>) -> Result<String, ClientError> {
+    if let Some(len) = expected_len
+        && bytes.len() != len
+    {
+        return Err(ClientError {
+            status: 200,
+            code: "digest_mismatch".into(),
+            message: format!("length mismatch: expected {len}, got {}", bytes.len()),
+            retryable: false,
+        });
+    }
+    let actual = sha256_hex(bytes);
+    if let Some(exp) = expected_sha
+        && actual != exp
+    {
+        return Err(ClientError {
+            status: 200,
+            code: "digest_mismatch".into(),
+            message: format!("sha256 mismatch: expected {exp}, got {actual}"),
+            retryable: false,
+        });
+    }
+    Ok(actual)
+}
+
+fn decode_err(status: u16, e: serde_json::Error) -> ClientError {
+    ClientError { status, code: "decode_error".into(), message: e.to_string(), retryable: false }
+}

@@ -1,0 +1,2246 @@
+//! Deterministic offline code generator for OpenAPI 3.1/3.2, JSON Schemas,
+//! and multi-language SDKs (`sdk/rust`, `sdk/python`, `sdk/go`, `sdk/ts`)
+//! from the single `hiram_wire::CATALOG`.
+use crate::schema::{API_VERSION, OpenApiDialect, emit_openapi_json, write_schema_bundle};
+use hiram_wire::{CATALOG, sha256_hex};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct GeneratedManifest {
+    pub openapi_31_sha256: String,
+    pub openapi_32_sha256: String,
+    pub catalog_sha256: String,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Regenerate `openapi/` and `sdk/{rust,python,go,ts}/` deterministically under `root_dir`.
+/// Calling this twice into two clean directories produces byte-identical trees.
+pub fn generate_all(root_dir: &Path) -> io::Result<GeneratedManifest> {
+    let openapi_dir = root_dir.join("openapi");
+    let schema_digests = write_schema_bundle(&openapi_dir)?;
+    let o31_sha = schema_digests
+        .get("openapi-3.1.json")
+        .cloned()
+        .unwrap_or_else(|| sha256_hex(emit_openapi_json(OpenApiDialect::V31).as_bytes()));
+    let o32_sha = schema_digests
+        .get("openapi-3.2.json")
+        .cloned()
+        .unwrap_or_else(|| sha256_hex(emit_openapi_json(OpenApiDialect::V32).as_bytes()));
+    let cat_sha = schema_digests.get("catalog.json").cloned().unwrap_or_default();
+
+    let mut files = BTreeMap::new();
+    for (rel, sha) in schema_digests {
+        files.insert(format!("openapi/{rel}"), sha);
+    }
+
+    let write_file = |files: &mut BTreeMap<String, String>, rel: &str, content: &str| -> io::Result<()> {
+        let full = root_dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, content.as_bytes())?;
+        files.insert(rel.to_string(), sha256_hex(content.as_bytes()));
+        Ok(())
+    };
+
+    // 1. Rust SDK (`sdk/rust`)
+    for (rel, content) in generate_rust_sdk(&o31_sha, &o32_sha, &cat_sha) {
+        write_file(&mut files, &format!("sdk/rust/{rel}"), &content)?;
+    }
+
+    // 2. Python SDK (`sdk/python`)
+    for (rel, content) in generate_python_sdk(&o31_sha, &o32_sha, &cat_sha) {
+        write_file(&mut files, &format!("sdk/python/{rel}"), &content)?;
+    }
+
+    // 3. Go SDK (`sdk/go`)
+    for (rel, content) in generate_go_sdk(&o31_sha, &o32_sha, &cat_sha) {
+        write_file(&mut files, &format!("sdk/go/{rel}"), &content)?;
+    }
+
+    // 4. TypeScript SDK (`sdk/ts`)
+    for (rel, content) in generate_ts_sdk(&o31_sha, &o32_sha, &cat_sha) {
+        write_file(&mut files, &format!("sdk/ts/{rel}"), &content)?;
+    }
+
+    Ok(GeneratedManifest {
+        openapi_31_sha256: o31_sha,
+        openapi_32_sha256: o32_sha,
+        catalog_sha256: cat_sha,
+        files,
+    })
+}
+
+fn generate_rust_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
+    let cargo_toml = format!(
+        r#"# Generated deterministically by hiram-gateway::codegen. Do not edit manually.
+[package]
+name = "hiram-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+"#
+    );
+
+    let mut op_entries = String::new();
+    for op in CATALOG {
+        op_entries.push_str(&format!(
+            "    CatalogOp {{ id: {:?}, method: {:?}, path: {:?}, sse_only: {} }},\n",
+            op.id, op.method, op.path, op.sse_only
+        ));
+    }
+
+    let types_rs = format!(
+        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+// API version: {API_VERSION}
+use serde::{{Deserialize, Serialize}};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const API_VERSION: &str = {API_VERSION:?};
+pub const OPENAPI_31_SHA256: &str = {o31_sha:?};
+pub const OPENAPI_32_SHA256: &str = {o32_sha:?};
+pub const CATALOG_SHA256: &str = {cat_sha:?};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogOp {{
+    pub id: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub sse_only: bool,
+}}
+
+pub const CATALOG_OPERATIONS: &[CatalogOp] = &[
+{op_entries}];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDescriptor {{
+    pub kind: String,
+    pub sha256: String,
+    pub bytes: usize,
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDescriptor {{
+    pub role: String,
+    pub sha256: String,
+    pub bytes: usize,
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationLinks {{
+    pub self_href: String,
+    pub receipt_href: String,
+    pub cancel_href: String,
+    pub ack_href: String,
+    pub events_href: String,
+    pub artifact_hrefs: BTreeMap<String, String>,
+}}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncOperationResponse {{
+    pub key: String,
+    pub operation: String,
+    pub profile: String,
+    pub authority: String,
+    pub worker_key: String,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    pub manifest_sha256: String,
+    pub status: String,
+    #[serde(default)]
+    pub worker_state: Option<String>,
+    pub revision: u64,
+    pub execution: u32,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub availability: Option<String>,
+    #[serde(default)]
+    pub receipt_sha256: Option<String>,
+    pub pins: Value,
+    pub options: Value,
+    pub inputs: Vec<SourceDescriptor>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactDescriptor>,
+    #[serde(default)]
+    pub projection: Option<Value>,
+    pub links: OperationLinks,
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesResponse {{
+    pub api_version: String,
+    pub principal: String,
+    pub open_api_31_url: String,
+    pub open_api_32_url: String,
+    pub profiles: BTreeMap<String, Value>,
+    pub operations: Vec<Value>,
+    pub unavailable_operations: Vec<Value>,
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiErrorDetail {{
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub status: u16,
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationEvent {{
+    pub id: String,
+    pub event: String,
+    pub data: String,
+}}
+"#
+    );
+
+    let transport_rs = r#"// Hand-checked zero-dependency HTTP/1.1, SHA-256, base64, and SSE transport for hiram-client.
+use crate::types::{ApiErrorDetail, OperationEvent};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {} ({}): {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Transport {
+    host_port: String,
+    token: String,
+    timeout: Duration,
+}
+
+impl Transport {
+    pub fn new(base_url: &str, token: &str) -> Result<Self, ClientError> {
+        let trimmed = base_url.trim_end_matches('/');
+        let rest = trimmed.strip_prefix("http://").ok_or_else(|| ClientError {
+            status: 0,
+            code: "bad_url".into(),
+            message: format!("expected http:// URL, got {base_url}"),
+            retryable: false,
+        })?;
+        let host_port = rest.split('/').next().unwrap_or("").to_string();
+        if host_port.is_empty() {
+            return Err(ClientError {
+                status: 0,
+                code: "bad_url".into(),
+                message: "empty host:port".into(),
+                retryable: false,
+            });
+        }
+        Ok(Self {
+            host_port,
+            token: token.to_string(),
+            timeout: Duration::from_secs(60),
+        })
+    }
+
+    pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<RawHttpResponse, ClientError> {
+        let mut stream = TcpStream::connect(&self.host_port).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host_port
+        );
+        if !self.token.is_empty() {
+            head.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
+        }
+        if let Some(ct) = content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(body))
+            .and_then(|_| stream.flush())
+            .map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).map_err(|e| ClientError {
+            status: 0,
+            code: "transport".into(),
+            message: e.to_string(),
+            retryable: true,
+        })?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ClientError {
+                status: 0,
+                code: "bad_response".into(),
+                message: format!("invalid status line: {status_line:?}"),
+                retryable: false,
+            })?;
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let mut resp_body = Vec::new();
+        if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            loop {
+                let mut sz = String::new();
+                reader.read_line(&mut sz).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                let hex = sz.trim().split(';').next().unwrap_or("");
+                let len = usize::from_str_radix(hex, 16).map_err(|_| ClientError {
+                    status: 0,
+                    code: "bad_response".into(),
+                    message: format!("invalid chunk size `{hex}`"),
+                    retryable: false,
+                })?;
+                if len == 0 {
+                    break;
+                }
+                let start = resp_body.len();
+                resp_body.resize(start + len, 0);
+                reader.read_exact(&mut resp_body[start..]).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).map_err(|e| ClientError {
+                    status: 0,
+                    code: "transport".into(),
+                    message: e.to_string(),
+                    retryable: true,
+                })?;
+            }
+        } else if let Some(cl) = headers.get("content-length") {
+            let len: usize = cl.parse().unwrap_or(0);
+            resp_body.resize(len, 0);
+            reader.read_exact(&mut resp_body).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+        } else {
+            reader.read_to_end(&mut resp_body).map_err(|e| ClientError {
+                status: 0,
+                code: "transport".into(),
+                message: e.to_string(),
+                retryable: true,
+            })?;
+        }
+
+        if !(200..300).contains(&status) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&resp_body)
+                && let Ok(detail) = serde_json::from_value::<ApiErrorDetail>(v["error"].clone())
+            {
+                return Err(ClientError {
+                    status,
+                    code: detail.code,
+                    message: detail.message,
+                    retryable: detail.retryable,
+                });
+            }
+            return Err(ClientError {
+                status,
+                code: "http_error".into(),
+                message: String::from_utf8_lossy(&resp_body).into_owned(),
+                retryable: status >= 500,
+            });
+        }
+        Ok(RawHttpResponse { status, headers, body: resp_body })
+    }
+}
+
+pub fn parse_sse_events(raw: &str) -> Vec<OperationEvent> {
+    let mut events = Vec::new();
+    let mut id = String::new();
+    let mut event = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                events.push(OperationEvent {
+                    id: std::mem::take(&mut id),
+                    event: if event.is_empty() { "message".into() } else { std::mem::take(&mut event) },
+                    data: data_lines.join("\n"),
+                });
+                data_lines.clear();
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("id:") {
+            id = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+    }
+    if !data_lines.is_empty() {
+        events.push(OperationEvent {
+            id,
+            event: if event.is_empty() { "message".into() } else { event },
+            data: data_lines.join("\n"),
+        });
+    }
+    events
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+    let mut chunks = data.chunks_exact(64);
+    for c in &mut chunks {
+        compress(&mut h, c.try_into().unwrap());
+    }
+    let rem = chunks.remainder();
+    let mut pad = [0u8; 128];
+    pad[..rem.len()].copy_from_slice(rem);
+    pad[rem.len()] = 0x80;
+    let end = if rem.len() < 56 { 64 } else { 128 };
+    pad[end - 8..end].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for block in pad[..end].chunks_exact(64) {
+        compress(&mut h, block.try_into().unwrap());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for b in word.to_be_bytes() {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+"#
+    .to_string();
+
+    let client_rs = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+use crate::transport::{ClientError, Transport, base64_encode, parse_sse_events, sha256_hex};
+use crate::types::{AsyncOperationResponse, CapabilitiesResponse, OperationEvent};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    transport: Transport,
+}
+
+impl Client {
+    pub fn new(base_url: &str, token: &str) -> Result<Self, ClientError> {
+        Ok(Self { transport: Transport::new(base_url, token)? })
+    }
+
+    pub fn capabilities(&self) -> Result<CapabilitiesResponse, ClientError> {
+        let resp = self.transport.send("GET", "/v1/capabilities", &[], None, &[])?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_analyze(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/analyze", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_volume(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step", "outputUnit": "mm3"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/volume", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_surface_area(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step", "outputUnit": "mm2"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/surface-area", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_convert(&self, key: &str, target_format: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": target_format, "stepBase64": base64_encode(step_bytes), "policy": "preview-v1"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn file_convert_from_analysis(&self, key: &str, source_analysis_key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"sourceFormat": "step", "targetFormat": "glb", "sourceAnalysisKey": source_analysis_key, "policy": "preview-v1"})).unwrap();
+        let resp = self.transport.send("POST", "/v1/file/convert", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn cam_verify(&self, key: &str, program: &[u8], context: &[u8], reference: Option<&[u8]>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = json!({"programBase64": base64_encode(program), "contextBase64": base64_encode(context)});
+        if let Some(r) = reference {
+            obj["referenceBase64"] = json!(base64_encode(r));
+        }
+        let body = serde_json::to_vec(&obj).unwrap();
+        let resp = self.transport.send("POST", "/v1/cam/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn fdm_slice(&self, key: &str, project: &[u8], plate: u8, plan_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"projectBase64": base64_encode(project), "plate": plate, "planSha256": plan_sha256})).unwrap();
+        let resp = self.transport.send("POST", "/v1/fdm/slice", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn lookup_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}"), &[], None, &[])?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn cancel_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let resp = self.transport.send("POST", &format!("/v1/async/operations/{key}/cancel"), &[], Some("application/json"), b"{}")?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    /// Fetch raw receipt bytes and verify SHA-256 before returning.
+    pub fn get_receipt(&self, key: &str, expected_sha256: Option<&str>) -> Result<Vec<u8>, ClientError> {
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/receipt"), &[], None, &[])?;
+        verify_bytes(&resp.body, expected_sha256.or_else(|| resp.header("x-hiram-receipt-sha256")), None)?;
+        Ok(resp.body)
+    }
+
+    /// Fetch raw artifact bytes for `role` and strictly verify digest and byte length against the receipt.
+    pub fn get_artifact(&self, key: &str, role: &str) -> Result<(Vec<u8>, String), ClientError> {
+        let receipt_bytes = self.get_receipt(key, None)?;
+        let receipt: Value = serde_json::from_slice(&receipt_bytes).map_err(|e| decode_err(200, e))?;
+        let item = receipt["artifacts"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|a| a["role"].as_str() == Some(role)))
+            .ok_or_else(|| ClientError { status: 404, code: "not_found".into(), message: format!("role {role} missing"), retryable: false })?;
+        let expected_sha = item["sha256"].as_str();
+        let expected_len = item["bytes"].as_u64().map(|n| n as usize);
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/artifacts/{role}"), &[], None, &[])?;
+        let actual = verify_bytes(&resp.body, expected_sha, expected_len)?;
+        Ok((resp.body, actual))
+    }
+
+    pub fn ack_operation(&self, key: &str, receipt_sha256: &str) -> Result<AsyncOperationResponse, ClientError> {
+        let body = serde_json::to_vec(&json!({"receiptSha256": receipt_sha256})).unwrap();
+        let resp = self.transport.send("POST", &format!("/v1/async/operations/{key}/ack"), &[], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
+    pub fn stream_events(&self, key: &str, last_event_id: Option<&str>) -> Result<Vec<OperationEvent>, ClientError> {
+        let mut hdrs = Vec::new();
+        if let Some(id) = last_event_id {
+            hdrs.push(("Last-Event-ID", id));
+        }
+        let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}/events"), &hdrs, None, &[])?;
+        let text = String::from_utf8(resp.body).map_err(|e| ClientError { status: 200, code: "bad_utf8".into(), message: e.to_string(), retryable: false })?;
+        Ok(parse_sse_events(&text))
+    }
+}
+
+pub fn verify_bytes(bytes: &[u8], expected_sha: Option<&str>, expected_len: Option<usize>) -> Result<String, ClientError> {
+    if let Some(len) = expected_len
+        && bytes.len() != len
+    {
+        return Err(ClientError {
+            status: 200,
+            code: "digest_mismatch".into(),
+            message: format!("length mismatch: expected {len}, got {}", bytes.len()),
+            retryable: false,
+        });
+    }
+    let actual = sha256_hex(bytes);
+    if let Some(exp) = expected_sha
+        && actual != exp
+    {
+        return Err(ClientError {
+            status: 200,
+            code: "digest_mismatch".into(),
+            message: format!("sha256 mismatch: expected {exp}, got {actual}"),
+            retryable: false,
+        });
+    }
+    Ok(actual)
+}
+
+fn decode_err(status: u16, e: serde_json::Error) -> ClientError {
+    ClientError { status, code: "decode_error".into(), message: e.to_string(), retryable: false }
+}
+"#
+    .to_string();
+
+    let lib_rs = r#"// Generated deterministically by hiram-gateway::codegen.
+#![forbid(unsafe_code)]
+
+pub mod client;
+pub mod transport;
+pub mod types;
+
+pub use client::{Client, verify_bytes};
+pub use transport::{ClientError, parse_sse_events, sha256_hex};
+pub use types::*;
+"#
+    .to_string();
+
+    let test_rs = r#"use hiram_client::{CATALOG_OPERATIONS, Client, parse_sse_events, sha256_hex, verify_bytes};
+
+#[test]
+fn sdk_metadata_and_byte_verification() {
+    assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "file.volume"));
+    assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "file.convert"));
+    assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == "operations.events" && op.sse_only));
+
+    let payload = b"{\"volumeMm3\":136445.10482466174}";
+    let digest = sha256_hex(payload);
+    assert_eq!(verify_bytes(payload, Some(&digest), Some(payload.len())).unwrap(), digest);
+    // Reject changed bytes before decoding JSON.
+    let mut tampered = payload.to_vec();
+    tampered[0] ^= 0xff;
+    assert_eq!(verify_bytes(&tampered, Some(&digest), Some(payload.len())).unwrap_err().code, "digest_mismatch");
+
+    let events = parse_sse_events(":keepalive\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "3");
+    assert_eq!(events[0].event, "snapshot");
+}
+
+#[test]
+fn live_gateway_replay_if_configured() {
+    let Ok(url) = std::env::var("HIRAM_TEST_API_URL") else { return };
+    let token = std::env::var("HIRAM_TEST_API_TOKEN").unwrap();
+    let key = std::env::var("HIRAM_TEST_KEY").unwrap();
+    let expected_receipt = std::env::var("HIRAM_TEST_RECEIPT_SHA256").unwrap();
+
+    let client = Client::new(&url, &token).unwrap();
+    let op = client.lookup_operation(&key).unwrap();
+    assert_eq!(op.status, "succeeded");
+    assert_eq!(op.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
+    let receipt = client.get_receipt(&key, Some(&expected_receipt)).unwrap();
+    assert_eq!(sha256_hex(&receipt), expected_receipt);
+    let (metrics_bytes, _) = client.get_artifact(&key, "metrics").unwrap();
+    let metrics: serde_json::Value = serde_json::from_slice(&metrics_bytes).unwrap();
+    assert!(metrics["volumeMm3"].as_f64().unwrap() > 0.0);
+    assert!(metrics["areaMm2"].as_f64().unwrap() > 0.0);
+}
+"#
+    .to_string();
+
+    vec![
+        ("Cargo.toml", cargo_toml),
+        ("src/lib.rs", lib_rs),
+        ("src/types.rs", types_rs),
+        ("src/transport.rs", transport_rs),
+        ("src/client.rs", client_rs),
+        ("tests/sdk_test.rs", test_rs),
+    ]
+}
+
+fn generate_python_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
+    let pyproject = format!(
+        r#"# Generated deterministically by hiram-gateway::codegen.
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiram-sdk"
+version = "0.0.2b0"
+description = "Hiram Manufacturing Toolchain Python SDK (zero runtime dependencies)"
+requires-python = ">=3.9"
+dependencies = []
+"#
+    );
+
+    let mut ops_py = String::new();
+    for op in CATALOG {
+        ops_py.push_str(&format!(
+            "    ({:?}, {:?}, {:?}, {}),\n",
+            op.id,
+            op.method,
+            op.path,
+            if op.sse_only { "True" } else { "False" }
+        ));
+    }
+
+    let types_py = format!(
+        r#""""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+API_VERSION = {API_VERSION:?}
+OPENAPI_31_SHA256 = {o31_sha:?}
+OPENAPI_32_SHA256 = {o32_sha:?}
+CATALOG_SHA256 = {cat_sha:?}
+
+CATALOG_OPERATIONS: Tuple[Tuple[str, str, str, bool], ...] = (
+{ops_py})
+
+
+@dataclass(frozen=True)
+class OperationEvent:
+    id: str
+    event: str
+    data: str
+
+
+class HiramApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, retryable: bool = False) -> None:
+        super().__init__(f"HTTP {{status}} ({{code}}): {{message}}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+"#
+    );
+
+    let transport_py = r#""""Zero-dependency Python stdlib HTTP, SHA-256 verification, and SSE transport."""
+import hashlib
+import json
+import urllib.error
+import urllib.request
+from typing import Dict, List, Optional, Tuple
+
+from .types import HiramApiError, OperationEvent
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_bytes(
+    data: bytes,
+    expected_sha256: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+) -> str:
+    if expected_bytes is not None and len(data) != expected_bytes:
+        raise HiramApiError(
+            200,
+            "digest_mismatch",
+            f"byte length mismatch: expected {expected_bytes}, got {len(data)}",
+        )
+    actual = sha256_hex(data)
+    if expected_sha256 is not None and actual != expected_sha256:
+        raise HiramApiError(
+            200,
+            "digest_mismatch",
+            f"sha256 mismatch: expected {expected_sha256}, got {actual}",
+        )
+    return actual
+
+
+def parse_sse_events(raw: str) -> List[OperationEvent]:
+    events: List[OperationEvent] = []
+    event_id = ""
+    event_name = ""
+    data_lines: List[str] = []
+    for line in raw.splitlines():
+        if line == "":
+            if data_lines:
+                events.append(OperationEvent(event_id, event_name or "message", "\n".join(data_lines)))
+                event_id = ""
+                event_name = ""
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("id:"):
+            event_id = line[3:].strip()
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            val = line[5:]
+            data_lines.append(val[1:] if val.startswith(" ") else val)
+    if data_lines:
+        events.append(OperationEvent(event_id, event_name or "message", "\n".join(data_lines)))
+    return events
+
+
+class HttpTransport:
+    def __init__(self, base_url: str, token: str, timeout: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        req_headers: Dict[str, str] = {}
+        if self.token:
+            req_headers["Authorization"] = f"Bearer {self.token}"
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            f"{self.base_url}{path}", data=body, headers=req_headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, resp_headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                err = json.loads(raw.decode("utf-8"))["error"]
+                raise HiramApiError(
+                    exc.code,
+                    err.get("code", "http_error"),
+                    err.get("message", raw.decode("utf-8", errors="replace")),
+                    bool(err.get("retryable", False)),
+                ) from None
+            except HiramApiError:
+                raise
+            except Exception:
+                raise HiramApiError(exc.code, "http_error", raw.decode("utf-8", errors="replace")) from None
+"#
+    .to_string();
+
+    let client_py = r#""""Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG."""
+import base64
+import json
+from typing import Any, Dict, List, Optional, Tuple
+
+from .transport import HttpTransport, parse_sse_events, verify_bytes
+from .types import OperationEvent
+
+
+class HiramClient:
+    def __init__(self, base_url: str, token: str, timeout: float = 60.0) -> None:
+        self._http = HttpTransport(base_url, token, timeout=timeout)
+
+    def capabilities(self) -> Dict[str, Any]:
+        _, _, raw = self._http.request("GET", "/v1/capabilities")
+        return json.loads(raw.decode("utf-8"))
+
+    def file_analyze(self, key: str, step_bytes: bytes) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/analyze",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def file_volume(self, key: str, step_bytes: bytes) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "outputUnit": "mm3",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/volume",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def file_surface_area(self, key: str, step_bytes: bytes) -> Dict[str, Any]:
+        body = json.dumps({
+            "stepBase64": base64.b64encode(step_bytes).decode("ascii"),
+            "sourceFormat": "step",
+            "outputUnit": "mm2",
+        }).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/surface-area",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def file_convert(
+        self,
+        key: str,
+        target_format: str = "glb",
+        step_bytes: Optional[bytes] = None,
+        source_analysis_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "sourceFormat": "step",
+            "targetFormat": target_format,
+            "policy": "preview-v1",
+        }
+        if step_bytes is not None:
+            payload["stepBase64"] = base64.b64encode(step_bytes).decode("ascii")
+        if source_analysis_key is not None:
+            payload["sourceAnalysisKey"] = source_analysis_key
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/file/convert",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def cam_verify(
+        self,
+        key: str,
+        program_bytes: bytes,
+        context_bytes: bytes,
+        reference_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "programBase64": base64.b64encode(program_bytes).decode("ascii"),
+            "contextBase64": base64.b64encode(context_bytes).decode("ascii"),
+        }
+        if reference_bytes is not None:
+            payload["referenceBase64"] = base64.b64encode(reference_bytes).decode("ascii")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/cam/verify",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def fdm_slice(
+        self, key: str, project_bytes: bytes, plan_sha256: str, plate: int = 1
+    ) -> Dict[str, Any]:
+        payload = {
+            "projectBase64": base64.b64encode(project_bytes).decode("ascii"),
+            "plate": plate,
+            "planSha256": plan_sha256,
+        }
+        _, _, raw = self._http.request(
+            "POST",
+            "/v1/fdm/slice",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def lookup_operation(self, key: str) -> Dict[str, Any]:
+        _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}")
+        return json.loads(raw.decode("utf-8"))
+
+    def cancel_operation(self, key: str) -> Dict[str, Any]:
+        _, _, raw = self._http.request(
+            "POST",
+            f"/v1/async/operations/{key}/cancel",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def get_receipt(self, key: str, expected_sha256: Optional[str] = None) -> bytes:
+        _, hdrs, raw = self._http.request("GET", f"/v1/async/operations/{key}/receipt")
+        verify_bytes(raw, expected_sha256 or hdrs.get("x-hiram-receipt-sha256"))
+        return raw
+
+    def get_artifact(self, key: str, role: str) -> Tuple[bytes, str]:
+        receipt = json.loads(self.get_receipt(key).decode("utf-8"))
+        desc = next((a for a in receipt.get("artifacts", []) if a["role"] == role), None)
+        if desc is None:
+            raise ValueError(f"role `{role}` missing from verified receipt")
+        _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/artifacts/{role}")
+        digest = verify_bytes(raw, desc["sha256"], int(desc["bytes"]))
+        return raw, digest
+
+    def ack_operation(self, key: str, receipt_sha256: str) -> Dict[str, Any]:
+        body = json.dumps({"receiptSha256": receipt_sha256}).encode("utf-8")
+        _, _, raw = self._http.request(
+            "POST",
+            f"/v1/async/operations/{key}/ack",
+            headers={"Content-Type": "application/json"},
+            body=body,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def stream_events(self, key: str, last_event_id: Optional[str] = None) -> List[OperationEvent]:
+        hdrs = {"Last-Event-ID": last_event_id} if last_event_id else None
+        _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/events", headers=hdrs)
+        return parse_sse_events(raw.decode("utf-8"))
+"#
+    .to_string();
+
+    let init_py = r#""""Hiram Manufacturing Toolchain Python SDK."""
+from .client import HiramClient
+from .transport import parse_sse_events, sha256_hex, verify_bytes
+from .types import (
+    API_VERSION,
+    CATALOG_OPERATIONS,
+    CATALOG_SHA256,
+    OPENAPI_31_SHA256,
+    OPENAPI_32_SHA256,
+    HiramApiError,
+    OperationEvent,
+)
+
+__all__ = [
+    "API_VERSION",
+    "CATALOG_OPERATIONS",
+    "CATALOG_SHA256",
+    "OPENAPI_31_SHA256",
+    "OPENAPI_32_SHA256",
+    "HiramApiError",
+    "HiramClient",
+    "OperationEvent",
+    "parse_sse_events",
+    "sha256_hex",
+    "verify_bytes",
+]
+"#
+    .to_string();
+
+    let test_py = r#"import json
+import os
+import unittest
+
+from hiram_sdk import (
+    CATALOG_OPERATIONS,
+    HiramApiError,
+    HiramClient,
+    parse_sse_events,
+    sha256_hex,
+    verify_bytes,
+)
+
+
+class HiramPythonSdkTest(unittest.TestCase):
+    def test_catalog_and_byte_verification(self) -> None:
+        ids = {op[0] for op in CATALOG_OPERATIONS}
+        self.assertIn("file.volume", ids)
+        self.assertIn("file.convert", ids)
+        self.assertIn("operations.events", ids)
+
+        raw = b'{"volumeMm3":136445.10482466174}'
+        digest = sha256_hex(raw)
+        self.assertEqual(verify_bytes(raw, digest, len(raw)), digest)
+        with self.assertRaises(HiramApiError) as ctx:
+            verify_bytes(b"tampered" + raw[8:], digest, len(raw))
+        self.assertEqual(ctx.exception.code, "digest_mismatch")
+
+        events = parse_sse_events(":comment\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].id, "3")
+        self.assertEqual(events[0].event, "snapshot")
+
+    def test_live_replay_if_configured(self) -> None:
+        url = os.environ.get("HIRAM_TEST_API_URL")
+        if not url:
+            return
+        client = HiramClient(url, os.environ["HIRAM_TEST_API_TOKEN"])
+        key = os.environ["HIRAM_TEST_KEY"]
+        expected_receipt = os.environ["HIRAM_TEST_RECEIPT_SHA256"]
+        op = client.lookup_operation(key)
+        self.assertEqual(op["status"], "succeeded")
+        self.assertEqual(op["receiptSha256"], expected_receipt)
+        receipt = client.get_receipt(key, expected_receipt)
+        self.assertEqual(sha256_hex(receipt), expected_receipt)
+        metrics_bytes, _ = client.get_artifact(key, "metrics")
+        metrics = json.loads(metrics_bytes.decode("utf-8"))
+        self.assertGreater(metrics["volumeMm3"], 0.0)
+        self.assertGreater(metrics["areaMm2"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"#
+    .to_string();
+
+    vec![
+        ("pyproject.toml", pyproject),
+        ("hiram_sdk/__init__.py", init_py),
+        ("hiram_sdk/types.py", types_py),
+        ("hiram_sdk/transport.py", transport_py),
+        ("hiram_sdk/client.py", client_py),
+        ("tests/test_sdk.py", test_py),
+    ]
+}
+
+fn generate_go_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
+    let go_mod = r#"// Generated deterministically by hiram-gateway::codegen.
+module github.com/vaquero-oss/hiram/sdk/go
+
+go 1.22
+"#
+    .to_string();
+
+    let mut ops_go = String::new();
+    for op in CATALOG {
+        ops_go.push_str(&format!(
+            "\t{{ID: {:?}, Method: {:?}, Path: {:?}, SSEOnly: {}}},\n",
+            op.id, op.method, op.path, op.sse_only
+        ));
+    }
+
+    let types_go = format!(
+        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+package hiram
+
+import "encoding/json"
+
+const (
+	APIVersion      = {API_VERSION:?}
+	OpenAPI31SHA256 = {o31_sha:?}
+	OpenAPI32SHA256 = {o32_sha:?}
+	CatalogSHA256   = {cat_sha:?}
+)
+
+type CatalogOp struct {{
+	ID      string
+	Method  string
+	Path    string
+	SSEOnly bool
+}}
+
+var CatalogOperations = []CatalogOp{{
+{ops_go}}}
+
+type SourceDescriptor struct {{
+	Kind   string `json:"kind"`
+	SHA256 string `json:"sha256"`
+	Bytes  int    `json:"bytes"`
+}}
+
+type ArtifactDescriptor struct {{
+	Role   string `json:"role"`
+	SHA256 string `json:"sha256"`
+	Bytes  int    `json:"bytes"`
+}}
+
+type OperationLinks struct {{
+	SelfHref      string            `json:"selfHref"`
+	ReceiptHref   string            `json:"receiptHref"`
+	CancelHref    string            `json:"cancelHref"`
+	AckHref       string            `json:"ackHref"`
+	EventsHref    string            `json:"eventsHref"`
+	ArtifactHrefs map[string]string `json:"artifactHrefs"`
+}}
+
+type AsyncOperationResponse struct {{
+	Key            string               `json:"key"`
+	Operation      string               `json:"operation"`
+	Profile        string               `json:"profile"`
+	Authority      string               `json:"authority"`
+	WorkerKey      string               `json:"workerKey"`
+	JobID          string               `json:"jobId,omitempty"`
+	ManifestSHA256 string               `json:"manifestSha256"`
+	Status         string               `json:"status"`
+	WorkerState    string               `json:"workerState,omitempty"`
+	Revision       uint64               `json:"revision"`
+	Execution      uint32               `json:"execution"`
+	Code           string               `json:"code,omitempty"`
+	Availability   string               `json:"availability,omitempty"`
+	ReceiptSHA256  string               `json:"receiptSha256,omitempty"`
+	Pins           json.RawMessage      `json:"pins"`
+	Options        json.RawMessage      `json:"options"`
+	Inputs         []SourceDescriptor   `json:"inputs"`
+	Artifacts      []ArtifactDescriptor `json:"artifacts,omitempty"`
+	Projection     json.RawMessage      `json:"projection,omitempty"`
+	Links          OperationLinks       `json:"links"`
+}}
+
+type CapabilitiesResponse struct {{
+	APIVersion            string                     `json:"apiVersion"`
+	Principal             string                     `json:"principal"`
+	OpenAPI31URL          string                     `json:"openApi31Url"`
+	OpenAPI32URL          string                     `json:"openApi32Url"`
+	Profiles              map[string]json.RawMessage `json:"profiles"`
+	Operations            []json.RawMessage          `json:"operations"`
+	UnavailableOperations []json.RawMessage          `json:"unavailableOperations"`
+}}
+
+type OperationEvent struct {{
+	ID    string `json:"id"`
+	Event string `json:"event"`
+	Data  string `json:"data"`
+}}
+"#
+    );
+
+    let transport_go = r#"// Hand-checked stdlib HTTP, SHA-256 verification, and SSE transport for hiram-go.
+package hiram
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type APIError struct {
+	Status    int
+	Code      string
+	Message   string
+	Retryable bool
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("HTTP %d (%s): %s", e.Status, e.Code, e.Message)
+}
+
+func SHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func VerifyBytes(data []byte, expectedSHA string, expectedLen int) (string, error) {
+	if expectedLen > 0 && len(data) != expectedLen {
+		return "", &APIError{
+			Status:  200,
+			Code:    "digest_mismatch",
+			Message: fmt.Sprintf("byte length mismatch: expected %d, got %d", expectedLen, len(data)),
+		}
+	}
+	actual := SHA256Hex(data)
+	if expectedSHA != "" && actual != expectedSHA {
+		return "", &APIError{
+			Status:  200,
+			Code:    "digest_mismatch",
+			Message: fmt.Sprintf("sha256 mismatch: expected %s, got %s", expectedSHA, actual),
+		}
+	}
+	return actual, nil
+}
+
+func ParseSSEEvents(raw string) []OperationEvent {
+	var events []OperationEvent
+	var id, event string
+	var data []string
+	flush := func() {
+		if len(data) == 0 {
+			return
+		}
+		ev := event
+		if ev == "" {
+			ev = "message"
+		}
+		events = append(events, OperationEvent{ID: id, Event: ev, Data: strings.Join(data, "\n")})
+		id, event, data = "", "", nil
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "id:"); ok {
+			id = strings.TrimSpace(rest)
+		} else if rest, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimSpace(rest)
+		} else if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			data = append(data, strings.TrimPrefix(rest, " "))
+		}
+	}
+	flush()
+	return events
+}
+
+type transport struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+func newTransport(baseURL, token string) *transport {
+	return &transport{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		http:    &http.Client{Timeout: 60 * time.Second},
+	}
+}
+
+func (t *transport) do(method, path string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, t.baseURL+path, reader)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if t.token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := t.http.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, resp.Header, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var envelope struct {
+			Error struct {
+				Code      string `json:"code"`
+				Message   string `json:"message"`
+				Retryable bool   `json:"retryable"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Error.Code != "" {
+			return resp.StatusCode, resp.Header, raw, &APIError{
+				Status:    resp.StatusCode,
+				Code:      envelope.Error.Code,
+				Message:   envelope.Error.Message,
+				Retryable: envelope.Error.Retryable,
+			}
+		}
+		return resp.StatusCode, resp.Header, raw, &APIError{
+			Status:  resp.StatusCode,
+			Code:    "http_error",
+			Message: string(raw),
+		}
+	}
+	return resp.StatusCode, resp.Header, raw, nil
+}
+"#
+    .to_string();
+
+    let client_go = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+package hiram
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+)
+
+type Client struct {
+	tx *transport
+}
+
+func NewClient(baseURL, token string) *Client {
+	return &Client{tx: newTransport(baseURL, token)}
+}
+
+func (c *Client) Capabilities() (*CapabilitiesResponse, error) {
+	_, _, raw, err := c.tx.do("GET", "/v1/capabilities", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out CapabilitiesResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) postOp(path, key string, payload any) (*AsyncOperationResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	_, _, raw, err := c.tx.do("POST", path, map[string]string{
+		"Content-Type":    "application/json",
+		"Idempotency-Key": key,
+	}, body)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) FileAnalyze(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/analyze", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+	})
+}
+
+func (c *Client) FileVolume(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/volume", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+		"outputUnit":   "mm3",
+	})
+}
+
+func (c *Client) FileSurfaceArea(key string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/surface-area", key, map[string]any{
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"sourceFormat": "step",
+		"outputUnit":   "mm2",
+	})
+}
+
+func (c *Client) FileConvert(key, targetFormat string, step []byte) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/convert", key, map[string]any{
+		"sourceFormat": "step",
+		"targetFormat": targetFormat,
+		"stepBase64":   base64.StdEncoding.EncodeToString(step),
+		"policy":       "preview-v1",
+	})
+}
+
+func (c *Client) FileConvertFromAnalysis(key, sourceAnalysisKey string) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/file/convert", key, map[string]any{
+		"sourceFormat":      "step",
+		"targetFormat":      "glb",
+		"sourceAnalysisKey": sourceAnalysisKey,
+		"policy":            "preview-v1",
+	})
+}
+
+func (c *Client) CamVerify(key string, program, context, reference []byte) (*AsyncOperationResponse, error) {
+	payload := map[string]any{
+		"programBase64": base64.StdEncoding.EncodeToString(program),
+		"contextBase64": base64.StdEncoding.EncodeToString(context),
+	}
+	if len(reference) > 0 {
+		payload["referenceBase64"] = base64.StdEncoding.EncodeToString(reference)
+	}
+	return c.postOp("/v1/cam/verify", key, payload)
+}
+
+func (c *Client) FdmSlice(key string, project []byte, plate int, planSHA256 string) (*AsyncOperationResponse, error) {
+	return c.postOp("/v1/fdm/slice", key, map[string]any{
+		"projectBase64": base64.StdEncoding.EncodeToString(project),
+		"plate":         plate,
+		"planSha256":    planSHA256,
+	})
+}
+
+func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CancelOperation(key string) (*AsyncOperationResponse, error) {
+	_, _, raw, err := c.tx.do("POST", "/v1/async/operations/"+key+"/cancel",
+		map[string]string{"Content-Type": "application/json"}, []byte("{}"))
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) GetReceipt(key, expectedSHA string) ([]byte, error) {
+	_, hdrs, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/receipt", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	want := expectedSHA
+	if want == "" {
+		want = hdrs.Get("X-Hiram-Receipt-Sha256")
+	}
+	if _, err := VerifyBytes(raw, want, 0); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (c *Client) GetArtifact(key, role string) ([]byte, string, error) {
+	receiptBytes, err := c.GetReceipt(key, "")
+	if err != nil {
+		return nil, "", err
+	}
+	var receipt struct {
+		Artifacts []ArtifactDescriptor `json:"artifacts"`
+	}
+	if err := json.Unmarshal(receiptBytes, &receipt); err != nil {
+		return nil, "", err
+	}
+	var target *ArtifactDescriptor
+	for i := range receipt.Artifacts {
+		if receipt.Artifacts[i].Role == role {
+			target = &receipt.Artifacts[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, "", fmt.Errorf("role %q missing from receipt", role)
+	}
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/artifacts/"+role, nil, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	digest, err := VerifyBytes(raw, target.SHA256, target.Bytes)
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, digest, nil
+}
+
+func (c *Client) AckOperation(key, receiptSHA string) (*AsyncOperationResponse, error) {
+	body, err := json.Marshal(map[string]string{"receiptSha256": receiptSHA})
+	if err != nil {
+		return nil, err
+	}
+	_, _, raw, err := c.tx.do("POST", "/v1/async/operations/"+key+"/ack",
+		map[string]string{"Content-Type": "application/json"}, body)
+	if err != nil {
+		return nil, err
+	}
+	var out AsyncOperationResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+	hdrs := map[string]string{}
+	if lastEventID != "" {
+		hdrs["Last-Event-ID"] = lastEventID
+	}
+	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/events", hdrs, nil)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSSEEvents(string(raw)), nil
+}
+"#
+    .to_string();
+
+    let test_go = r#"package hiram
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+func TestCatalogAndByteVerification(t *testing.T) {
+	foundVolume, foundEvents := false, false
+	for _, op := range CatalogOperations {
+		if op.ID == "file.volume" {
+			foundVolume = true
+		}
+		if op.ID == "operations.events" && op.SSEOnly {
+			foundEvents = true
+		}
+	}
+	if !foundVolume || !foundEvents {
+		t.Fatal("missing expected catalog operations")
+	}
+
+	raw := []byte(`{"volumeMm3":136445.10482466174}`)
+	digest := SHA256Hex(raw)
+	if got, err := VerifyBytes(raw, digest, len(raw)); err != nil || got != digest {
+		t.Fatalf("VerifyBytes failed: %v %s", err, got)
+	}
+	tampered := append([]byte(nil), raw...)
+	tampered[0] ^= 0xff
+	if _, err := VerifyBytes(tampered, digest, len(raw)); err == nil {
+		t.Fatal("expected tampered bytes to be rejected")
+	}
+
+	events := ParseSSEEvents(":keepalive\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n")
+	if len(events) != 1 || events[0].ID != "3" || events[0].Event != "snapshot" {
+		t.Fatalf("unexpected SSE events: %+v", events)
+	}
+}
+
+func TestLiveReplayIfConfigured(t *testing.T) {
+	url := os.Getenv("HIRAM_TEST_API_URL")
+	if url == "" {
+		return
+	}
+	client := NewClient(url, os.Getenv("HIRAM_TEST_API_TOKEN"))
+	key := os.Getenv("HIRAM_TEST_KEY")
+	expectedReceipt := os.Getenv("HIRAM_TEST_RECEIPT_SHA256")
+
+	op, err := client.LookupOperation(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.Status != "succeeded" || op.ReceiptSHA256 != expectedReceipt {
+		t.Fatalf("unexpected op: %+v", op)
+	}
+	receipt, err := client.GetReceipt(key, expectedReceipt)
+	if err != nil || SHA256Hex(receipt) != expectedReceipt {
+		t.Fatalf("receipt mismatch: %v", err)
+	}
+	metricsBytes, _, err := client.GetArtifact(key, "metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metrics struct {
+		VolumeMm3 float64 `json:"volumeMm3"`
+		AreaMm2   float64 `json:"areaMm2"`
+	}
+	if err := json.Unmarshal(metricsBytes, &metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.VolumeMm3 <= 0 || metrics.AreaMm2 <= 0 {
+		t.Fatalf("unexpected metrics: %+v", metrics)
+	}
+}
+"#
+    .to_string();
+
+    vec![
+        ("go.mod", go_mod),
+        ("types.go", types_go),
+        ("transport.go", transport_go),
+        ("client.go", client_go),
+        ("client_test.go", test_go),
+    ]
+}
+
+fn generate_ts_sdk(o31_sha: &str, o32_sha: &str, cat_sha: &str) -> Vec<(&'static str, String)> {
+    let package_json = r#"{
+  "name": "@hiram/sdk",
+  "version": "0.0.2-beta",
+  "description": "Hiram Manufacturing Toolchain TypeScript SDK (zero runtime dependencies)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mts"
+  }
+}
+"#
+    .to_string();
+
+    let tsconfig_json = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "erasableSyntaxOnly": true
+  },
+  "include": ["src/**/*.ts", "test/**/*.mts"]
+}
+"#
+    .to_string();
+
+    let mut ops_ts = String::new();
+    for op in CATALOG {
+        ops_ts.push_str(&format!(
+            "  {{ id: {:?}, method: {:?}, path: {:?}, sseOnly: {} }},\n",
+            op.id, op.method, op.path, op.sse_only
+        ));
+    }
+
+    let types_ts = format!(
+        r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+export const API_VERSION = {API_VERSION:?} as const;
+export const OPENAPI_31_SHA256 = {o31_sha:?} as const;
+export const OPENAPI_32_SHA256 = {o32_sha:?} as const;
+export const CATALOG_SHA256 = {cat_sha:?} as const;
+
+export interface CatalogOperation {{
+  readonly id: string;
+  readonly method: string;
+  readonly path: string;
+  readonly sseOnly: boolean;
+}}
+
+export const CATALOG_OPERATIONS: readonly CatalogOperation[] = [
+{ops_ts}];
+
+export interface SourceDescriptor {{
+  kind: string;
+  sha256: string;
+  bytes: number;
+}}
+
+export interface ArtifactDescriptor {{
+  role: string;
+  sha256: string;
+  bytes: number;
+}}
+
+export interface OperationLinks {{
+  selfHref: string;
+  receiptHref: string;
+  cancelHref: string;
+  ackHref: string;
+  eventsHref: string;
+  artifactHrefs: Record<string, string>;
+}}
+
+export interface AsyncOperationResponse {{
+  key: string;
+  operation: string;
+  profile: string;
+  authority: string;
+  workerKey: string;
+  jobId?: string;
+  manifestSha256: string;
+  status: string;
+  workerState?: string;
+  revision: number;
+  execution: number;
+  code?: string;
+  availability?: string;
+  receiptSha256?: string;
+  pins: Record<string, unknown>;
+  options: Record<string, unknown>;
+  inputs: SourceDescriptor[];
+  artifacts?: ArtifactDescriptor[];
+  projection?: Record<string, unknown>;
+  links: OperationLinks;
+}}
+
+export interface CapabilitiesResponse {{
+  apiVersion: string;
+  principal: string;
+  openApi31Url: string;
+  openApi32Url: string;
+  profiles: Record<string, unknown>;
+  operations: Array<Record<string, unknown>>;
+  unavailableOperations: Array<Record<string, unknown>>;
+}}
+
+export interface OperationEvent {{
+  id: string;
+  event: string;
+  data: string;
+}}
+"#
+    );
+
+    let transport_ts = r#"// Hand-checked zero-dependency fetch, SHA-256 verification, and SSE transport for @hiram/sdk.
+import { createHash } from "node:crypto";
+import type { OperationEvent } from "./types.ts";
+
+export class HiramApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(status: number, code: string, message: string, retryable = false) {
+    super(`HTTP ${status} (${code}): ${message}`);
+    this.name = "HiramApiError";
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function verifyBytes(
+  bytes: Uint8Array,
+  expectedSha256?: string | null,
+  expectedLength?: number | null,
+): string {
+  if (expectedLength != null && bytes.byteLength !== expectedLength) {
+    throw new HiramApiError(
+      200,
+      "digest_mismatch",
+      `byte length mismatch: expected ${expectedLength}, got ${bytes.byteLength}`,
+    );
+  }
+  const actual = sha256Hex(bytes);
+  if (expectedSha256 != null && actual !== expectedSha256) {
+    throw new HiramApiError(
+      200,
+      "digest_mismatch",
+      `sha256 mismatch: expected ${expectedSha256}, got ${actual}`,
+    );
+  }
+  return actual;
+}
+
+export function parseSseEvents(raw: string): OperationEvent[] {
+  const events: OperationEvent[] = [];
+  let id = "";
+  let event = "";
+  let data: string[] = [];
+  const flush = (): void => {
+    if (data.length === 0) return;
+    events.push({ id, event: event || "message", data: data.join("\n") });
+    id = "";
+    event = "";
+    data = [];
+  };
+  for (const rawLine of raw.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      flush();
+      continue;
+    }
+    if (line.startsWith(":")) continue;
+    if (line.startsWith("id:")) id = line.slice(3).trim();
+    else if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) {
+      const rest = line.slice(5);
+      data.push(rest.startsWith(" ") ? rest.slice(1) : rest);
+    }
+  }
+  flush();
+  return events;
+}
+
+export interface RawResponse {
+  status: number;
+  headers: Headers;
+  bytes: Uint8Array;
+}
+
+export class HttpTransport {
+  readonly baseUrl: string;
+  readonly token: string;
+
+  constructor(baseUrl: string, token: string) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.token = token;
+  }
+
+  async request(
+    method: string,
+    path: string,
+    headers: Record<string, string> = {},
+    body?: Uint8Array | string,
+  ): Promise<RawResponse> {
+    const reqHeaders: Record<string, string> = { ...headers };
+    if (this.token) reqHeaders["Authorization"] = `Bearer ${this.token}`;
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers: reqHeaders,
+      body: body as BodyInit | undefined,
+    });
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (!res.ok) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+          error?: { code?: string; message?: string; retryable?: boolean };
+        };
+        if (parsed.error?.code) {
+          throw new HiramApiError(
+            res.status,
+            parsed.error.code,
+            parsed.error.message ?? "",
+            Boolean(parsed.error.retryable),
+          );
+        }
+      } catch (err) {
+        if (err instanceof HiramApiError) throw err;
+      }
+      throw new HiramApiError(res.status, "http_error", new TextDecoder().decode(bytes));
+    }
+    return { status: res.status, headers: res.headers, bytes };
+  }
+}
+"#
+    .to_string();
+
+    let client_ts = r#"// Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
+import { HttpTransport, parseSseEvents, verifyBytes } from "./transport.ts";
+import type {
+  ArtifactDescriptor,
+  AsyncOperationResponse,
+  CapabilitiesResponse,
+  OperationEvent,
+} from "./types.ts";
+
+function toBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64");
+}
+
+function decodeJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
+
+export class HiramClient {
+  private readonly tx: HttpTransport;
+
+  constructor(baseUrl: string, token: string) {
+    this.tx = new HttpTransport(baseUrl, token);
+  }
+
+  async capabilities(): Promise<CapabilitiesResponse> {
+    const res = await this.tx.request("GET", "/v1/capabilities");
+    return decodeJson<CapabilitiesResponse>(res.bytes);
+  }
+
+  private async postOp(
+    path: string,
+    key: string,
+    payload: Record<string, unknown>,
+  ): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      path,
+      { "Content-Type": "application/json", "Idempotency-Key": key },
+      JSON.stringify(payload),
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  fileAnalyze(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/analyze", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+    });
+  }
+
+  fileVolume(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/volume", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      outputUnit: "mm3",
+    });
+  }
+
+  fileSurfaceArea(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/file/surface-area", key, {
+      stepBase64: toBase64(stepBytes),
+      sourceFormat: "step",
+      outputUnit: "mm2",
+    });
+  }
+
+  fileConvert(
+    key: string,
+    targetFormat: string,
+    options: { stepBytes?: Uint8Array; sourceAnalysisKey?: string },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      sourceFormat: "step",
+      targetFormat,
+      policy: "preview-v1",
+    };
+    if (options.stepBytes) payload["stepBase64"] = toBase64(options.stepBytes);
+    if (options.sourceAnalysisKey) payload["sourceAnalysisKey"] = options.sourceAnalysisKey;
+    return this.postOp("/v1/file/convert", key, payload);
+  }
+
+  camVerify(
+    key: string,
+    programBytes: Uint8Array,
+    contextBytes: Uint8Array,
+    referenceBytes?: Uint8Array,
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {
+      programBase64: toBase64(programBytes),
+      contextBase64: toBase64(contextBytes),
+    };
+    if (referenceBytes) payload["referenceBase64"] = toBase64(referenceBytes);
+    return this.postOp("/v1/cam/verify", key, payload);
+  }
+
+  fdmSlice(
+    key: string,
+    projectBytes: Uint8Array,
+    planSha256: string,
+    plate = 1,
+  ): Promise<AsyncOperationResponse> {
+    return this.postOp("/v1/fdm/slice", key, {
+      projectBase64: toBase64(projectBytes),
+      plate,
+      planSha256,
+    });
+  }
+
+  async lookupOperation(key: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}`);
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async cancelOperation(key: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      `/v1/async/operations/${key}/cancel`,
+      { "Content-Type": "application/json" },
+      "{}",
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async getReceipt(key: string, expectedSha256?: string): Promise<Uint8Array> {
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/receipt`);
+    verifyBytes(res.bytes, expectedSha256 ?? res.headers.get("x-hiram-receipt-sha256"));
+    return res.bytes;
+  }
+
+  async getArtifact(key: string, role: string): Promise<{ bytes: Uint8Array; sha256: string }> {
+    const receiptBytes = await this.getReceipt(key);
+    const receipt = decodeJson<{ artifacts: ArtifactDescriptor[] }>(receiptBytes);
+    const desc = receipt.artifacts.find((a) => a.role === role);
+    if (!desc) throw new Error(`role ${role} missing from verified receipt`);
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/artifacts/${role}`);
+    const sha256 = verifyBytes(res.bytes, desc.sha256, desc.bytes);
+    return { bytes: res.bytes, sha256 };
+  }
+
+  async ackOperation(key: string, receiptSha256: string): Promise<AsyncOperationResponse> {
+    const res = await this.tx.request(
+      "POST",
+      `/v1/async/operations/${key}/ack`,
+      { "Content-Type": "application/json" },
+      JSON.stringify({ receiptSha256 }),
+    );
+    return decodeJson<AsyncOperationResponse>(res.bytes);
+  }
+
+  async streamEvents(key: string, lastEventId?: string): Promise<OperationEvent[]> {
+    const hdrs: Record<string, string> = {};
+    if (lastEventId) hdrs["Last-Event-ID"] = lastEventId;
+    const res = await this.tx.request("GET", `/v1/async/operations/${key}/events`, hdrs);
+    return parseSseEvents(new TextDecoder().decode(res.bytes));
+  }
+}
+"#
+    .to_string();
+
+    let index_ts = r#"// Generated deterministically by hiram-gateway::codegen.
+export { HiramClient } from "./client.ts";
+export { HiramApiError, parseSseEvents, sha256Hex, verifyBytes } from "./transport.ts";
+export {
+  API_VERSION,
+  CATALOG_OPERATIONS,
+  CATALOG_SHA256,
+  OPENAPI_31_SHA256,
+  OPENAPI_32_SHA256,
+} from "./types.ts";
+export type {
+  ArtifactDescriptor,
+  AsyncOperationResponse,
+  CapabilitiesResponse,
+  CatalogOperation,
+  OperationEvent,
+  OperationLinks,
+  SourceDescriptor,
+} from "./types.ts";
+"#
+    .to_string();
+
+    let test_mts = r#"import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CATALOG_OPERATIONS,
+  HiramApiError,
+  HiramClient,
+  parseSseEvents,
+  sha256Hex,
+  verifyBytes,
+} from "../src/index.ts";
+
+test("catalog metadata and byte verification", () => {
+  const ids = new Set(CATALOG_OPERATIONS.map((op) => op.id));
+  assert.ok(ids.has("file.volume"));
+  assert.ok(ids.has("file.convert"));
+  assert.ok(ids.has("operations.events"));
+
+  const raw = new TextEncoder().encode('{"volumeMm3":136445.10482466174}');
+  const digest = sha256Hex(raw);
+  assert.equal(verifyBytes(raw, digest, raw.byteLength), digest);
+
+  const tampered = new Uint8Array(raw);
+  tampered[0] ^= 0xff;
+  assert.throws(
+    () => verifyBytes(tampered, digest, raw.byteLength),
+    (err: unknown) => err instanceof HiramApiError && err.code === "digest_mismatch",
+  );
+
+  const events = parseSseEvents(':keepalive\nid: 3\nevent: snapshot\ndata: {"status":"succeeded"}\n\n');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, "3");
+  assert.equal(events[0].event, "snapshot");
+});
+
+test("live gateway replay if configured", async () => {
+  const url = process.env["HIRAM_TEST_API_URL"];
+  if (!url) return;
+  const client = new HiramClient(url, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
+  const key = process.env["HIRAM_TEST_KEY"] ?? "";
+  const expectedReceipt = process.env["HIRAM_TEST_RECEIPT_SHA256"] ?? "";
+
+  const op = await client.lookupOperation(key);
+  assert.equal(op.status, "succeeded");
+  assert.equal(op.receiptSha256, expectedReceipt);
+  const receipt = await client.getReceipt(key, expectedReceipt);
+  assert.equal(sha256Hex(receipt), expectedReceipt);
+  const { bytes } = await client.getArtifact(key, "metrics");
+  const metrics = JSON.parse(new TextDecoder().decode(bytes)) as {
+    volumeMm3: number;
+    areaMm2: number;
+  };
+  assert.ok(metrics.volumeMm3 > 0);
+  assert.ok(metrics.areaMm2 > 0);
+});
+"#
+    .to_string();
+
+    vec![
+        ("package.json", package_json),
+        ("tsconfig.json", tsconfig_json),
+        ("src/types.ts", types_ts),
+        ("src/transport.ts", transport_ts),
+        ("src/client.ts", client_ts),
+        ("src/index.ts", index_ts),
+        ("test/client.test.mts", test_mts),
+    ]
+}
