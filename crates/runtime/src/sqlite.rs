@@ -30,7 +30,11 @@ struct Statement(Ptr);
 impl Drop for Db {
     fn drop(&mut self) {
         // SAFETY: self exclusively owns the connection, including on failed open.
-        unsafe { sqlite3_close_v2(self.0); }
+        // Serialize close with fork() so Apple libsqlite3 GUARD_CLOSE teardown
+        // cannot race with a concurrent child fork/exec.
+        crate::platform::with_fork_lock(|| unsafe {
+            sqlite3_close_v2(self.0);
+        });
     }
 }
 
@@ -96,9 +100,11 @@ impl Db {
         let mut db = Db(null_mut());
         const NOFOLLOW: c_int = 0x01000000;
         // SAFETY: name is NUL-terminated, handle storage is live, default VFS.
-        check(unsafe {
+        // Serialize open with fork() so Apple libsqlite3 GUARD_CLOSE + O_CLOEXEC
+        // setup cannot race with a concurrent child fork/exec.
+        check(crate::platform::with_fork_lock(|| unsafe {
             sqlite3_open_v2(name.as_ptr(), &mut db.0, flags | NOFOLLOW, null_mut())
-        })?;
+        }))?;
         db.run("PRAGMA busy_timeout=2000", &[])?;
         Ok(db)
     }

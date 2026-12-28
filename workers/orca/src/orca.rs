@@ -7,13 +7,11 @@ use crate::protocol::{Manifest, MAX_OUTPUT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -54,15 +52,6 @@ pub struct Engine {
     pub(crate) external: bool,
     pub(crate) profiles: Vec<PathBuf>,
     pub pins: Pins,
-}
-
-fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut log = Vec::new();
-        let _ = stream.by_ref().take(65536).read_to_end(&mut log);
-        let _ = std::io::copy(&mut stream, &mut std::io::sink());
-        log
-    })
 }
 
 fn read_output(path: PathBuf) -> Result<Vec<u8>> {
@@ -121,27 +110,27 @@ impl Engine {
             .arg("--load-settings").arg(settings).arg("--load-filaments").arg(&profiles[2])
             .args(["--orient", "0", "--arrange", "0", "--slice", "1", "--strict",
                    "--export-statistics", "--export-3mf", "candidate.gcode.3mf"])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            .stdin(Stdio::null());
         if !self.external { command.env("APPDIR", self.home.join("orca-2.5.3")); }
-        platform::prepare(&mut command, lock);
-        let mut child = command.spawn().map_err(|_| "engine_unavailable")?;
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        let result = loop {
-            if cancel.load(Ordering::Acquire) { break Err("cancelled"); }
-            if start.elapsed() > Duration::from_secs(timeout) { break Err("deadline"); }
-            match child.try_wait() {
-                Ok(Some(s)) if s.success() => break Ok(()),
-                Ok(Some(s)) if s.signal().is_some() => break Err("engine_terminated"),
-                Ok(Some(_)) | Err(_) => break Err("engine_failed"),
-                Ok(None) => thread::sleep(Duration::from_millis(40)),
-            }
+        let monitored = platform::run_monitored(
+            &mut command,
+            timeout,
+            Some(cancel),
+            lock,
+            platform::ProcessLimits::default(),
+            platform::OutputCapture::diagnostics(65536),
+        )?;
+        let result = if monitored.status.success() {
+            Ok(())
+        } else if monitored.status.signal().is_some() {
+            Err("engine_terminated")
+        } else {
+            Err("engine_failed")
         };
-        platform::kill_group(child.id());
-        child.wait().map_err(|_| "engine_failed")?;
-        let logs = [stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()];
         if result.is_err() && std::env::var_os("HIRAM_ORCA_DIAGNOSTICS").is_some() {
-            for bytes in logs { eprintln!("{:?}", String::from_utf8_lossy(&bytes)); }
+            for bytes in [monitored.stdout, monitored.stderr] {
+                eprintln!("{:?}", String::from_utf8_lossy(&bytes));
+            }
         }
         result?;
         let package = read_output(out.join("candidate.gcode.3mf"))?;

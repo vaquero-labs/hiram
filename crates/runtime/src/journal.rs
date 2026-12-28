@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -89,10 +90,35 @@ pub struct Claim<A: Adapter> {
     pub manifest: A::Manifest,
 }
 
+/// Exclusive supervisor-only lock wrapper (`data/worker.lock`). Registers its FD
+/// so forked process monitors close it explicitly on startup.
+struct SupervisorLock(Option<File>);
+
+impl SupervisorLock {
+    fn new(file: File) -> Self {
+        crate::platform::register_tracked_fd(file.as_raw_fd());
+        Self(Some(file))
+    }
+}
+
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            crate::platform::close_tracked_file(file);
+        }
+    }
+}
+
 pub struct Journal<A: Adapter> {
     db: Db,
     data_dir: PathBuf,
     pub authority: String,
+    /// Exclusive supervisor-only journal lock (`data/worker.lock`, kept FD_CLOEXEC).
+    /// Children NEVER inherit this descriptor.
+    #[allow(dead_code)]
+    worker_lock: SupervisorLock,
+    /// Read-only sentinel handle to `data/active.lock` (owned by trusted process monitors
+    /// via LOCK_SH, never writable by untrusted children).
     pub lock: File,
     limit: usize,
     pub adapter: A,
@@ -170,7 +196,7 @@ impl<A: Adapter> Journal<A> {
     pub fn open(data: &Path, limit: usize) -> Result<Self> {
         private_dir(data)?;
         let data = data.canonicalize().map_err(|_| "bad_spool")?;
-        let lock = File::options()
+        let worker_lock = File::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -178,7 +204,8 @@ impl<A: Adapter> Journal<A> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(data.join("worker.lock"))
             .map_err(|_| "bad_spool")?;
-        lock.try_lock().map_err(|_| "spool_locked")?;
+        worker_lock.try_lock().map_err(|_| "spool_locked")?;
+        let worker_lock = SupervisorLock::new(worker_lock);
         let path = data.join("journal.sqlite3");
         let identity = data.join("authority");
         let existing = path.try_exists().map_err(|_| "bad_spool")?;
@@ -186,6 +213,7 @@ impl<A: Adapter> Journal<A> {
             && [
                 "authority",
                 "active",
+                "active.lock",
                 "journal.sqlite3-wal",
                 "journal.sqlite3-shm",
                 "journal.sqlite3-journal",
@@ -195,6 +223,33 @@ impl<A: Adapter> Journal<A> {
         {
             return Err("journal_missing");
         }
+        // Verify no live trusted process monitor or surviving descendant still holds
+        // LOCK_SH on `active.lock` before opening recovery or deleting `data/active/*`.
+        let active_lock_path = data.join("active.lock");
+        let active_lock_ex = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&active_lock_path)
+            .map_err(|_| "bad_spool")?;
+        let fence_deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match active_lock_ex.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < fence_deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return Err("spool_locked"),
+            }
+        }
+        drop(active_lock_ex);
+        let lock = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&active_lock_path)
+            .map_err(|_| "bad_spool")?;
         let db = Db::open(&path)?;
         let authority = db.transaction(|| {
             for schema in [include_str!("schema.sql"), A::SCHEMA] {
@@ -233,8 +288,8 @@ impl<A: Adapter> Journal<A> {
                 .map_err(|_| "bad_spool")?;
             file.write_all(authority.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| "bad_spool")?;
         }
-        // A durable engine inherits the lock. No live owner can still use
-        // these directories. Independent one-shot runs use a different root.
+        // Active monitors confirmed exited via active.lock LOCK_EX above. No live
+        // execution can still use these scratch directories.
         let active = data.join("active");
         private_dir(&active)?;
         for entry in active.read_dir().map_err(|_| "bad_spool")? {
@@ -249,9 +304,20 @@ impl<A: Adapter> Journal<A> {
             }
             fs::remove_dir_all(entry.path()).map_err(|_| "bad_spool")?;
         }
-        let journal = Self { db, data_dir: data, authority, lock, limit, adapter: A::default() };
+        let journal =
+            Self { db, data_dir: data, authority, worker_lock, lock, limit, adapter: A::default() };
         journal.recover()?;
         Ok(journal)
+    }
+
+    /// Open a fresh read-only descriptor to `data/active.lock` so each monitored
+    /// execution holds an independent open file description for `LOCK_SH`.
+    pub fn active_lock(&self) -> Result<File> {
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.data_dir.join("active.lock"))
+            .map_err(|_| "spool_locked")
     }
 
     pub fn accounting(&self) -> Result<Accounting> {

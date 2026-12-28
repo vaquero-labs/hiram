@@ -23,7 +23,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 
 #[cfg(feature = "native-occt")]
@@ -310,39 +309,26 @@ fn supervise(
         .current_dir(dir)
         .env("HOME", dir)
         .env("TMPDIR", dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
     #[cfg(not(test))]
     cmd.args([mode, worker]);
     #[cfg(test)]
     cmd.args(["--exact", "cli::tests::child_entry"]).env("TEST_MODE", mode).env("TEST_PIN", worker);
-    platform::prepare_bounded(
+    let monitored = platform::run_monitored(
         &mut cmd,
+        timeout,
+        Some(cancel),
         Some(lock),
         ProcessLimits { max_file_bytes: MAX_CHILD_FILE as u64, max_cpu_secs: timeout.saturating_add(5) },
-    );
-    let mut child = cmd.spawn().map_err(|_| "engine_unavailable")?;
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    loop {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            platform::kill_group(child.id());
-            let _ = child.wait();
-            return Err(if cancel.load(Ordering::Acquire) { "cancelled" } else { "deadline" });
-        }
-        match child.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Ok(Some(s)) if s.success() => break,
-            Ok(Some(s)) if s.code() == Some(3) => return Err("invalid_pack"),
-            Ok(Some(_)) => return Err(failed),
-            Err(_) => {
-                platform::kill_group(child.id());
-                let _ = child.wait();
-                return Err(failed);
-            }
-        }
+        platform::OutputCapture::null(),
+    )?;
+    if monitored.status.success() {
+        Ok(())
+    } else if monitored.status.code() == Some(3) {
+        Err("invalid_pack")
+    } else {
+        Err(failed)
     }
-    Ok(())
 }
 
 #[derive(Clone)]

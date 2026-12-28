@@ -221,7 +221,7 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         break;
                     }
                 };
-                let lock = db.lock.try_clone().map_err(|_| "spool_locked")?;
+                let lock = db.active_lock()?;
                 let cancel = Arc::new(AtomicBool::new(false));
                 active.push((claim.key, claim.token.clone(), cancel.clone()));
                 let tx = send.clone();
