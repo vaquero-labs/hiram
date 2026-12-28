@@ -3,6 +3,7 @@
 package hiram
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -245,14 +246,31 @@ func (c *Client) AckOperation(key, receiptSHA string) (*AsyncOperationResponse, 
 	return &out, nil
 }
 
-func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+// OpenEventStream opens a live incremental pre-EOF SSE stream for `key`.
+// Cancel `ctx` or call `stream.Close()` to stop early without waiting for EOF.
+func (c *Client) OpenEventStream(ctx context.Context, key, lastEventID string) (*EventStream, error) {
 	hdrs := map[string]string{}
 	if lastEventID != "" {
 		hdrs["Last-Event-ID"] = lastEventID
 	}
-	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key+"/events", hdrs, nil)
+	return c.tx.openSSEStream(ctx, "/v1/async/operations/"+key+"/events", hdrs)
+}
+
+func (c *Client) StreamEvents(key, lastEventID string) ([]OperationEvent, error) {
+	stream, err := c.OpenEventStream(context.Background(), key, lastEventID)
 	if err != nil {
 		return nil, err
 	}
-	return ParseSSEEvents(string(raw)), nil
+	defer stream.Close()
+	var events []OperationEvent
+	for {
+		ev, ok, err := stream.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return events, nil
+		}
+		events = append(events, ev)
+	}
 }

@@ -4,7 +4,7 @@ import base64
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
-from .transport import HttpTransport, parse_sse_events, verify_bytes
+from .transport import EventStream, HttpTransport, verify_bytes
 from .types import HiramApiError, OperationEvent
 
 
@@ -247,7 +247,11 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
-    def stream_events(self, key: str, last_event_id: Optional[str] = None) -> List[OperationEvent]:
+    def iter_events(self, key: str, last_event_id: Optional[str] = None) -> EventStream:
+        """Open a live incremental pre-EOF SSE stream for `key`."""
         hdrs = {"Last-Event-ID": last_event_id} if last_event_id else None
-        _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}/events", headers=hdrs)
-        return parse_sse_events(raw.decode("utf-8"))
+        return self._http.open_sse_stream(f"/v1/async/operations/{key}/events", headers=hdrs)
+
+    def stream_events(self, key: str, last_event_id: Optional[str] = None) -> List[OperationEvent]:
+        with self.iter_events(key, last_event_id=last_event_id) as stream:
+            return list(stream)

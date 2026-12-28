@@ -2,12 +2,17 @@
 package hiram
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCatalogAndByteVerification(t *testing.T) {
@@ -38,6 +43,14 @@ func TestCatalogAndByteVerification(t *testing.T) {
 	events := ParseSSEEvents(":keepalive\nid: 3\nevent: snapshot\ndata: {\"status\":\"succeeded\"}\n\n")
 	if len(events) != 1 || events[0].ID != "3" || events[0].Event != "snapshot" {
 		t.Fatalf("unexpected SSE events: %+v", events)
+	}
+	dec := NewSSEDecoder()
+	evs, err := dec.Push([]byte("\xef\xbb\xbfid: 7\ndata: a\n\n:keepalive\n\nid: bad\x00id\ndata: b\n\n"))
+	if err != nil || len(evs) != 2 || evs[0].ID != "7" || evs[1].ID != "7" || evs[1].Data != "b" {
+		t.Fatalf("unexpected incremental SSE decode: %v %+v", err, evs)
+	}
+	if _, err := NewSSEDecoder().Push([]byte{0xff, 0xfe, '\n'}); err == nil || err.(*APIError).Code != "bad_utf8" {
+		t.Fatalf("expected bad_utf8 on invalid UTF-8, got %v", err)
 	}
 }
 
@@ -119,6 +132,119 @@ func TestNegativeAndWave2VectorsOffline(t *testing.T) {
 	}
 }
 
+func TestIncrementalPreEOFSSEChunkedAndRawSplitUTF8AndEarlyClose(t *testing.T) {
+	for _, chunked := range []bool{true, false} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := make(chan struct{})
+		peerClosed := make(chan bool, 1)
+		seenLastID := make(chan bool, 1)
+
+		go func(chunked bool) {
+			defer ln.Close()
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			rd := bufio.NewReader(conn)
+			gotLastID := false
+			for {
+				line, err := rd.ReadString('\n')
+				if err != nil {
+					break
+				}
+				if strings.HasPrefix(strings.ToLower(line), "last-event-id: 0") {
+					gotLastID = true
+				}
+				if strings.TrimRight(line, "\r\n") == "" {
+					break
+				}
+			}
+			seenLastID <- gotLastID
+
+			writePart := func(b []byte) {
+				if chunked {
+					_, _ = fmt.Fprintf(conn, "%x\r\n", len(b))
+					_, _ = conn.Write(b)
+					_, _ = conn.Write([]byte("\r\n"))
+				} else {
+					_, _ = conn.Write(b)
+				}
+			}
+			if chunked {
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"))
+			} else {
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"))
+			}
+			writePart([]byte(":keepalive\n\nid: 1\nevent: snapshot\ndata: {\"revision\":1}\n\n"))
+			select {
+			case <-gate:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			mu := []byte("\u00b5")
+			wrench := []byte("\U0001f527")
+			writePart([]byte(":heartbeat\r\n\r\nid: 2\r\nevent: progress\r\ndata: line-1 "))
+			writePart(mu[:1])
+			writePart(mu[1:])
+			writePart([]byte("\r\ndata:  line-2 "))
+			writePart(wrench[:2])
+			writePart(wrench[2:])
+			writePart([]byte("\r\n\r\n"))
+
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var probe [1]byte
+			_, readErr := conn.Read(probe[:])
+			peerClosed <- (readErr != nil)
+		}(chunked)
+
+		client := NewClient("http://"+ln.Addr().String(), "tok")
+		ctx, cancel := context.WithCancel(context.Background())
+		stream, err := client.OpenEventStream(ctx, "k-sse", "0")
+		if err != nil {
+			cancel()
+			t.Fatalf("chunked=%v open failed: %v", chunked, err)
+		}
+		start := time.Now()
+		ev1, ok, err := stream.Next()
+		if err != nil || !ok {
+			t.Fatalf("chunked=%v event 1 failed: ok=%v err=%v", chunked, ok, err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("chunked=%v event 1 waited for EOF", chunked)
+		}
+		if ev1.ID != "1" || ev1.Event != "snapshot" || ev1.Data != `{"revision":1}` {
+			t.Fatalf("unexpected ev1: %+v", ev1)
+		}
+		close(gate)
+		ev2, ok, err := stream.Next()
+		if err != nil || !ok {
+			t.Fatalf("chunked=%v event 2 failed: ok=%v err=%v", chunked, ok, err)
+		}
+		wantData := "line-1 \u00b5\n line-2 \U0001f527"
+		if ev2.ID != "2" || ev2.Event != "progress" || ev2.Data != wantData {
+			t.Fatalf("unexpected ev2: %+v (want data %q)", ev2, wantData)
+		}
+		// Close/cancel early BEFORE server sends EOF.
+		cancel()
+		_ = stream.Close()
+		select {
+		case closed := <-peerClosed:
+			if !closed {
+				t.Fatalf("chunked=%v server did not detect early close", chunked)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("chunked=%v timed out waiting for server close detection", chunked)
+		}
+		if !<-seenLastID {
+			t.Fatalf("chunked=%v missing Last-Event-ID header", chunked)
+		}
+	}
+}
+
 func TestLiveReplayIfConfigured(t *testing.T) {
 	url := os.Getenv("HIRAM_TEST_API_URL")
 	if url == "" {
@@ -156,5 +282,32 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	}
 	if metrics.VolumeMm3 <= 0 || metrics.AreaMm2 <= 0 {
 		t.Fatalf("unexpected metrics: %+v", metrics)
+	}
+	stream, err := client.OpenEventStream(context.Background(), key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	ev, ok, err := stream.Next()
+	if err != nil || !ok || ev.Event != "snapshot" {
+		t.Fatalf("unexpected live SSE snapshot: ok=%v err=%v ev=%+v", ok, err, ev)
+	}
+	var snap struct {
+		ReceiptSHA256 string `json:"receiptSha256"`
+	}
+	if err := json.Unmarshal([]byte(ev.Data), &snap); err != nil || snap.ReceiptSHA256 != expectedReceipt {
+		t.Fatalf("unexpected SSE snapshot receipt: %v %s", err, ev.Data)
+	}
+	if tamperURL := os.Getenv("HIRAM_TEST_TAMPER_URL"); tamperURL != "" {
+		tclient := NewClient(tamperURL, os.Getenv("HIRAM_TEST_API_TOKEN"))
+		if _, err := tclient.GetReceipt("missing-header", ""); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper missing header not rejected: %v", err)
+		}
+		if _, err := tclient.GetReceipt("wrong-expected", strings.Repeat("0", 64)); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper wrong expected receipt not rejected: %v", err)
+		}
+		if _, _, err := tclient.GetArtifact("altered-desc", "metrics"); err == nil || err.(*APIError).Code != "digest_mismatch" {
+			t.Fatalf("live tamper altered artifact descriptor not rejected: %v", err)
+		}
 	}
 }
