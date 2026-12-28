@@ -1672,6 +1672,7 @@ fn run(args: &[String]) -> Result<()> {
         Some("verify") => return run_verify_profile(&root, &args[1..]),
         Some("analyze-v2") => return run_analyze_v2_profile(&root, &args[1..]),
         Some("verify-v2") => return run_verify_v2_profile(&root, &args[1..]),
+        Some("gen") => return crate::cam_gen::run_cam_gen_profile(&root, &args[1..]),
         _ => (),
     }
     let home = root.join("cam");
@@ -1978,7 +1979,7 @@ pub fn entry(args: Vec<String>) -> ExitCode {
     }
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!(
-            "Hiram CAM · NIST STEP analysis & independent NC verification\n  install | demo [--out NEW_DIR] | doctor | serve [--stdio]\n  analyze-v2 doctor | analyze-v2 serve [--stdio]\n  verify doctor | verify serve [--stdio]\n  verify-v2 doctor | verify-v2 serve [--stdio]\n  notices [--json] | inventory [--json]"
+            "Hiram CAM · NIST STEP analysis & independent NC verification\n  install | demo [--out NEW_DIR] | doctor | serve [--stdio]\n  analyze-v2 doctor | analyze-v2 serve [--stdio]\n  verify doctor | verify serve [--stdio]\n  verify-v2 doctor | verify-v2 serve [--stdio]\n  gen doctor | gen serve [--stdio]\n  notices [--json] | inventory [--json]"
         );
         return ExitCode::SUCCESS;
     }
