@@ -4,8 +4,9 @@
 //! `G43 Hn`/`G49` tool length compensation, `G54.1 P1..P48` extended work offsets,
 //! fail-closed macro/mode holding, and unified `MODEL` + `DexelStock` verification.
 use super::model::{
-    DexelStock, MeshContactWitness, VerifiedMesh, swept_tool_mesh_dog_leg_penetration,
-    swept_tool_mesh_penetration,
+    BroadPhaseAccelerator, BroadPhaseDecision, BroadPhaseOpQuery, DexelStock, MeshContactWitness,
+    VerifiedMesh, swept_tool_mesh_dog_leg_penetration, swept_tool_mesh_penetration,
+    verify_op_separating_plane,
 };
 use super::*;
 use crate::{BoundsMm, ContextTool, VerifyCheckResult, VerifyContext, VerifyVerdict, valid_rigid_transform};
@@ -19,10 +20,12 @@ const MAX_CYCLE_REPEAT_L: u32 = 1000;
 
 /// Supported controller dialect profiles for `CVM-IR` lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum ControllerDialect {
+    #[serde(rename = "linuxcnc-3axis-v1")]
     LinuxCnc3AxisV1,
+    #[serde(rename = "fanuc-0i-31i-v1")]
     Fanuc0i31iV1,
+    #[serde(rename = "haas-ngc-v1")]
     HaasNgcV1,
 }
 
@@ -47,22 +50,45 @@ pub enum RapidInterpolationPolicy {
     DualStraightAndDogLeg,
 }
 
+fn default_policy_version() -> u32 {
+    DEFAULT_POLICY_VERSION
+}
+
+fn default_rapid_interpolation() -> RapidInterpolationPolicy {
+    RapidInterpolationPolicy::LinearOnly
+}
+
+fn default_chip_break_retract_mm() -> f64 {
+    1.0
+}
+
+fn default_max_cycle_pecks() -> usize {
+    2048
+}
+
 /// Versioned controller semantics and machine register tables for opt-in `DIALECT` lowering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControllerPolicy {
+    #[serde(default = "default_policy_version")]
     pub policy_version: u32,
     pub dialect: ControllerDialect,
+    #[serde(default = "default_rapid_interpolation")]
     pub rapid_interpolation: RapidInterpolationPolicy,
     /// Tool length compensation registers `H1..H999` in millimetres (`H0` is always `0.0`).
+    #[serde(default)]
     pub tool_length_offsets_mm: BTreeMap<u32, f64>,
     /// Named setup-to-machine rigid 4x4 transforms (`"G54"..="G59"`, `"G54.1 P1"..="G54.1 P48"`).
+    #[serde(default)]
     pub work_offsets: BTreeMap<String, [f64; 16]>,
     /// High-speed chip-break incremental retract distance (`G73`) in millimetres.
+    #[serde(default = "default_chip_break_retract_mm")]
     pub chip_break_retract_mm: f64,
     /// Work bound on pecks per canned cycle hole.
+    #[serde(default = "default_max_cycle_pecks")]
     pub max_cycle_pecks: usize,
     /// Optional strict shop policy: require `H` register number on `G43` to match active `T`.
+    #[serde(default)]
     pub require_matching_h_register: bool,
 }
 
@@ -1935,6 +1961,7 @@ pub fn verify_cvm_with_model(
     policy: &ControllerPolicy,
     model: Option<&VerifiedMesh>,
     mut dexel_stock: Option<&mut DexelStock>,
+    accel: Option<&dyn BroadPhaseAccelerator>,
 ) -> Result<ModelVerifyReport> {
     ctx.validate()?;
     let cvm = lower_to_cvm(program_bytes, policy);
@@ -2602,43 +2629,104 @@ pub fn verify_cvm_with_model(
                 mesh.reference.eps_chord_mm
             );
 
+            // Resolve setup-space motion queries in exact op order before optional batch
+            // broad-phase screening so error precedence and line attribution stay identical.
+            struct PreparedMeshOp<'a> {
+                op: &'a CvmMotionOp,
+                tool: &'a ContextTool,
+                start_s: [f64; 3],
+                end_s: [f64; 3],
+                arc_s: Option<ArcGeometry>,
+                is_dog_leg: bool,
+                query: BroadPhaseOpQuery,
+            }
+            let mut prepared: Vec<PreparedMeshOp<'_>> = Vec::with_capacity(cvm.ops.len());
+            let mut early_unknown: Option<(u32, String)> = None;
             for op in &cvm.ops {
                 if op.kind == CvmPrimitiveKind::Dwell {
                     continue;
                 }
                 let Some(&tool) = tools_by_num.get(&op.tool) else {
-                    status = VerifyVerdict::Unknown;
-                    hit_line = Some(op.line);
-                    hit_reason = format!("tool T{} missing during 3D model gouge sweep", op.tool);
+                    early_unknown =
+                        Some((op.line, format!("tool T{} missing during 3D model gouge sweep", op.tool)));
                     break;
                 };
                 let Some((start_s, end_s, arc_s)) = op_in_ctx_setup(op, policy, ctx) else {
-                    status = VerifyVerdict::Unknown;
-                    hit_line = Some(op.line);
-                    hit_reason = format!(
-                        "cannot map work offset '{}' into setup frame '{}' for 3D model gouge check",
-                        op.work_offset, ctx.wcs.code
-                    );
+                    early_unknown = Some((
+                        op.line,
+                        format!(
+                            "cannot map work offset '{}' into setup frame '{}' for 3D model gouge check",
+                            op.work_offset, ctx.wcs.code
+                        ),
+                    ));
                     break;
                 };
-                let is_dog_leg_op = op.kind == CvmPrimitiveKind::RapidDogLeg
+                let is_dog_leg = op.kind == CvmPrimitiveKind::RapidDogLeg
                     || (op.kind == CvmPrimitiveKind::CycleRapidToXY
                         && policy.rapid_interpolation == RapidInterpolationPolicy::DualStraightAndDogLeg
                         && (start_s[0] != end_s[0] && start_s[1] != end_s[1]));
-                let rep = if is_dog_leg_op {
+                let task_id = prepared.len();
+                let query = BroadPhaseOpQuery {
+                    task_id,
+                    op_index: op.op_index,
+                    line: op.line,
+                    start_setup_mm: start_s,
+                    end_setup_mm: end_s,
+                    arc_setup: arc_s,
+                    is_dog_leg,
+                    is_cutting: op.is_cutting,
+                    tool_radius_mm: tool.diameter_mm * 0.5,
+                    flute_length_mm: tool.flute_length_mm,
+                    stickout_mm: tool.stickout_mm,
+                    holder_radius_mm: tool.holder_diameter_mm * 0.5,
+                    holder_length_mm: tool.holder_length_mm,
+                };
+                prepared.push(PreparedMeshOp { op, tool, start_s, end_s, arc_s, is_dog_leg, query });
+            }
+
+            // Optional split-trust broad-phase batch screen (exhaustive slot count required).
+            let bp_decisions: Option<Vec<BroadPhaseDecision>> = accel.and_then(|acc| {
+                let queries: Vec<BroadPhaseOpQuery> =
+                    prepared.iter().map(|p| p.query.clone()).collect();
+                match acc.screen_mesh_ops(mesh, &queries, ctx.clearances.max_gouge_mm) {
+                    Ok(ds) if ds.len() == queries.len() => Some(ds),
+                    _ => None,
+                }
+            });
+
+            for (task_id, item) in prepared.iter().enumerate() {
+                if let Some(decision) = bp_decisions.as_ref().and_then(|ds| ds.get(task_id)) {
+                    match decision {
+                        BroadPhaseDecision::Excluded { separating_normal }
+                            if verify_op_separating_plane(&item.query, mesh, *separating_normal) =>
+                        {
+                            continue;
+                        }
+                        BroadPhaseDecision::VerifiedSafe { interval_mm }
+                            if interval_mm.is_valid()
+                                && interval_mm.lo >= 0.0
+                                && interval_mm.hi <= ctx.clearances.max_gouge_mm =>
+                        {
+                            worst_hi = worst_hi.max(interval_mm.hi);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let rep = if item.is_dog_leg {
                     swept_tool_mesh_dog_leg_penetration(
-                        start_s,
-                        end_s,
-                        tool,
+                        item.start_s,
+                        item.end_s,
+                        item.tool,
                         mesh,
                         ctx.clearances.max_gouge_mm,
                     )
                 } else {
                     swept_tool_mesh_penetration(
-                        start_s,
-                        end_s,
-                        arc_s.as_ref(),
-                        tool,
+                        item.start_s,
+                        item.end_s,
+                        item.arc_s.as_ref(),
+                        item.tool,
                         mesh,
                         ctx.clearances.max_gouge_mm,
                     )
@@ -2647,7 +2735,7 @@ pub fn verify_cvm_with_model(
                 match rep.verdict {
                     BoundVerdict::Violated => {
                         status = VerifyVerdict::Fail;
-                        hit_line = Some(op.line);
+                        hit_line = Some(item.op.line);
                         let face_str = rep.witness.as_ref().map_or_else(String::new, |w| {
                             format!(" on face {} tri {} ({})", w.face_id, w.tri_id, w.component)
                         });
@@ -2664,7 +2752,7 @@ pub fn verify_cvm_with_model(
                     BoundVerdict::Unknown => {
                         if status == VerifyVerdict::Pass {
                             status = VerifyVerdict::Unknown;
-                            hit_line = Some(op.line);
+                            hit_line = Some(item.op.line);
                             material_witness = rep.witness;
                             hit_reason = format!(
                                 "3D mesh gouge interval [{:.6}, {:.6}] mm straddles {} mm (eps_chord={} mm)",
@@ -2677,6 +2765,13 @@ pub fn verify_cvm_with_model(
                     }
                     BoundVerdict::Safe => {}
                 }
+            }
+            if status != VerifyVerdict::Fail
+                && let Some((line, reason)) = early_unknown
+            {
+                status = VerifyVerdict::Unknown;
+                hit_line = Some(line);
+                hit_reason = reason;
             }
             let measured = match (status, material_witness.as_ref()) {
                 (VerifyVerdict::Fail, Some(w)) => Some(round_nm(w.lo_mm)),

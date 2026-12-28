@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 hiram-runtime.workspace = true
+hiram-wire = { path = "../../crates/wire" }
 serde.workspace = true
 serde_json.workspace = true
 

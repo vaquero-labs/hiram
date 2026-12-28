@@ -1813,3 +1813,212 @@ extern "C" int hiram_step_v2(const char* input_path, const char* output_path) no
     return 1;
   }
 }
+
+// Additive analyze.v2 certified mesh tessellator (leaves hiram_step and hiram_step_v2 untouched).
+// Return codes:
+//   0 = success (stream "HGM3" written to output_path)
+//   1 = parse / transfer / tessellation failure
+//   2 = invalid arguments
+//   3 = invalid_geometry (open shells, standalone open shells, or invalid B-Rep solids)
+extern "C" int hiram_step_v2_mesh(const char* input_path,
+                                  const char* output_path,
+                                  double lin_deflection,
+                                  double ang_deflection) noexcept {
+  try {
+    if (!input_path || !output_path || !input_path[0] || !output_path[0]) return 2;
+    if (!std::isfinite(lin_deflection) || lin_deflection <= 0.0 || lin_deflection > 1.0) return 2;
+    if (!std::isfinite(ang_deflection) || ang_deflection <= 0.0 || ang_deflection > 1.5) return 2;
+    std::lock_guard<std::mutex> occt_lock(g_occt_mutex);
+
+    DocGuard guard;
+    guard.app = XCAFApp_Application::GetApplication();
+    guard.app->NewDocument("BinXCAF", guard.doc);
+    XCAFDoc_DocumentTool::SetLengthUnit(guard.doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
+
+    STEPCAFControl_Reader reader;
+    reader.SetGDTMode(false);
+    reader.SetNameMode(false);
+    reader.SetPropsMode(false);
+    reader.SetColorMode(false);
+    reader.ChangeReader().SetSystemLengthUnit(1.0);
+
+    if (reader.ReadFile(input_path) != IFSelect_RetDone) return 1;
+
+    auto pre_model = reader.Reader().StepModel();
+    if (pre_model.IsNull() || pre_model->NbEntities() == 0) return 1;
+    for (int i = 1; i <= pre_model->NbEntities(); ++i) {
+      auto ent = pre_model->Value(i);
+      if (ent.IsNull()) continue;
+      if (auto cu = occ::down_cast<StepBasic_ConversionBasedUnit>(ent); !cu.IsNull()) {
+        if (cu->ConversionFactor().IsNull()) return 1;
+      }
+      if (auto guac = occ::down_cast<StepRepr_GlobalUnitAssignedContext>(ent); !guac.IsNull()) {
+        if (guac->Units().IsNull()) return 1;
+        for (int u = 1; u <= guac->NbUnits(); ++u) {
+          if (guac->UnitsValue(u).IsNull()) return 1;
+        }
+      }
+    }
+
+    NCollection_Sequence<TCollection_AsciiString> names, angles, solid_angles;
+    reader.ChangeReader().FileUnits(names, angles, solid_angles);
+    uint32_t units = 0;
+    for (auto name : names) {
+      name.LowerCase();
+      uint32_t next = name == "millimetre" ? 1 : name == "metre" ? 2 : name == "inch" ? 3 : 0;
+      if (!next || (units && next != units)) return 1;
+      units = next;
+    }
+    if (!units) return 1;
+
+    if (!reader.Transfer(guard.doc)) return 1;
+    double scale_mm = 0.0;
+    if (!XCAFDoc_DocumentTool::GetLengthUnit(guard.doc, scale_mm, UnitsMethods_LengthUnit_Millimeter) ||
+        std::abs(scale_mm - 1.0) > 1e-9) {
+      return 1;
+    }
+
+    auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(guard.doc->Main());
+
+    struct MeshOcc {
+      uint32_t occurrence_id = 0;
+      uint8_t is_mirrored = 0;
+      TopoDS_Shape located_solid;
+    };
+    std::vector<MeshOcc> occurrences;
+    uint32_t standalone_open_shells = 0;
+    std::vector<std::string> ancestorStack;
+
+    auto walkLabel = [&](auto&& self,
+                         const TDF_Label& label,
+                         const TopLoc_Location& accum_loc,
+                         int depth) -> void {
+      if (depth > MAX_ASSEMBLY_DEPTH) throw std::runtime_error("assembly_depth");
+      std::string entry = labelEntry(label);
+      if (std::find(ancestorStack.begin(), ancestorStack.end(), entry) != ancestorStack.end()) {
+        throw std::runtime_error("assembly_cycle");
+      }
+      ancestorStack.push_back(entry);
+
+      if (XCAFDoc_ShapeTool::IsReference(label)) {
+        TopLoc_Location local_loc = XCAFDoc_ShapeTool::GetLocation(label);
+        TopLoc_Location world_loc = accum_loc.Multiplied(local_loc);
+        TDF_Label refLabel;
+        if (XCAFDoc_ShapeTool::GetReferredShape(label, refLabel)) {
+          if (XCAFDoc_ShapeTool::IsAssembly(refLabel)) {
+            NCollection_Sequence<TDF_Label> comps;
+            XCAFDoc_ShapeTool::GetComponents(refLabel, comps, false);
+            for (int i = 1; i <= comps.Length(); ++i) {
+              self(self, comps.Value(i), world_loc, depth + 1);
+            }
+          } else {
+            TopoDS_Shape protoShape = XCAFDoc_ShapeTool::GetShape(refLabel);
+            for (TopExp_Explorer shit(protoShape, TopAbs_SHELL, TopAbs_SOLID); shit.More(); shit.Next()) {
+              ++standalone_open_shells;
+            }
+            for (TopExp_Explorer sit(protoShape, TopAbs_SOLID); sit.More(); sit.Next()) {
+              if (occurrences.size() >= MAX_OCCURRENCES) throw std::runtime_error("too_many_occurrences");
+              TopoDS_Shape located = sit.Current().Moved(world_loc);
+              gp_Trsf tr = located.Location().Transformation();
+              MeshOcc occ;
+              occ.occurrence_id = static_cast<uint32_t>(occurrences.size());
+              occ.is_mirrored = (tr.VectorialPart().Determinant() < 0.0 || tr.IsNegative()) ? 1 : 0;
+              occ.located_solid = located;
+              occurrences.push_back(std::move(occ));
+            }
+          }
+        }
+      } else if (XCAFDoc_ShapeTool::IsAssembly(label)) {
+        TopLoc_Location local_loc = XCAFDoc_ShapeTool::GetLocation(label);
+        TopLoc_Location world_loc = accum_loc.Multiplied(local_loc);
+        NCollection_Sequence<TDF_Label> comps;
+        XCAFDoc_ShapeTool::GetComponents(label, comps, false);
+        for (int i = 1; i <= comps.Length(); ++i) {
+          self(self, comps.Value(i), world_loc, depth + 1);
+        }
+      } else {
+        TopoDS_Shape protoShape = XCAFDoc_ShapeTool::GetShape(label);
+        if (!protoShape.IsNull()) {
+          for (TopExp_Explorer shit(protoShape, TopAbs_SHELL, TopAbs_SOLID); shit.More(); shit.Next()) {
+            ++standalone_open_shells;
+          }
+          for (TopExp_Explorer sit(protoShape, TopAbs_SOLID); sit.More(); sit.Next()) {
+            if (occurrences.size() >= MAX_OCCURRENCES) throw std::runtime_error("too_many_occurrences");
+            TopoDS_Shape located = accum_loc.IsIdentity() ? sit.Current() : sit.Current().Moved(accum_loc);
+            gp_Trsf tr = located.Location().Transformation();
+            MeshOcc occ;
+            occ.occurrence_id = static_cast<uint32_t>(occurrences.size());
+            occ.is_mirrored = (tr.VectorialPart().Determinant() < 0.0 || tr.IsNegative()) ? 1 : 0;
+            occ.located_solid = located;
+            occurrences.push_back(std::move(occ));
+          }
+        }
+      }
+
+      ancestorStack.pop_back();
+    };
+
+    NCollection_Sequence<TDF_Label> freeShapes;
+    shapeTool->GetFreeShapes(freeShapes);
+    for (int i = 1; i <= freeShapes.Length(); ++i) {
+      walkLabel(walkLabel, freeShapes.Value(i), TopLoc_Location(), 0);
+    }
+    if (standalone_open_shells > 0) return 3;
+    if (occurrences.empty()) return 1;
+
+    // Fail closed with invalid_geometry (3) on any open shell or invalid B-Rep solid.
+    for (const auto& occ : occurrences) {
+      if (!BRepCheck_Analyzer(occ.located_solid).IsValid()) return 3;
+      uint32_t closed_shells = 0;
+      uint32_t open_shells = 0;
+      for (TopExp_Explorer shit(occ.located_solid, TopAbs_SHELL); shit.More(); shit.Next()) {
+        TopoDS_Shell sh = TopoDS::Shell(shit.Current());
+        if (sh.Closed()) ++closed_shells;
+        else ++open_shells;
+      }
+      if (open_shells > 0 || closed_shells == 0) return 3;
+    }
+
+    // Deterministic single-threaded incremental meshing at absolute linear deflection <= lin_deflection.
+    for (const auto& occ : occurrences) {
+      BRepMesh_IncrementalMesh mesher(occ.located_solid, lin_deflection, false, ang_deflection, false);
+      if (!mesher.IsDone()) return 1;
+    }
+
+    Stream s(output_path);
+    s.write("HGM3", 4);
+    s.count(1);
+    s.count(static_cast<uint32_t>(occurrences.size()));
+    for (const auto& occ : occurrences) {
+      s.count(occ.occurrence_id);
+      auto faces = children(occ.located_solid, TopAbs_FACE);
+      s.count(static_cast<uint32_t>(faces.size()));
+      for (const auto& raw : faces) {
+        auto face = TopoDS::Face(raw);
+        TopLoc_Location loc;
+        auto mesh = BRep_Tool::Triangulation(face, loc);
+        if (mesh.IsNull() || !mesh->NbTriangles()) return 1;
+        const gp_Trsf& tr = loc.Transformation();
+        s.count(static_cast<uint32_t>(mesh->NbNodes()));
+        for (int i = 1; i <= mesh->NbNodes(); ++i) {
+          s.point(mesh->Node(i).Transformed(tr));
+        }
+        s.count(static_cast<uint32_t>(mesh->NbTriangles()));
+        bool flip = (face.Orientation() == TopAbs_REVERSED) ^ (occ.is_mirrored != 0);
+        for (int i = 1; i <= mesh->NbTriangles(); ++i) {
+          int a, b, c;
+          mesh->Triangle(i).Get(a, b, c);
+          if (flip) std::swap(b, c);
+          s.count(static_cast<uint32_t>(a - 1));
+          s.count(static_cast<uint32_t>(b - 1));
+          s.count(static_cast<uint32_t>(c - 1));
+        }
+      }
+    }
+    s.write("END3", 4);
+    if (std::fclose(s.out.release())) return 1;
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+}
