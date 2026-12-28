@@ -5,6 +5,7 @@
 use super::*;
 use crate::{BoundsMm, ContextTool, VerifyContext, valid_rigid_transform};
 use hiram_runtime::{Result, sha256};
+use hiram_verify_math::{cr_atan2, cr_hypot, cr_sin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -277,7 +278,7 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 fn norm3(a: [f64; 3]) -> f64 {
-    a[0].hypot(a[1]).hypot(a[2])
+    cr_hypot(cr_hypot(a[0], a[1]), a[2])
 }
 
 #[inline]
@@ -708,7 +709,7 @@ impl VerifiedMesh {
             }
             let num = dot3(a, cross3(b, c));
             let den = la * lb * lc + dot3(a, b) * lc + dot3(b, c) * la + dot3(c, a) * lb;
-            omega += 2.0 * num.atan2(den);
+            omega += 2.0 * cr_atan2(num, den);
         }
         omega / (4.0 * PI)
     }
@@ -917,7 +918,7 @@ fn cylinder_intersects_triangle(
 
 #[inline]
 fn support_cylinder(xy: [f64; 2], r: f64, z_lo: f64, z_hi: f64, dir: [f64; 3]) -> [f64; 3] {
-    let h = dir[0].hypot(dir[1]);
+    let h = cr_hypot(dir[0], dir[1]);
     let (rx, ry) = if h > 0.0 { (r * dir[0] / h, r * dir[1] / h) } else { (r, 0.0) };
     let z = if dir[2] >= 0.0 { z_hi } else { z_lo };
     [xy[0] + rx, xy[1] + ry, z]
@@ -941,7 +942,7 @@ fn support_triangle(tri: &MeshTriangle, dir: [f64; 3]) -> [f64; 3] {
 fn closest_point_on_cylinder(xy: [f64; 2], r: f64, z_lo: f64, z_hi: f64, q: [f64; 3]) -> [f64; 3] {
     let dx = q[0] - xy[0];
     let dy = q[1] - xy[1];
-    let d = dx.hypot(dy);
+    let d = cr_hypot(dx, dy);
     let (cx, cy) = if d > r { (xy[0] + dx * (r / d), xy[1] + dy * (r / d)) } else { (q[0], q[1]) };
     [cx, cy, q[2].clamp(z_lo, z_hi)]
 }
@@ -1071,7 +1072,7 @@ fn point_aabb_dist_lo(p: [f64; 3], b: &BoundsMm) -> f64 {
     let dx = (b.min[0] - p[0]).max(p[0] - b.max[0]).max(0.0);
     let dy = (b.min[1] - p[1]).max(p[1] - b.max[1]).max(0.0);
     let dz = (b.min[2] - p[2]).max(p[2] - b.max[2]).max(0.0);
-    let d = dx.hypot(dy).hypot(dz);
+    let d = cr_hypot(cr_hypot(dx, dy), dz);
     (d - 8.0 * f64::EPSILON * d.max(1.0)).max(0.0)
 }
 
@@ -1190,7 +1191,7 @@ pub fn cylinder_mesh_signed_distance(
             // Clamp strictly inside the cylinder so `p in C` is unconditionally guaranteed.
             let dx = p[0] - xy[0];
             let dy = p[1] - xy[1];
-            let d_xy = dx.hypot(dy);
+            let d_xy = cr_hypot(dx, dy);
             let (px, py) = if d_xy > radius {
                 (xy[0] + dx * (radius / d_xy), xy[1] + dy * (radius / d_xy))
             } else {
@@ -1246,7 +1247,7 @@ pub fn cylinder_mesh_signed_distance(
             for target_xy in [[tri_centroid[0], tri_centroid[1]], [tri_hit[0], tri_hit[1]]] {
                 let dx = target_xy[0] - xy[0];
                 let dy = target_xy[1] - xy[1];
-                let d_xy = dx.hypot(dy);
+                let d_xy = cr_hypot(dx, dy);
                 let rim = if d_xy > 1e-12 {
                     [xy[0] + radius * dx / d_xy, xy[1] + radius * dy / d_xy]
                 } else {
@@ -1315,7 +1316,7 @@ pub fn cylinder_mesh_signed_distance(
                 hit_face = fid;
                 hit_tri = tid;
             }
-            best_pen_hi = cd.hi + radius.hypot(0.5 * h);
+            best_pen_hi = cd.hi + cr_hypot(radius, 0.5 * h);
         }
         best_pen_hi = best_pen_hi.max(best_pen_lo);
         return (
@@ -1595,7 +1596,7 @@ pub fn recheck_mesh_witness(
     if !p.iter().all(|c| c.is_finite()) || !tip.iter().all(|c| c.is_finite()) {
         return false;
     }
-    let d_xy = (p[0] - tip[0]).hypot(p[1] - tip[1]);
+    let d_xy = cr_hypot(p[0] - tip[0], p[1] - tip[1]);
     let z_lo = tip[2] + z_off_lo;
     let z_hi = tip[2] + z_off_hi;
     let geom_guard = 1e-9 * radius.max(1.0);
@@ -1642,8 +1643,8 @@ pub fn swept_cylinder_mesh_penetration(
         if let Some(a) = arc {
             let dtheta = (a.sweep_rad * (u1 - u0)).abs();
             let dz = ((a.z1_mm - a.z0_mm) * (u1 - u0)).abs();
-            let xy = 2.0 * a.radius_mm * (0.25 * dtheta).sin();
-            xy.hypot(0.5 * dz) + a.radius_mismatch_mm + 16.0 * f64::EPSILON * a.radius_mm.max(1.0)
+            let xy = 2.0 * a.radius_mm * cr_sin(0.25 * dtheta);
+            cr_hypot(xy, 0.5 * dz) + a.radius_mismatch_mm + 16.0 * f64::EPSILON * a.radius_mm.max(1.0)
         } else {
             let p0 = tip_at(start_mm, end_mm, u0);
             let p1 = tip_at(start_mm, end_mm, u1);
@@ -2800,10 +2801,10 @@ impl DexelStock {
                     let dx = xc - (start_mm[0] + t * vx);
                     let dy = yc - (start_mm[1] + t * vy);
                     let z_t = start_mm[2] + t * (end_mm[2] - start_mm[2]);
-                    (dx.hypot(dy), z_t)
+                    (cr_hypot(dx, dy), z_t)
                 } else {
                     // Pure vertical plunge/retract: disk reaches z_min across its entire footprint.
-                    ((xc - start_mm[0]).hypot(yc - start_mm[1]), tip_min)
+                    (cr_hypot(xc - start_mm[0], yc - start_mm[1]), tip_min)
                 };
 
                 let idx = iy * self.nx + ix;
@@ -2822,7 +2823,7 @@ impl DexelStock {
                 }
                 // Also apply exact endpoint disk cuts (handles steep ramps landing on floor).
                 for ep in [start_mm, end_mm] {
-                    let d_ep = (xc - ep[0]).hypot(yc - ep[1]);
+                    let d_ep = cr_hypot(xc - ep[0], yc - ep[1]);
                     let z_ep = ep[2].max(self.bounds_mm.min[2]);
                     if d_ep + half_diag <= radius && self.z_top_hi[idx] <= ep[2] + flute_length_mm {
                         self.z_top_hi[idx] = self.z_top_hi[idx].min(z_ep);
