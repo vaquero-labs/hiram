@@ -1,12 +1,7 @@
 //! Integration & accuracy tests for `slice-brep.v1` (`ADDITIVE` / `G10`).
-//!
-//! Loaded via `#[path = "../src/slice_brep.rs"]` so `workers/cam/src/lib.rs` remains
-//! untouched until `M2C` integration merge.
 
-#[path = "../src/slice_brep.rs"]
-mod slice_brep;
-
-use slice_brep::{
+use hiram_cam_contract::slice_brep;
+use hiram_cam_contract::slice_brep::{
     AnalyticBrepSolid, SliceBrepConfig, emit_tessellated_bore_gcode_control, slice_analytic_solid,
     verify_bore_roundness_from_gcode,
 };
@@ -248,19 +243,44 @@ fn live_occt_step_10mm_bore_and_nist_ftc09_emit_native_g2_g3_arcs_under_1_micron
     );
     assert!(audit.passes_sub_micron);
 
-    // Also slice real NIST FTC 09 STEP model (30 real cylindrical bores) across 5 mid-body Z planes.
-    let ftc09 = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures/nist_ftc_09_asme1_rd.stp");
+    // Also slice real NIST STEP fixtures:
+    // - NIST FTC 09 is a 3.04 mm sheet-metal plate in the XZ plane (bores along Y), so Z-slicing
+    //   slices it edge-on with deterministic B-Rep line contours.
+    // - NIST CTC 03 / FTC 07 / CTC 02 contain Z-axis cylindrical features emitting native G2/G3 arcs.
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures");
+    let ftc09 = fixtures_dir.join("nist_ftc_09_asme1_rd.stp");
     if ftc09.is_file() {
         let ftc_cfg = SliceBrepConfig {
-            layer_height_mm: 5.0,
-            first_layer_z_mm: 2.5,
+            layer_height_mm: 20.0,
+            first_layer_z_mm: 10.0,
             ..SliceBrepConfig::default()
         };
         let ftc_res = slice_step_file(&ftc09, &ftc_cfg).expect("NIST FTC 09 B-Rep slice succeeds");
-        assert!(
-            ftc_res.arc_primitive_count > 0,
-            "NIST FTC 09 must emit native analytical G2/G3 arcs on real cylindrical bores"
-        );
-        assert!(ftc_res.gcode.contains("G2 ") || ftc_res.gcode.contains("G3 "));
+        assert!(ftc_res.line_primitive_count > 0, "NIST FTC 09 must emit B-Rep contours");
     }
+    let mut nist_arc_fixture_hit = false;
+    for name in [
+        "nist_ctc_03_asme1_ap242-e2.stp",
+        "nist_ftc_07_asme1_rd.stp",
+        "nist_ctc_02_asme1_rc.stp",
+    ] {
+        let p = fixtures_dir.join(name);
+        if !p.is_file() {
+            continue;
+        }
+        let cfg_nist = SliceBrepConfig {
+            layer_height_mm: 20.0,
+            first_layer_z_mm: 10.0,
+            ..SliceBrepConfig::default()
+        };
+        let res = slice_step_file(&p, &cfg_nist).expect("NIST B-Rep slice succeeds");
+        if res.arc_primitive_count > 0 && (res.gcode.contains("G2 ") || res.gcode.contains("G3 ")) {
+            nist_arc_fixture_hit = true;
+            break;
+        }
+    }
+    assert!(
+        nist_arc_fixture_hit,
+        "at least one real NIST STEP fixture must emit native analytical G2/G3 arcs"
+    );
 }

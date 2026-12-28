@@ -1,34 +1,21 @@
 //! Wave 2C `ADDITIVE` integration tests for `verify-fdm.v2` (`verify_gpu.rs`)
 //! and `nest.v1` (`nest.rs`).
-//!
-//! Loaded via `#[path = "../src/verify_gpu.rs"]` and `#[path = "../src/nest.rs"]`
-//! so `workers/orca/src/lib.rs` stays untouched until `M2C` integration merge.
 
-// Re-export `verify` at crate root so `verify_gpu.rs`'s `use crate::verify::...`
-// resolves identically here and when wired into `workers/orca/src/lib.rs`.
-pub use hiram_orca::verify;
-
-#[path = "../src/verify_gpu.rs"]
-mod verify_gpu;
-
-#[path = "../src/nest.rs"]
-mod nest;
-
-use hiram_orca::verify::{BuildVolume, KeepOutBore, Verdict, VerifyPolicy};
-use nest::{
+use hiram_orca::nest::{
     BuildPlateUm, FleetQualificationRecord, GantryCollisionKind, GantryEnvelopeUm, NestPartSpec,
     NestRequest, PlacedPart, PointUm, PolygonUm, PromotionBlockReason, SliceReceiptRef,
     UnplacedReason, check_sequential_gantry_clearance, decompose_convex, evaluate_fleet_promotion,
     nest_plate, point_strictly_in_polygon, polygons_overlap_strict,
 };
+use hiram_orca::verify::{BuildVolume, KeepOutBore, Verdict, VerifyPolicy};
+use hiram_orca::verify_gpu::{
+    CadSdfSpec, ExpectedWallSpec, FdmGpuBackend, FdmGpuExecMode, FdmV2CheckId, VerifyFdmV2Config,
+    validate_no_non_canonical_keys, verify_fdm_v2,
+};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use verify_gpu::{
-    CadSdfSpec, ExpectedWallSpec, FdmGpuBackend, FdmGpuExecMode, FdmV2CheckId, VerifyFdmV2Config,
-    validate_no_non_canonical_keys, verify_fdm_v2,
-};
 
 fn ensure_gpu_exec_binary() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();

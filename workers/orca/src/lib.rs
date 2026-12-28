@@ -6,6 +6,8 @@ pub mod archive;
 pub mod bgcode;
 #[forbid(unsafe_code)]
 pub mod inspect;
+#[forbid(unsafe_code)]
+pub mod nest;
 pub mod ornl;
 pub mod platform;
 #[forbid(unsafe_code)]
@@ -14,6 +16,8 @@ pub mod profiles;
 pub mod project;
 #[forbid(unsafe_code)]
 pub mod verify;
+#[forbid(unsafe_code)]
+pub mod verify_gpu;
 #[forbid(unsafe_code)]
 pub mod verify_service;
 use hiram_runtime::sqlite;

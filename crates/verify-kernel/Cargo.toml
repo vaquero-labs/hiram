@@ -1,5 +1,3 @@
-[workspace] # removed at M2C merge
-
 [package]
 name = "hiram-verify-kernel"
 version = "0.0.2-beta"

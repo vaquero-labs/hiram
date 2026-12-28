@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["cli", "spec", "crates/wire", "crates/runtime", "crates/gateway", "crates/abi", "crates/verify-math", "crates/gpu-exec", "sdk/rust", "workers/orca", "workers/cam"]
+members = ["cli", "spec", "crates/wire", "crates/runtime", "crates/gateway", "crates/abi", "crates/verify-math", "crates/verify-kernel", "crates/gpu-exec", "sdk/rust", "workers/orca", "workers/cam"]
 
 [workspace.package]
 version = "0.0.2-beta"
