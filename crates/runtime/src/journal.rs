@@ -20,11 +20,14 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+pub const JOURNAL_VERSION: u32 = 2;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounting {
     pub unfinished_jobs: usize,
     pub retained_bytes: usize,
     pub history_bytes: usize,
+    pub staging_bytes: usize,
 }
 
 /// The worker owns its typed inputs, deployment pins and artifact storage.
@@ -150,10 +153,12 @@ fn recount_db<A: Adapter>(db: &Db) -> Result<Accounting> {
          FROM events",
         &[],
     )?;
+    let uploads = db.one("SELECT coalesce(sum(length(data)), 0) FROM uploads", &[])?;
     Ok(Accounting {
         unfinished_jobs: parse_usize(&jobs, 0)?,
         retained_bytes: A::retained_bytes(db)?,
         history_bytes: parse_usize(&jobs, 1)? + parse_usize(&events, 0)?,
+        staging_bytes: parse_usize(&uploads, 0)?,
     })
 }
 
@@ -161,27 +166,51 @@ fn write_accounting(db: &Db, acc: Accounting) -> Result<()> {
     let u = acc.unfinished_jobs.to_string();
     let r = acc.retained_bytes.to_string();
     let h = acc.history_bytes.to_string();
+    let s = acc.staging_bytes.to_string();
     db.run(
-        "INSERT INTO accounting(singleton,unfinished_jobs,retained_bytes,history_bytes) VALUES(1,?,?,?)
+        "INSERT INTO accounting(singleton,unfinished_jobs,retained_bytes,history_bytes,staging_bytes)
+         VALUES(1,?,?,?,?)
          ON CONFLICT(singleton) DO UPDATE SET
            unfinished_jobs=excluded.unfinished_jobs,
            retained_bytes=excluded.retained_bytes,
-           history_bytes=excluded.history_bytes",
-        &[Text(&u), Text(&r), Text(&h)],
+           history_bytes=excluded.history_bytes,
+           staging_bytes=excluded.staging_bytes",
+        &[Text(&u), Text(&r), Text(&h), Text(&s)],
     )?;
     Ok(())
 }
 
 fn read_accounting(db: &Db) -> Result<Accounting> {
     let row = db.one(
-        "SELECT unfinished_jobs, retained_bytes, history_bytes FROM accounting WHERE singleton=1",
+        "SELECT unfinished_jobs, retained_bytes, history_bytes, staging_bytes
+         FROM accounting WHERE singleton=1",
         &[],
     )?;
     Ok(Accounting {
         unfinished_jobs: parse_usize(&row, 0)?,
         retained_bytes: parse_usize(&row, 1)?,
         history_bytes: parse_usize(&row, 2)?,
+        staging_bytes: parse_usize(&row, 3)?,
     })
+}
+
+fn next_usage_seq(db: &Db) -> Result<u64> {
+    let row = db.one(
+        "UPDATE accounting SET usage_seq = usage_seq + 1 WHERE singleton=1 RETURNING usage_seq",
+        &[],
+    )?;
+    row.text(0)?.parse::<u64>().map_err(|_| "journal_error")
+}
+
+fn table_has_column(db: &Db, table: &str, column: &str) -> Result<bool> {
+    let rows = db.run(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",
+        &[Text(table)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    Ok(row.text(0)?.contains(column))
 }
 
 fn apply_delta(cur: usize, delta: isize) -> Result<usize> {
@@ -252,16 +281,58 @@ impl<A: Adapter> Journal<A> {
             .map_err(|_| "bad_spool")?;
         let db = Db::open(&path)?;
         let authority = db.transaction(|| {
+            if existing {
+                // Verify journal schema version BEFORE applying any DDL or mutation so
+                // an older binary refuses newer migrated journals cleanly.
+                let has_identity = !db
+                    .run("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity'", &[])?
+                    .is_empty();
+                if !has_identity {
+                    return Err("integrity_lost");
+                }
+                let row = db.one("SELECT authority,version FROM identity WHERE singleton=1", &[])?;
+                let ver = row.text(1)?;
+                if ver != "1" && ver != "2" {
+                    return Err("unsupported_journal");
+                }
+                if ver == "1" {
+                    // Upgrade v1 -> v2: add staging_bytes & usage_seq to accounting if it exists,
+                    // and replace full queue/retention indexes with partial indexes.
+                    let has_acc = !db
+                        .run("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='accounting'", &[])?
+                        .is_empty();
+                    if has_acc {
+                        if !table_has_column(&db, "accounting", "staging_bytes")? {
+                            db.run(
+                                "ALTER TABLE accounting ADD COLUMN staging_bytes INTEGER NOT NULL DEFAULT 0",
+                                &[],
+                            )?;
+                        }
+                        if !table_has_column(&db, "accounting", "usage_seq")? {
+                            db.run(
+                                "ALTER TABLE accounting ADD COLUMN usage_seq INTEGER NOT NULL DEFAULT 0",
+                                &[],
+                            )?;
+                        }
+                    }
+                    db.run("DROP INDEX IF EXISTS queue", &[])?;
+                    db.run("DROP INDEX IF EXISTS retention", &[])?;
+                }
+            }
             for schema in [include_str!("schema.sql"), A::SCHEMA] {
                 for sql in schema.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                     db.run(sql, &[])?;
                 }
             }
             if !existing {
-                db.run("INSERT INTO identity VALUES(1,?,1)", &[Text(&random_id()?)])?;
+                let ver = JOURNAL_VERSION.to_string();
+                db.run("INSERT INTO identity VALUES(1,?,?)", &[Text(&random_id()?), Text(&ver)])?;
+            } else {
+                let ver = JOURNAL_VERSION.to_string();
+                db.run("UPDATE identity SET version=? WHERE singleton=1 AND version='1'", &[Text(&ver)])?;
             }
             let row = db.one("SELECT authority,version FROM identity WHERE singleton=1", &[])?;
-            if row.text(1)? != "1" {
+            if row.text(1)? != "2" {
                 return Err("unsupported_journal");
             }
             let authority = row.text(0)?;
@@ -328,14 +399,31 @@ impl<A: Adapter> Journal<A> {
         recount_db::<A>(&self.db)
     }
 
-    fn adjust_accounting(&self, unfinished_delta: isize, retained_delta: isize, history_delta: isize) -> Result<()> {
+    fn adjust_accounting(
+        &self,
+        unfinished_delta: isize,
+        retained_delta: isize,
+        history_delta: isize,
+        staging_delta: isize,
+    ) -> Result<()> {
         let cur = read_accounting(&self.db)?;
         let next = Accounting {
             unfinished_jobs: apply_delta(cur.unfinished_jobs, unfinished_delta)?,
             retained_bytes: apply_delta(cur.retained_bytes, retained_delta)?,
             history_bytes: apply_delta(cur.history_bytes, history_delta)?,
+            staging_bytes: apply_delta(cur.staging_bytes, staging_delta)?,
         };
         write_accounting(&self.db, next)
+    }
+
+    fn mark_upload_used(&self, kind: &str, hash: &str) -> Result<()> {
+        let seq = next_usage_seq(&self.db)?.to_string();
+        self.db.run(
+            "INSERT INTO upload_usage(kind,hash,used_at,seq) VALUES(?,?,unixepoch(),?)
+             ON CONFLICT(kind,hash) DO UPDATE SET used_at=excluded.used_at, seq=excluded.seq",
+            &[Text(kind), Text(hash), Text(&seq)],
+        )?;
+        Ok(())
     }
 
     fn load(&self, key: &str) -> Result<Option<Job>> {
@@ -374,7 +462,7 @@ impl<A: Adapter> Journal<A> {
         let event_bytes = job.key.len() + previous.len() + state.len() + reason.len() + 16;
         let history_delta = (encoded.len() as isize - old_len as isize) + event_bytes as isize;
         let unfinished_delta = if previous == "absent" && state == "queued" { 1 } else { 0 };
-        self.adjust_accounting(unfinished_delta, 0, history_delta)
+        self.adjust_accounting(unfinished_delta, 0, history_delta, 0)
     }
 
     fn upload(&self, kind: &str, digest: &str) -> Result<Vec<u8>> {
@@ -409,22 +497,86 @@ impl<A: Adapter> Journal<A> {
         } else {
             self.adapter.validate(&put, &data)?;
         }
-        let args = [Text(&put.kind), Text(&put.sha256)];
-        if self
-            .db
-            .run("UPDATE uploads SET staged=unixepoch() WHERE kind=? AND hash=? RETURNING 1", &args)?
-            .is_empty()
-        {
-            let used = self.db.one("SELECT coalesce(sum(length(data)),0) FROM uploads", &[])?;
-            if used.text(0)?.parse::<usize>().map_err(|_| "journal_error")? + data.len() > A::STAGING {
-                return Err("storage_pressure");
+        if data.len() > A::STAGING {
+            return Err("storage_pressure");
+        }
+        self.db.transaction(|| {
+            let args = [Text(&put.kind), Text(&put.sha256)];
+            let existing = self.db.run("SELECT length(data) FROM uploads WHERE kind=? AND hash=?", &args)?;
+            if let Some(row) = existing.first() {
+                if parse_usize(row, 0)? != data.len() {
+                    return Err("integrity_lost");
+                }
+                // Coalesce timestamp writes within 300s to avoid rewriting large upload BLOB
+                // rows on rapid re-puts, while always removing `upload_usage` so a re-staged
+                // upload regains immediate handoff protection from LRU pressure eviction.
+                self.db.run(
+                    "UPDATE uploads SET staged=unixepoch()
+                     WHERE kind=? AND hash=? AND staged <= unixepoch() - 300",
+                    &args,
+                )?;
+                self.db.run("DELETE FROM upload_usage WHERE kind=? AND hash=?", &args)?;
+                return Ok(json!(put).into());
             }
+
+            let acc = read_accounting(&self.db)?;
+            let projected = acc.staging_bytes.checked_add(data.len()).ok_or("storage_pressure")?;
+            let mut evicted_bytes = 0usize;
+            if projected > A::STAGING {
+                let needed = projected - A::STAGING;
+                let candidates = self.db.run(
+                    "SELECT uu.kind, uu.hash, length(u.data)
+                     FROM upload_usage uu
+                     JOIN uploads u ON u.kind = uu.kind AND u.hash = uu.hash
+                     WHERE NOT EXISTS (SELECT 1 FROM job_inputs WHERE hash = u.hash)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs
+                           WHERE receipt IS NULL
+                             AND (project = u.hash OR json_extract(snapshot, '$.manifestSha256') = u.hash)
+                       )
+                     ORDER BY uu.used_at ASC, uu.seq ASC, uu.kind ASC, uu.hash ASC",
+                    &[],
+                )?;
+                let mut victims: Vec<(String, String, usize)> = Vec::new();
+                let mut planned = 0usize;
+                for row in candidates {
+                    let k = row.text(0)?.to_owned();
+                    let h = row.text(1)?.to_owned();
+                    let sz = parse_usize(&row, 2)?;
+                    victims.push((k, h, sz));
+                    planned = planned.saturating_add(sz);
+                    if planned >= needed {
+                        break;
+                    }
+                }
+                if planned < needed {
+                    return Err("storage_pressure");
+                }
+                for (k, h, expected_sz) in victims {
+                    let deleted = self.db.run(
+                        "DELETE FROM uploads WHERE kind=? AND hash=? RETURNING length(data)",
+                        &[Text(&k), Text(&h)],
+                    )?;
+                    let actual_sz = deleted
+                        .first()
+                        .map(|r| parse_usize(r, 0))
+                        .transpose()?
+                        .ok_or("integrity_lost")?;
+                    if actual_sz != expected_sz {
+                        return Err("integrity_lost");
+                    }
+                    evicted_bytes = evicted_bytes.checked_add(actual_sz).ok_or("journal_error")?;
+                }
+            }
+
             self.db.run(
                 "INSERT INTO uploads(kind,hash,data) VALUES(?,?,?)",
                 &[Text(&put.kind), Text(&put.sha256), Blob(&data)],
             )?;
-        }
-        Ok(json!(put).into())
+            let staging_delta = data.len() as isize - evicted_bytes as isize;
+            self.adjust_accounting(0, 0, 0, staging_delta)?;
+            Ok(json!(put).into())
+        })
     }
 
     fn intent(
@@ -475,8 +627,10 @@ impl<A: Adapter> Journal<A> {
                 return Err("busy");
             }
             self.save(&mut job, "queued", "admitted")?;
-            for (_, hash, _) in A::inputs(&m) {
+            self.mark_upload_used("manifest", &job.manifest_sha256)?;
+            for (kind, hash, _) in A::inputs(&m) {
                 self.db.run("INSERT OR IGNORE INTO job_inputs VALUES(?,?)", &[Text(&job.key), Text(hash)])?;
+                self.mark_upload_used(kind, hash)?;
             }
         }
         Ok(job)
@@ -601,7 +755,7 @@ impl<A: Adapter> Journal<A> {
             A::store(&self.db, &job.key, &outputs)?;
         }
         let unfinished_delta = if was_unfinished { -1 } else { 0 };
-        self.adjust_accounting(unfinished_delta, stored_bytes as isize, receipt.len() as isize)?;
+        self.adjust_accounting(unfinished_delta, stored_bytes as isize, receipt.len() as isize, 0)?;
         Ok(())
     }
 
@@ -636,7 +790,14 @@ impl<A: Adapter> Journal<A> {
 
     fn recover(&self) -> Result<()> {
         self.db.transaction(|| {
-            for row in self.db.run("SELECT key FROM jobs WHERE state IN ('running','cancelling')", &[])? {
+            let rows = self.db.run(
+                "SELECT key FROM jobs WHERE receipt IS NULL AND state IN ('running','cancelling')",
+                &[],
+            )?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
                 let mut job = self.job(row.text(0)?)?;
                 if job.state == "cancelling" {
                     self.terminal(&mut job, Err("cancelled"))?;
@@ -647,20 +808,40 @@ impl<A: Adapter> Journal<A> {
                     self.save(&mut job, "queued", "owner_lost")?;
                 }
             }
-            let reconciled = recount_db::<A>(&self.db)?;
-            write_accounting(&self.db, reconciled)?;
             Ok(())
         })
     }
 
-    /// Drain at most `batch` expired jobs in one transaction without locking out
-    /// concurrent lookups across a large expiry backlog. Returns the count drained.
+    /// Drain at most `batch` aged uploads and `batch` expired jobs in one transaction
+    /// without locking out concurrent lookups across a large backlog.
     pub fn collect_batch(&self, batch: usize) -> Result<usize> {
         let cap = batch.clamp(1, 256).to_string();
         self.db.transaction(|| {
-            self.db.run(include_str!("collect.sql"), &[])?;
+            let deleted_uploads = self.db.run(
+                "DELETE FROM uploads
+                 WHERE rowid IN (
+                     SELECT rowid FROM uploads
+                     WHERE staged <= unixepoch() - 3600
+                       AND NOT EXISTS (SELECT 1 FROM job_inputs WHERE hash = uploads.hash)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs
+                           WHERE receipt IS NULL AND
+                                 (project = uploads.hash OR json_extract(snapshot, '$.manifestSha256') = uploads.hash)
+                       )
+                     ORDER BY staged ASC, rowid ASC
+                     LIMIT ?
+                 )
+                 RETURNING length(data)",
+                &[Text(&cap)],
+            )?;
+            let mut freed_staging = 0usize;
+            for row in &deleted_uploads {
+                freed_staging = freed_staging.checked_add(parse_usize(row, 0)?).ok_or("journal_error")?;
+            }
             let rows = self.db.run(
-                "SELECT key FROM jobs WHERE expires <= unixepoch() ORDER BY expires ASC, rowid ASC LIMIT ?",
+                "SELECT key FROM jobs
+                 WHERE expires IS NOT NULL AND expires <= unixepoch()
+                 ORDER BY expires ASC, rowid ASC LIMIT ?",
                 &[Text(&cap)],
             )?;
             let count = rows.len();
@@ -673,10 +854,10 @@ impl<A: Adapter> Journal<A> {
                 let state = job.state.clone();
                 self.save(&mut job, &state, "expired")?;
             }
-            if reclaimed > 0 {
-                self.adjust_accounting(0, -(reclaimed as isize), 0)?;
+            if reclaimed > 0 || freed_staging > 0 {
+                self.adjust_accounting(0, -(reclaimed as isize), 0, -(freed_staging as isize))?;
             }
-            Ok(count)
+            Ok(count.max(deleted_uploads.len()))
         })
     }
 
@@ -718,7 +899,7 @@ mod tests {
     use crate::platform::Scratch;
 
     const TEST_WIRE: Wire = Wire {
-        uploads: &[("blob", 1024)],
+        uploads: &[("blob", 2048), ("aux", 2048)],
         roles: &["alpha", "beta"],
         output: 64,
     };
@@ -743,7 +924,12 @@ mod tests {
             v["blob"].as_str().map(str::to_owned).ok_or("bad_manifest")
         }
         fn validate(&self, _: &Put, _: &[u8]) -> Result<()> { Ok(()) }
-        fn inputs(m: &String) -> Vec<(&str, &str, usize)> { vec![("blob", m.as_str(), 4)] }
+        fn inputs(m: &String) -> Vec<(&str, &str, usize)> {
+            let mut parts = m.splitn(2, ':');
+            let hash = parts.next().unwrap();
+            let len = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            vec![("blob", hash, len)]
+        }
         fn check(_: &(), _: &String) -> Result<()> { Ok(()) }
         fn receipt(_: Option<&String>) -> Value { json!({"kind":"test.v1"}) }
         fn artifacts(output: &Self::Outputs) -> Vec<(&str, &[u8])> {
@@ -880,5 +1066,172 @@ mod tests {
         j.handle(Op::Ack("inflight".into(), rhash.into()), None, &Value::Null).unwrap();
         assert_eq!(j.handle(Op::Submit("inflight".into(), mh, Labels::default()), Some(&()), &Value::Null).unwrap().0["availability"], "acknowledged");
         assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+    }
+
+    fn put_upload(j: &Journal<TestAdapter>, kind: &str, data: &[u8]) -> Result<Reply> {
+        j.handle(
+            Op::Put(Put { kind: kind.into(), sha256: sha256(data), bytes: data.len() }, data.to_vec()),
+            None,
+            &Value::Null,
+        )
+    }
+
+    fn stage_blob(j: &Journal<TestAdapter>, data: &[u8]) -> Result<String> {
+        let bh = sha256(data);
+        let manifest = serde_json::to_vec(&json!({"blob": format!("{bh}:{}", data.len())})).unwrap();
+        let mh = sha256(&manifest);
+        put_upload(j, "blob", data)?;
+        put_upload(j, "manifest", &manifest)?;
+        Ok(mh)
+    }
+
+    #[test]
+    fn space_evicts_consumed_uploads_in_lru_order_and_protects_pending_reput_and_legacy() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+
+        // 1. Three sequential 1800-byte blobs inside STAGING=4096 (3*1800 = 5400 > 4096).
+        let b1 = vec![b'1'; 1800];
+        let b2 = vec![b'2'; 1800];
+        let b3 = vec![b'3'; 1800];
+
+        let m1 = stage_blob(&j, &b1).unwrap();
+        j.handle(Op::Submit("k1".into(), m1, Labels::default()), Some(&()), &Value::Null).unwrap();
+        let c1 = j.claim(&()).unwrap().unwrap();
+        j.finish("k1", &c1.token, Ok(vec![("alpha".into(), b"a".to_vec()), ("beta".into(), b"b".to_vec())])).unwrap();
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        let m2 = stage_blob(&j, &b2).unwrap();
+        j.handle(Op::Submit("k2".into(), m2, Labels::default()), Some(&()), &Value::Null).unwrap();
+        let c2 = j.claim(&()).unwrap().unwrap();
+        j.finish("k2", &c2.token, Ok(vec![("alpha".into(), b"a".to_vec()), ("beta".into(), b"b".to_vec())])).unwrap();
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        // Staging b3 must deterministically evict oldest consumed b1 (and its manifest if needed),
+        // keeping b2 intact and accounting exact.
+        let m3 = stage_blob(&j, &b3).unwrap();
+        j.handle(Op::Submit("k3".into(), m3, Labels::default()), Some(&()), &Value::Null).unwrap();
+        let c3 = j.claim(&()).unwrap().unwrap();
+        j.finish("k3", &c3.token, Ok(vec![("alpha".into(), b"a".to_vec()), ("beta".into(), b"b".to_vec())])).unwrap();
+        assert!(j.upload("blob", &sha256(&b1)).is_err(), "oldest consumed b1 should have been evicted");
+        assert!(j.upload("blob", &sha256(&b2)).is_ok(), "newer consumed b2 should remain");
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        // 2. Re-put interleaving: b2 is the oldest remaining consumed blob. Re-putting b2
+        // within the 300s coalescing window MUST restore its pending protection so staging
+        // b4 evicts b3 instead of b2!
+        put_upload(&j, "blob", &b2).unwrap();
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        let b4 = vec![b'4'; 1800];
+        put_upload(&j, "blob", &b4).unwrap();
+        assert!(j.upload("blob", &sha256(&b2)).is_ok(), "re-put b2 must be protected from eviction");
+        assert!(j.upload("blob", &sha256(&b3)).is_err(), "consumed b3 should be evicted instead");
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        // 3. Saturated protected bytes (both b2 and b4 are pending/unsubmitted = 3600B) MUST
+        // refuse a third 1800B upload with storage_pressure without evicting either pending blob.
+        let b5 = vec![b'5'; 1800];
+        assert_eq!(put_upload(&j, "blob", &b5).err(), Some("storage_pressure"));
+        assert!(j.upload("blob", &sha256(&b2)).is_ok());
+        assert!(j.upload("blob", &sha256(&b4)).is_ok());
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        // 4. Reopen and verify accounting == recount across restart.
+        drop(j);
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        assert!(j.upload("blob", &sha256(&b2)).is_ok());
+        assert!(j.upload("blob", &sha256(&b4)).is_ok());
+    }
+
+    #[test]
+    fn space_protects_live_manifest_legacy_project_and_duplicate_kind_digests() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+
+        // Stage identical bytes under two kinds ("blob" and "aux"): each distinct (kind, hash)
+        // is charged once and BOTH are conservatively protected while a live job references hash.
+        let shared = vec![b'x'; 1400];
+        let sh = sha256(&shared);
+        let m_live = stage_blob(&j, &shared).unwrap();
+        put_upload(&j, "aux", &shared).unwrap();
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        j.handle(Op::Submit("live".into(), m_live.clone(), Labels::default()), Some(&()), &Value::Null).unwrap();
+        // Also simulate a legacy unfinished job row protecting a consumed upload via `jobs.project`.
+        let legacy = vec![b'l'; 1000];
+        let lh = sha256(&legacy);
+        let ml = stage_blob(&j, &legacy).unwrap();
+        j.handle(Op::Submit("legacy-done".into(), ml, Labels::default()), Some(&()), &Value::Null).unwrap();
+        let cl = j.claim(&()).unwrap().unwrap();
+        assert_eq!(cl.key, "live");
+        // Finish a second job on `legacy` so `legacy` enters `upload_usage`, then attach a
+        // synthetic legacy unfinished row pointing `jobs.project = lh`.
+        let cl2 = j.claim(&()).unwrap().unwrap();
+        assert_eq!(cl2.key, "legacy-done");
+        j.finish("legacy-done", &cl2.token, Ok(vec![("alpha".into(), b"a".to_vec()), ("beta".into(), b"b".to_vec())])).unwrap();
+        j.db.run(
+            "INSERT INTO jobs(key,snapshot,project) VALUES('legacy-v1',json_object('jobId','leg1','state','queued','manifestSha256','none'),?)",
+            &[Text(&lh)],
+        ).unwrap();
+
+        // Now staging bytes = 1400 + 1400 + 1000 + 2 manifests (~180B) ~ 3980B, ALL protected!
+        // Attempting to stage 1000B more must fail with storage_pressure and evict nothing.
+        assert_eq!(put_upload(&j, "blob", &vec![b'z'; 1000]).err(), Some("storage_pressure"));
+        assert!(j.upload("blob", &sh).is_ok());
+        assert!(j.upload("aux", &sh).is_ok());
+        assert!(j.upload("manifest", &m_live).is_ok());
+        assert!(j.upload("blob", &lh).is_ok());
+        assert_eq!(j.accounting().unwrap().staging_bytes, j.recount().unwrap().staging_bytes);
+    }
+
+    #[test]
+    fn space_migrates_v1_schema_refuses_future_version_and_batches_upload_gc() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        // Create a genuine legacy v1 database (version=1, 4-col accounting, full indexes).
+        let db_path = dir.path().canonicalize().unwrap().join("journal.sqlite3");
+        {
+            let db = Db::open(&db_path).unwrap();
+            db.run("CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), authority TEXT NOT NULL, version INTEGER NOT NULL)", &[]).unwrap();
+            db.run("CREATE TABLE uploads(kind TEXT NOT NULL, hash TEXT NOT NULL, data BLOB NOT NULL, staged INTEGER DEFAULT (unixepoch()), PRIMARY KEY(kind,hash))", &[]).unwrap();
+            db.run("CREATE TABLE jobs(key TEXT PRIMARY KEY, snapshot TEXT NOT NULL CHECK(json_valid(snapshot)), id TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.jobId')) UNIQUE, state TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.state')), token TEXT, project TEXT, receipt BLOB, expires INTEGER)", &[]).unwrap();
+            db.run("CREATE INDEX queue ON jobs(state)", &[]).unwrap();
+            db.run("CREATE INDEX retention ON jobs(expires)", &[]).unwrap();
+            db.run("CREATE TABLE events(key TEXT REFERENCES jobs(key), revision INTEGER NOT NULL, prior TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER DEFAULT (unixepoch()), PRIMARY KEY(key,revision))", &[]).unwrap();
+            db.run("CREATE TABLE job_inputs(key TEXT REFERENCES jobs(key), hash TEXT NOT NULL, PRIMARY KEY(key,hash))", &[]).unwrap();
+            db.run("CREATE TABLE accounting(singleton INTEGER PRIMARY KEY CHECK(singleton=1), unfinished_jobs INTEGER NOT NULL DEFAULT 0, retained_bytes INTEGER NOT NULL DEFAULT 0, history_bytes INTEGER NOT NULL DEFAULT 0)", &[]).unwrap();
+            db.run("INSERT INTO identity VALUES(1,'legacyauth123456',1)", &[]).unwrap();
+            db.run("INSERT INTO uploads VALUES('blob','legacyhash',x'01020304',unixepoch())", &[]).unwrap();
+        }
+
+        // Opening upgrades v1 -> v2, adds staging_bytes + partial indexes + job_inputs_hash,
+        // and backfills legacy uploads as protected pending rows.
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+        assert_eq!(j.authority, "legacyauth123456");
+        assert_eq!(j.db.one("SELECT version FROM identity WHERE singleton=1", &[]).unwrap().text(0).unwrap(), "2");
+        assert_eq!(j.accounting().unwrap().staging_bytes, 4);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        assert!(!j.db.run("SELECT 1 FROM sqlite_schema WHERE name='job_inputs_hash'", &[]).unwrap().is_empty());
+        // Legacy upload is absent from upload_usage (protected pending).
+        assert!(j.db.run("SELECT 1 FROM upload_usage", &[]).unwrap().is_empty());
+
+        // Verify batched upload GC drains 90 aged uploads in bounded batches of 64 + 26.
+        for i in 0..90u32 {
+            let h = sha256(&i.to_le_bytes());
+            j.db.run("INSERT INTO uploads VALUES('blob',?,?,0)", &[Text(&h), Blob(&[1u8; 10])]).unwrap();
+        }
+        drop(j);
+        let j = Journal::<TestAdapter>::open(dir.path(), 8).unwrap();
+        assert_eq!(j.accounting().unwrap().staging_bytes, 4 + 900);
+        assert_eq!(j.collect_batch(64).unwrap(), 64);
+        assert_eq!(j.accounting().unwrap().staging_bytes, 4 + 260);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+        assert_eq!(j.collect_batch(64).unwrap(), 26);
+        assert_eq!(j.accounting().unwrap().staging_bytes, 4);
+        assert_eq!(j.accounting().unwrap(), j.recount().unwrap());
+
+        // Future schema version (>2) must be refused without mutating the database.
+        j.db.run("UPDATE identity SET version=99 WHERE singleton=1", &[]).unwrap();
+        drop(j);
+        assert_eq!(Journal::<TestAdapter>::open(dir.path(), 8).err(), Some("unsupported_journal"));
     }
 }
