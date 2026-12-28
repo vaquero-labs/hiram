@@ -115,7 +115,10 @@ cmake --build "$build_dir" --parallel "${NUM_JOBS:-4}" --target TKDESTEP TKMesh 
   -DHIRAM_OCCT_FP_FLAGS="\"$occt_cxx_fp_flags\"" \
   -I"$build_dir/include/opencascade" \
   -c native/step.cpp -o "$out/step.o"
-"${AR:-ar}" rcs "$out/libhiram_step.a" "$out/step.o"
+# shellcheck disable=SC2086
+"$cxx" -std=c++17 -fPIC -Os -DNDEBUG $bridge_fp_flags \
+  -I"$build_dir/include/opencascade" -c native/slice.cpp -o "$out/slice.o"
+"${AR:-ar}" rcs "$out/libhiram_step.a" "$out/step.o" "$out/slice.o"
 if [ "$link_mode" = "static" ]; then
   find "$build_dir" -name 'libTK*.a' | sort >"$out/libraries"
 else
