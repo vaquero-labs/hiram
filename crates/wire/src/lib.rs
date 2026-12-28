@@ -8,7 +8,9 @@ pub mod bounds;
 pub mod catalog;
 pub mod contracts;
 pub mod envelope;
+pub mod flight_ipc;
 pub mod validate;
+pub mod ws_proto;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 

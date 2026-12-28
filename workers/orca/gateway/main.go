@@ -44,6 +44,20 @@ func socketPath() (string, error) {
 	return filepath.Join(home, "orca", "run", "worker.sock"), nil
 }
 
+// readBounded copies at most `limit` bytes from r using bounded streaming (`io.CopyN`),
+// failing closed if the stream exceeds `limit` without using unbounded `io.ReadAll`.
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, r, limit+1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if n > limit {
+		return nil, errors.New("payload exceeds limit")
+	}
+	return buf.Bytes(), nil
+}
+
 func exchange(control, data []byte) ([]byte, []byte, error) {
 	socket, err := socketPath()
 	if err != nil {
@@ -72,11 +86,80 @@ func exchange(control, data []byte) ([]byte, []byte, error) {
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		return nil, nil, err
 	}
-	payload, err := io.ReadAll(io.LimitReader(conn, maxDownload+1))
-	if err != nil || len(payload) > maxDownload || !json.Valid(reply) {
+	payload, err := readBounded(conn, maxDownload)
+	if err != nil || !json.Valid(reply) {
 		return nil, nil, errors.New("invalid response")
 	}
 	return reply, payload, nil
+}
+
+// streamExchange forwards an HTTP body directly to the worker Unix socket and streams
+// any binary download straight back to `w` using `io.CopyN` without full-body buffering.
+func streamExchange(w http.ResponseWriter, control []byte, body io.Reader) error {
+	socket, err := socketPath()
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
+		return err
+	}
+	prefix := binary.BigEndian.AppendUint32(nil, uint32(len(control)))
+	if _, err := (&net.Buffers{prefix, control}).WriteTo(conn); err != nil {
+		return err
+	}
+	if body != nil {
+		n, err := io.CopyN(conn, body, maxUpload+1)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if n > maxUpload {
+			return errors.New("upload exceeds limit")
+		}
+	}
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+		return err
+	}
+	var n uint32
+	if err := binary.Read(conn, binary.BigEndian, &n); err != nil || n == 0 || n > maxControl {
+		return errors.New("invalid response length")
+	}
+	reply := make([]byte, n)
+	if _, err := io.ReadFull(conn, reply); err != nil || !json.Valid(reply) {
+		return errors.New("invalid response")
+	}
+	// Peek up to 1 byte to distinguish JSON-only replies from binary artifact downloads.
+	var first [1]byte
+	peeked, peekErr := conn.Read(first[:])
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) {
+		return peekErr
+	}
+	if peeked > 0 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, reply) != nil {
+			return errors.New("invalid worker reply")
+		}
+		w.Header().Set("Orca-Control", compact.String())
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if _, err := w.Write(first[:peeked]); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(w, conn, maxDownload-int64(peeked)); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		var extra [1]byte
+		if n, _ := conn.Read(extra[:]); n > 0 {
+			return errors.New("download exceeds limit")
+		}
+		return nil
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, err = w.Write(reply)
+	return err
 }
 
 type transport func([]byte, []byte) ([]byte, []byte, error)
@@ -105,16 +188,37 @@ func handler(token string, call transport) http.Handler {
 		var err error
 		switch r.Header.Get("Content-Type") {
 		case "application/json":
-			header, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxControl))
+			header, err = readBounded(http.MaxBytesReader(w, r.Body, maxControl), maxControl)
 		case "application/octet-stream":
 			header = []byte(r.Header.Get("Orca-Control"))
-			data, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxUpload))
+			if len(header) > maxControl || !json.Valid(header) {
+				http.Error(w, "invalid control or body size", 400)
+				return
+			}
+			if call == nil {
+				if err := streamExchange(w, header, http.MaxBytesReader(w, r.Body, maxUpload)); err != nil {
+					var maxErr *http.MaxBytesError
+					if errors.As(err, &maxErr) {
+						http.Error(w, "invalid control or body size", 400)
+					} else {
+						http.Error(w, "worker unavailable", 502)
+					}
+				}
+				return
+			}
+			data, err = readBounded(http.MaxBytesReader(w, r.Body, maxUpload), maxUpload)
 		default:
 			http.Error(w, "unsupported media type", 415)
 			return
 		}
 		if err != nil || len(header) > maxControl || !json.Valid(header) {
 			http.Error(w, "invalid control or body size", 400)
+			return
+		}
+		if call == nil {
+			if err := streamExchange(w, header, nil); err != nil {
+				http.Error(w, "worker unavailable", 502)
+			}
 			return
 		}
 		reply, payload, err := call(header, data)
@@ -143,7 +247,7 @@ func main() {
 	if len(token) < 32 {
 		log.Fatal("Set HIRAM_ORCA_API_TOKEN to a random value with at least 32 characters")
 	}
-	server := http.Server{Addr: ":8080", Handler: handler(token, exchange),
+	server := http.Server{Addr: ":8080", Handler: handler(token, nil),
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 12 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 72 << 10}
 	log.Fatal(server.ListenAndServe())
