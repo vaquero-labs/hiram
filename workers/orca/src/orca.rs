@@ -1,9 +1,10 @@
 pub(crate) mod pack;
 
-use crate::{Result, archive, inspect, platform, project, sha256};
-pub use crate::project::{BASELINE, approved};
 use crate::journal::{Outputs, Pins, private_dir};
-use crate::protocol::{Manifest, MAX_OUTPUT};
+use crate::profiles::{BAMBU_A1_MINI_ID, PrinterProfile, PrinterProfileRegistry};
+pub use crate::project::{BASELINE, approved};
+use crate::protocol::{MAX_OUTPUT, Manifest};
+use crate::{Result, archive, inspect, platform, project, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -11,13 +12,204 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Instant;
 
 pub const VALIDATE_PROJECT_ARG: &str = "__validate-project";
 pub const INSPECT_PACKAGE_ARG: &str = "__inspect-package";
+pub const TBB_THREADS_ENV: &str = "HIRAM_ORCA_TBB_THREADS";
+pub const MAX_TBB_THREADS: usize = 16;
+const DEFAULT_MAX_TBB_PER_SLOT: usize = 4;
 
 static SLICE_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_SLICE_TELEMETRY: OnceLock<Mutex<Option<SliceTelemetry>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadPolicySource {
+    Env,
+    Config,
+    SlotBoundedDefault,
+}
+
+/// Effective child thread-contention policy injected into every OrcaSlicer spawn
+/// (`TBB_NUM_THREADS=<n>`, `OMP_NUM_THREADS=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPolicy {
+    pub tbb_num_threads: usize,
+    pub omp_num_threads: usize,
+    pub source: ThreadPolicySource,
+    pub available_parallelism: usize,
+    pub worker_slots: usize,
+}
+
+/// Per-stage wall-clock timings captured for each slice attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceStageTimings {
+    pub verify_install_ms: u64,
+    pub validate_project_ms: u64,
+    pub prepare_scratch_ms: u64,
+    pub engine_exec_ms: u64,
+    pub read_outputs_ms: u64,
+    pub inspect_ms: u64,
+    pub cleanup_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Structured telemetry recorded per slice execution (never embedded inside canonical receipts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceTelemetry {
+    pub attempt: u64,
+    pub outcome: String,
+    pub printer_profile_id: String,
+    pub tbb_num_threads: usize,
+    pub omp_num_threads: usize,
+    pub thread_policy_source: ThreadPolicySource,
+    pub stages: SliceStageTimings,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub scratch_cleaned: bool,
+}
+
+fn record_slice_telemetry(telemetry: SliceTelemetry) {
+    let lock = LAST_SLICE_TELEMETRY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(telemetry);
+    }
+}
+
+/// Return the most recent `SliceTelemetry` recorded in this process.
+pub fn last_slice_telemetry() -> Option<SliceTelemetry> {
+    LAST_SLICE_TELEMETRY
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+/// Deterministically resolve effective `TBB_NUM_THREADS` and `OMP_NUM_THREADS=1`
+/// from (in precedence order): `HIRAM_ORCA_TBB_THREADS` env override, `config.tbb_num_threads`,
+/// or a slot-bounded default `(available_parallelism / workers).clamp(1, 4)` preventing
+/// cross-slot oversubscription.
+pub fn resolve_thread_policy(
+    config: &Config,
+    env_override: Option<&str>,
+    available_parallelism: usize,
+) -> Result<ThreadPolicy> {
+    let avail = available_parallelism.max(1);
+    let slots = config.workers.max(1);
+    let (tbb, source) = if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        let parsed: usize = trimmed.parse().map_err(|_| "bad_config")?;
+        if !(1..=MAX_TBB_THREADS).contains(&parsed) {
+            return Err("bad_config");
+        }
+        (parsed, ThreadPolicySource::Env)
+    } else if let Some(cfg_threads) = config.tbb_num_threads {
+        if !(1..=MAX_TBB_THREADS).contains(&cfg_threads) {
+            return Err("bad_config");
+        }
+        (cfg_threads, ThreadPolicySource::Config)
+    } else {
+        let bounded = (avail / slots).clamp(1, DEFAULT_MAX_TBB_PER_SLOT);
+        (bounded, ThreadPolicySource::SlotBoundedDefault)
+    };
+    Ok(ThreadPolicy {
+        tbb_num_threads: tbb,
+        omp_num_threads: 1,
+        source,
+        available_parallelism: avail,
+        worker_slots: slots,
+    })
+}
+
+/// Resolve effective child thread policy using the live host CPU count and
+/// `HIRAM_ORCA_TBB_THREADS` environment variable (failing closed on malformed values).
+pub fn effective_thread_policy(config: &Config) -> Result<ThreadPolicy> {
+    let env_val = match std::env::var(TBB_THREADS_ENV) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err("bad_config"),
+    };
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    resolve_thread_policy(config, env_val.as_deref(), avail)
+}
+
+/// Inject `TBB_NUM_THREADS=<n>` and `OMP_NUM_THREADS=1` (plus deterministic `TZ=UTC`)
+/// onto a child `Command` after `env_clear()`.
+pub fn apply_child_thread_env(command: &mut Command, policy: ThreadPolicy) {
+    command
+        .env("TBB_NUM_THREADS", policy.tbb_num_threads.to_string())
+        .env("OMP_NUM_THREADS", policy.omp_num_threads.to_string())
+        .env("TZ", "UTC");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_slice_command(
+    launcher: &Path,
+    external: bool,
+    home: &Path,
+    dir: &Path,
+    input: &Path,
+    config_dir: &Path,
+    out_dir: &Path,
+    profile_paths: &[PathBuf],
+    thread_policy: ThreadPolicy,
+) -> Result<Command> {
+    if profile_paths.len() != 3 {
+        return Err("invalid_pack");
+    }
+    let settings = format!(
+        "{};{}",
+        profile_paths[0].display(),
+        profile_paths[1].display()
+    );
+    let mut command = Command::new(launcher);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_CONFIG_HOME", config_dir)
+        .env("XDG_CACHE_HOME", dir)
+        .env("LANG", "C.UTF-8");
+    apply_child_thread_env(&mut command, thread_policy);
+    command
+        .arg(input)
+        .arg("--datadir")
+        .arg(config_dir)
+        .arg("--outputdir")
+        .arg(out_dir)
+        .arg("--load-settings")
+        .arg(settings)
+        .arg("--load-filaments")
+        .arg(&profile_paths[2])
+        .args([
+            "--orient",
+            "0",
+            "--arrange",
+            "0",
+            "--slice",
+            "1",
+            "--strict",
+            "--export-statistics",
+            "--export-3mf",
+            "candidate.gcode.3mf",
+        ])
+        .stdin(Stdio::null());
+    if !external {
+        command.env("APPDIR", home.join("orca-2.5.3"));
+    }
+    Ok(command)
+}
 
 fn signal_name(sig: i32) -> &'static str {
     match sig {
@@ -94,10 +286,23 @@ pub struct Config {
     pub workers: usize,
     pub queue_limit: usize,
     pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tbb_num_threads: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printer_profile: Option<String>,
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { approved_projects: vec![], workers: 1, queue_limit: 16, timeout_seconds: 300 } }
+    fn default() -> Self {
+        Self {
+            approved_projects: vec![],
+            workers: 1,
+            queue_limit: 16,
+            timeout_seconds: 300,
+            tbb_num_threads: None,
+            printer_profile: None,
+        }
+    }
 }
 
 impl Config {
@@ -108,13 +313,33 @@ impl Config {
             _ => return Err("bad_config"),
         };
         let c: Self = serde_json::from_slice(&data).map_err(|_| "bad_config")?;
-        if !(1..=4).contains(&c.workers) || !(1..=64).contains(&c.queue_limit) ||
-            !(1..=1800).contains(&c.timeout_seconds) { return Err("bad_config"); }
-        if c.approved_projects.len() > 128 ||
-            !c.approved_projects.iter().all(|d| crate::protocol::digest(d)) {
+        if !(1..=4).contains(&c.workers)
+            || !(1..=64).contains(&c.queue_limit)
+            || !(1..=1800).contains(&c.timeout_seconds)
+        {
+            return Err("bad_config");
+        }
+        if let Some(tbb) = c.tbb_num_threads
+            && !(1..=MAX_TBB_THREADS).contains(&tbb)
+        {
+            return Err("bad_config");
+        }
+        if let Some(ref profile_id) = c.printer_profile
+            && PrinterProfileRegistry::locked().get(profile_id).is_err()
+        {
+            return Err("bad_config");
+        }
+        if c.approved_projects.len() > 128
+            || !c.approved_projects.iter().all(|d| crate::protocol::digest(d))
+        {
             return Err("bad_config");
         }
         Ok(c)
+    }
+
+    pub fn resolved_printer_profile(&self) -> Result<PrinterProfile> {
+        let reg = PrinterProfileRegistry::locked();
+        Ok(reg.resolve(self.printer_profile.as_deref())?.clone())
     }
 }
 
@@ -153,6 +378,11 @@ impl Engine {
 
     pub fn doctor_json(&self, config: &Config) -> Value {
         let trust = self.trust_diagnostics();
+        let registry = PrinterProfileRegistry::locked();
+        let active_profile = registry
+            .resolve(config.printer_profile.as_deref())
+            .unwrap_or_else(|_| registry.default_profile());
+        let thread_policy = effective_thread_policy(config).ok();
         json!({
             "pins": self.pins,
             "config": config,
@@ -160,6 +390,15 @@ impl Engine {
             "trustCacheHit": trust.as_ref().map(|t| t.trust_cache_hit),
             "bundleEntries": trust.as_ref().map(|t| t.bundle_entries),
             "bytesHashed": trust.as_ref().map(|t| t.bytes_hashed),
+            "threadPolicy": thread_policy,
+            "tbbNumThreads": thread_policy.map(|t| t.tbb_num_threads),
+            "ompNumThreads": thread_policy.map(|t| t.omp_num_threads),
+            "printerProfile": {
+                "id": active_profile.id,
+                "displayName": active_profile.display_name,
+                "profileSha256": active_profile.profile_sha256(),
+            },
+            "supportedPrinterProfiles": registry.summary_json(),
         })
     }
 
@@ -173,45 +412,86 @@ impl Engine {
         Ok(value)
     }
 
-    pub fn slice(&self, project: &[u8], manifest: &Manifest, timeout: u64,
-                 cancel: &AtomicBool, lock: Option<File>) -> Result<Outputs> {
+    pub fn slice(
+        &self,
+        project: &[u8],
+        manifest: &Manifest,
+        timeout: u64,
+        cancel: &AtomicBool,
+        lock: Option<File>,
+    ) -> Result<Outputs> {
+        let worker_cfg = Config::read(&self.home)?;
+        let thread_policy = effective_thread_policy(&worker_cfg)?;
+        let profile = worker_cfg.resolved_printer_profile()?;
+        self.slice_with_profile(project, manifest, &profile, thread_policy, timeout, cancel, lock)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_with_profile(
+        &self,
+        project: &[u8],
+        manifest: &Manifest,
+        profile: &PrinterProfile,
+        thread_policy: ThreadPolicy,
+        timeout: u64,
+        cancel: &AtomicBool,
+        lock: Option<File>,
+    ) -> Result<Outputs> {
+        profile.validate()?;
+        let total_start = Instant::now();
+        let mut stages = SliceStageTimings::default();
+
+        let t_verify = Instant::now();
         self.verify_installation()?;
         self.pins.check(manifest)?;
+        stages.verify_install_ms = t_verify.elapsed().as_millis() as u64;
+
+        let t_proj = Instant::now();
         let digest = self.project_digest(project)?;
         if project.len() != manifest.project.bytes || digest != manifest.project.sha256 {
             return Err("bad_project");
         }
-        if cancel.load(Ordering::Acquire) { return Err("cancelled"); }
+        stages.validate_project_ms = t_proj.elapsed().as_millis() as u64;
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
         let attempt = SLICE_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let has_lock = lock.is_some();
         let root = self.home.join(if has_lock { "data/active" } else { "data/work" });
         private_dir(&root)?;
         let active_entries_before = fs::read_dir(&root).map(|it| it.count()).unwrap_or(0);
+
+        let t_prep = Instant::now();
         let scratch = platform::Scratch::new(&root)?;
         let dir = scratch.path().to_path_buf();
         let input = dir.join("prepared.3mf");
         let out = dir.join("out");
-        let config = dir.join("config");
-        let system = config.join("system");
-        fs::create_dir(&out).and_then(|_| fs::create_dir_all(&system))
-            .and_then(|_| fs::write(&input, project)).map_err(|_| "storage_pressure")?;
+        let config_dir = dir.join("config");
+        let system = config_dir.join("system");
+        fs::create_dir(&out)
+            .and_then(|_| fs::create_dir_all(&system))
+            .and_then(|_| fs::write(&input, project))
+            .map_err(|_| "storage_pressure")?;
         for path in &self.profiles {
             fs::copy(path, system.join(path.file_name().ok_or("invalid_pack")?))
                 .map_err(|_| "storage_pressure")?;
         }
-        let profiles = inspect::profiles(&config)?;
-        let start = Instant::now();
-        let settings = format!("{};{}", profiles[0].display(), profiles[1].display());
-        let mut command = Command::new(&self.launcher);
-        command.current_dir(&dir).env_clear().env("PATH", "/usr/bin:/bin")
-            .env("HOME", &dir).env("TMPDIR", &dir).env("XDG_CONFIG_HOME", &config)
-            .env("XDG_CACHE_HOME", &dir).env("LANG", "C.UTF-8")
-            .arg(&input).arg("--datadir").arg(&config).arg("--outputdir").arg(&out)
-            .arg("--load-settings").arg(settings).arg("--load-filaments").arg(&profiles[2])
-            .args(["--orient", "0", "--arrange", "0", "--slice", "1", "--strict",
-                   "--export-statistics", "--export-3mf", "candidate.gcode.3mf"])
-            .stdin(Stdio::null());
-        if !self.external { command.env("APPDIR", self.home.join("orca-2.5.3")); }
+        let profile_paths = inspect::profiles_for(&config_dir, profile)?;
+        let mut command = build_slice_command(
+            &self.launcher,
+            self.external,
+            &self.home,
+            &dir,
+            &input,
+            &config_dir,
+            &out,
+            &profile_paths,
+            thread_policy,
+        )?;
+        stages.prepare_scratch_ms = t_prep.elapsed().as_millis() as u64;
+
+        let t_exec = Instant::now();
         let monitored_res = platform::run_monitored(
             &mut command,
             timeout,
@@ -220,12 +500,29 @@ impl Engine {
             platform::ProcessLimits::default(),
             platform::OutputCapture::diagnostics(65536),
         );
+        stages.engine_exec_ms = t_exec.elapsed().as_millis() as u64;
+
         let monitored = match monitored_res {
             Ok(m) => m,
             Err(code) => {
+                let t_clean = Instant::now();
                 drop(scratch);
+                stages.cleanup_ms = t_clean.elapsed().as_millis() as u64;
+                stages.total_ms = total_start.elapsed().as_millis() as u64;
                 let scratch_cleaned = !dir.exists();
                 let active_entries_after = fs::read_dir(&root).map(|it| it.count()).unwrap_or(0);
+                record_slice_telemetry(SliceTelemetry {
+                    attempt,
+                    outcome: code.to_owned(),
+                    printer_profile_id: profile.id.clone(),
+                    tbb_num_threads: thread_policy.tbb_num_threads,
+                    omp_num_threads: thread_policy.omp_num_threads,
+                    thread_policy_source: thread_policy.source,
+                    stages: stages.clone(),
+                    exit_code: None,
+                    signal: None,
+                    scratch_cleaned,
+                });
                 if diagnostics_enabled() {
                     eprintln!(
                         "[hiram-orca-diag] {}",
@@ -233,12 +530,17 @@ impl Engine {
                             "attempt": attempt,
                             "pid": std::process::id(),
                             "outcome": code,
+                            "printerProfileId": profile.id,
+                            "tbbNumThreads": thread_policy.tbb_num_threads,
+                            "ompNumThreads": thread_policy.omp_num_threads,
+                            "threadPolicy": thread_policy,
+                            "stages": stages,
                             "lockFenceSupplied": has_lock,
                             "activeEntriesBefore": active_entries_before,
                             "activeEntriesAfter": active_entries_after,
                             "scratchDir": dir,
                             "scratchCleaned": scratch_cleaned,
-                            "elapsedMs": start.elapsed().as_millis(),
+                            "elapsedMs": stages.total_ms,
                         })
                     );
                 }
@@ -255,16 +557,22 @@ impl Engine {
         };
         let outputs_res = match result {
             Ok(()) => (|| -> Result<Outputs> {
+                let t_read = Instant::now();
                 let package = read_output(out.join("candidate.gcode.3mf"))?;
                 let gcode = read_output(out.join("plate_1.gcode"))?;
-                let elapsed = start.elapsed().as_millis();
-                let report = if let Some(boundary) =
-                    resolve_validator_boundary(&self.home, INSPECT_PACKAGE_ARG)
+                stages.read_outputs_ms = t_read.elapsed().as_millis() as u64;
+
+                let elapsed = t_exec.elapsed().as_millis();
+                let t_insp = Instant::now();
+                let report = if profile.id == BAMBU_A1_MINI_ID
+                    && let Some(boundary) =
+                        resolve_validator_boundary(&self.home, INSPECT_PACKAGE_ARG)
                 {
                     inspect::report_via_subprocess(&package, &gcode, project, elapsed, &boundary)?
                 } else {
-                    inspect::report(&package, &gcode, project, elapsed)?
+                    inspect::report_for_profile(&package, &gcode, project, elapsed, profile)?
                 };
+                stages.inspect_ms = t_insp.elapsed().as_millis() as u64;
                 if package.len() + report.len() > MAX_OUTPUT {
                     return Err("resource_limit");
                 }
@@ -272,18 +580,38 @@ impl Engine {
             })(),
             Err(code) => Err(code),
         };
+        let t_clean = Instant::now();
         drop(scratch);
+        stages.cleanup_ms = t_clean.elapsed().as_millis() as u64;
+        stages.total_ms = total_start.elapsed().as_millis() as u64;
         let scratch_cleaned = !dir.exists();
         let active_entries_after = fs::read_dir(&root).map(|it| it.count()).unwrap_or(0);
+        let outcome = match &outputs_res {
+            Ok(_) => "ok",
+            Err(code) => code,
+        };
+        record_slice_telemetry(SliceTelemetry {
+            attempt,
+            outcome: outcome.to_owned(),
+            printer_profile_id: profile.id.clone(),
+            tbb_num_threads: thread_policy.tbb_num_threads,
+            omp_num_threads: thread_policy.omp_num_threads,
+            thread_policy_source: thread_policy.source,
+            stages: stages.clone(),
+            exit_code: monitored.status.code(),
+            signal,
+            scratch_cleaned,
+        });
         if diagnostics_enabled() {
-            let outcome = match &outputs_res {
-                Ok(_) => "ok",
-                Err(code) => code,
-            };
             let diag_record = json!({
                 "attempt": attempt,
                 "supervisorPid": std::process::id(),
                 "outcome": outcome,
+                "printerProfileId": profile.id,
+                "tbbNumThreads": thread_policy.tbb_num_threads,
+                "ompNumThreads": thread_policy.omp_num_threads,
+                "threadPolicy": thread_policy,
+                "stages": stages,
                 "exitCode": monitored.status.code(),
                 "signal": signal,
                 "signalName": signal.map(signal_name),
@@ -297,7 +625,7 @@ impl Engine {
                 "stderrBytes": monitored.stderr.len(),
                 "stdoutTail": if outputs_res.is_err() { Value::String(tail_utf8(&monitored.stdout, 2048)) } else { Value::Null },
                 "stderrTail": if outputs_res.is_err() { Value::String(tail_utf8(&monitored.stderr, 2048)) } else { Value::Null },
-                "elapsedMs": start.elapsed().as_millis(),
+                "elapsedMs": stages.total_ms,
             });
             eprintln!("[hiram-orca-diag] {diag_record}");
         }

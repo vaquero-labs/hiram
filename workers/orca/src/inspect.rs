@@ -1,32 +1,26 @@
-use crate::{Result, archive, sha256};
+use crate::profiles::{BAMBU_A1_MINI_ID, PrinterProfile, PrinterProfileRegistry};
 use crate::project::{BASELINE, REINFORCED};
 use crate::protocol::MAX_OUTPUT;
+use crate::{Result, archive, sha256};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::str::from_utf8;
 
 const XML_NODES_LIMIT: u32 = 400_000;
 
-const PRESETS: [(&str, &str); 3] = [
-    ("process", "0.20mm Standard @BBL A1M"),
-    ("machine", "Bambu Lab A1 mini 0.4 nozzle"),
-    ("filament", "Generic PLA @BBL A1M"),
-];
-
+/// Materialize the default `slice.v1` A1 mini user presets under `config`.
 pub fn profiles(config: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
-    let mut paths = Vec::new();
-    for (kind, parent) in PRESETS {
-        let name = format!("Orca Worker {kind}");
-        let dir = config.join("user/default").join(kind);
-        std::fs::create_dir_all(&dir).map_err(|_| "storage_pressure")?;
-        let mut data = json!({"name":name,"type":kind,"inherits":parent,
-                              "version":"2.5.3.0","from":"User"});
-        if kind == "filament" { data["filament_id"] = json!("GFL99"); }
-        let path = dir.join(format!("{name}.json"));
-        std::fs::write(&path, data.to_string()).map_err(|_| "storage_pressure")?;
-        paths.push(path);
-    }
-    Ok(paths)
+    let registry = PrinterProfileRegistry::locked();
+    profiles_for(config, registry.default_profile())
+}
+
+/// Materialize user presets for any locked `PrinterProfile` from `PrinterProfileRegistry`.
+pub fn profiles_for(
+    config: &std::path::Path,
+    profile: &PrinterProfile,
+) -> Result<Vec<std::path::PathBuf>> {
+    profile.materialize_user_presets(config)
 }
 
 fn parse_bounded_xml<'a>(data: &'a [u8], err: &'static str) -> Result<roxmltree::Document<'a>> {
@@ -96,23 +90,96 @@ fn translation(node: roxmltree::Node) -> Result<[f64; 3]> {
     Ok([values[9], values[10], values[11]])
 }
 
-fn placement(data: &[u8], modified: bool, fixture: bool) -> Result<()> {
+fn placement(
+    data: &[u8],
+    modified: bool,
+    fixture: bool,
+    profile: &PrinterProfile,
+) -> Result<()> {
     let err = "placement_mismatch";
     let model = parse_bounded_xml(data, err)?;
-    let nodes = |name: &str| model.descendants().filter(|n| n.is_element() &&
-        n.tag_name().name() == name).collect::<Vec<_>>();
+    let nodes = |name: &str| {
+        model
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == name)
+            .collect::<Vec<_>>()
+    };
     let items = nodes("item");
     let parts = nodes("component");
     let objects = nodes("object");
-    if model.root_element().attribute("unit") != Some("millimeter") ||
-        objects.len() != 1 || items.len() != 1 || parts.len() != 1 + usize::from(modified) ||
-        items[0].attribute("objectid") != objects[0].attribute("id") ||
-        items[0].attribute("printable") != Some("1") { return Err(err); }
-    let base = translation(items[0])?;
-    for (i, part) in parts.iter().enumerate() {
-        let offset = translation(*part)?;
-        let center = [base[0] + offset[0], base[1] + offset[1], base[2] + offset[2]];
-        if fixture && center != [[90.,90.,3.], [99.,90.,3.]][i] { return Err(err); }
+    if model.root_element().attribute("unit") != Some("millimeter") {
+        return Err(err);
+    }
+    // Preserve exact `slice.v1` fixture placement invariants on the locked A1 mini profile.
+    if fixture && profile.id == BAMBU_A1_MINI_ID {
+        if objects.len() != 1
+            || items.len() != 1
+            || parts.len() != 1 + usize::from(modified)
+            || items[0].attribute("objectid") != objects[0].attribute("id")
+            || items[0].attribute("printable") != Some("1")
+        {
+            return Err(err);
+        }
+        let base = translation(items[0])?;
+        for (i, part) in parts.iter().enumerate() {
+            let offset = translation(*part)?;
+            let center = [base[0] + offset[0], base[1] + offset[1], base[2] + offset[2]];
+            if center != [[90., 90., 3.], [99., 90., 3.]][i] {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+
+    // General multi-body / multi-printer placement check: every printable item must
+    // reference a declared object and have a finite rigid translation within the
+    // selected printer profile's locked build volume.
+    if objects.is_empty() || items.is_empty() {
+        return Err(err);
+    }
+    let object_ids: HashSet<&str> = objects
+        .iter()
+        .filter_map(|o| o.attribute("id"))
+        .collect();
+    let bv = &profile.build_volume;
+    let in_bounds = |pt: [f64; 3]| {
+        pt[0] >= bv.x_min_mm - 1e-6
+            && pt[0] <= bv.x_max_mm + 1e-6
+            && pt[1] >= bv.y_min_mm - 1e-6
+            && pt[1] <= bv.y_max_mm + 1e-6
+            && pt[2] >= bv.z_min_mm - 1e-6
+            && pt[2] <= bv.z_max_mm + 1e-6
+    };
+    let mut printable_items = 0usize;
+    for item in &items {
+        let printable = item.attribute("printable").unwrap_or("1");
+        if printable == "0" {
+            continue;
+        }
+        if printable != "1" {
+            return Err(err);
+        }
+        let obj_id = item.attribute("objectid").ok_or(err)?;
+        if !object_ids.contains(obj_id) {
+            return Err(err);
+        }
+        let base = if item.attribute("transform").is_some() {
+            translation(*item)?
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        if !in_bounds(base) {
+            return Err(err);
+        }
+        printable_items += 1;
+    }
+    if printable_items == 0 {
+        return Err(err);
+    }
+    for part in &parts {
+        if part.attribute("transform").is_some() {
+            let _ = translation(*part)?;
+        }
     }
     Ok(())
 }
@@ -135,11 +202,25 @@ fn statistics(stats: &[u8], fixture: bool) -> Result<Value> {
 }
 
 /// Inspect a sliced `.gcode.3mf` package and sidecar G-code inside a zero-unsafe,
-/// bounded, panic-isolated boundary. Any malformed archive, XML bomb, sidecar mismatch,
-/// or unexpected fault returns `Err(...)` and produces zero artifacts.
+/// bounded, panic-isolated boundary using the default locked `slice.v1` A1 mini profile.
+/// Any malformed archive, XML bomb, sidecar mismatch, or unexpected fault returns
+/// `Err(...)` and produces zero artifacts.
 pub fn report(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> Result<Vec<u8>> {
+    let registry = PrinterProfileRegistry::locked();
+    report_for_profile(package, sidecar, project, elapsed, registry.default_profile())
+}
+
+/// Inspect a sliced `.gcode.3mf` package against an explicit locked `PrinterProfile`
+/// from `PrinterProfileRegistry`, failing closed on cross-printer or setting drift.
+pub fn report_for_profile(
+    package: &[u8],
+    sidecar: &[u8],
+    project: &[u8],
+    elapsed: u128,
+    profile: &PrinterProfile,
+) -> Result<Vec<u8>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        report_inner(package, sidecar, project, elapsed)
+        report_inner(package, sidecar, project, elapsed, profile)
     }))
     .unwrap_or(Err("invalid_output"))
 }
@@ -254,13 +335,24 @@ fn verify_report_envelope(report_bytes: &[u8], sidecar: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn report_inner(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -> Result<Vec<u8>> {
+fn report_inner(
+    package: &[u8],
+    sidecar: &[u8],
+    project: &[u8],
+    elapsed: u128,
+    profile: &PrinterProfile,
+) -> Result<Vec<u8>> {
     let err = "invalid_output";
     let files = archive::unpack(package, MAX_OUTPUT * 3).map_err(|_| err)?;
     validate_package_xml_relationships(&files)?;
     let modified = project == REINFORCED;
     let fixture = modified || project == BASELINE;
-    placement(files.get("3d/3dmodel.model").ok_or(err)?, modified, fixture)?;
+    placement(
+        files.get("3d/3dmodel.model").ok_or(err)?,
+        modified,
+        fixture,
+        profile,
+    )?;
     if files.keys().filter(|s| s.ends_with(".gcode") || s.ends_with(".bgcode")).count() != 1 {
         return Err(err);
     }
@@ -276,7 +368,7 @@ fn report_inner(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -
         }
     }
     let stats = files.get("metadata/plate_1.statistics.json").ok_or(err)?;
-    let stats = statistics(stats, fixture)?;
+    let stats = statistics(stats, fixture && profile.id == BAMBU_A1_MINI_ID)?;
     let text = from_utf8(gcode).map_err(|_| err)?;
     let moves = text.lines().filter(|line| {
         let line = line.split(';').next().unwrap_or("");
@@ -285,38 +377,61 @@ fn report_inner(package: &[u8], sidecar: &[u8], project: &[u8], elapsed: u128) -
     if moves == 0 || text.as_bytes().contains(&0) { return Err(err); }
     let settings = files.get("metadata/project_settings.config").ok_or(err)?;
     let config: Value = serde_json::from_slice(settings).map_err(|_| err)?;
-    if config["inherits_group"] != json!([PRESETS[0].1, PRESETS[2].1, PRESETS[1].1]) ||
-        config["printer_settings_id"] != "Orca Worker machine" ||
-        config["print_settings_id"] != "Orca Worker process" ||
-        config["filament_settings_id"] != json!(["Orca Worker filament"]) ||
-        config["printer_model"] != "Bambu Lab A1 mini" || config["gcode_flavor"] != "marlin" ||
-        config["post_process"] != json!([]) || config["filament_type"] != json!(["PLA"]) ||
-        config["sparse_infill_density"] != "15%" ||
-        config["nozzle_diameter"] != json!(["0.4"]) || config["layer_height"] != "0.2" {
-        return Err("profile_mismatch");
-    }
+    profile.validate_project_settings(&config)?;
     let model = files.get("metadata/model_settings.config").ok_or(err)?;
     let xml = parse_bounded_xml(model, err)?;
-    for (tag, count) in [("plate", 1), ("object", 1), ("model_instance", 1)] {
-        if xml.descendants().filter(|n| n.has_tag_name(tag)).count() != count { return Err(err); }
+    let modifiers: Vec<_> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("part") && n.attribute("subtype") == Some("modifier_part"))
+        .collect();
+    if fixture && profile.id == BAMBU_A1_MINI_ID {
+        for (tag, count) in [("plate", 1), ("object", 1), ("model_instance", 1)] {
+            if xml.descendants().filter(|n| n.has_tag_name(tag)).count() != count {
+                return Err(err);
+            }
+        }
+        if xml.descendants().filter(|n| n.has_tag_name("part")).count() != 1 + usize::from(modified)
+            || modifiers.len() != usize::from(modified)
+            || modified
+                && !modifiers[0].children().any(|n| {
+                    n.attribute("key") == Some("sparse_infill_density")
+                        && n.attribute("value") == Some("80%")
+                })
+        {
+            return Err("modifier_mismatch");
+        }
+    } else {
+        if xml.descendants().filter(|n| n.has_tag_name("plate")).count() != 1
+            || xml.descendants().filter(|n| n.has_tag_name("object")).count() == 0
+            || xml.descendants().filter(|n| n.has_tag_name("model_instance")).count() == 0
+            || xml.descendants().filter(|n| n.has_tag_name("part")).count() == 0
+        {
+            return Err(err);
+        }
+        if modified
+            && (modifiers.len() != 1
+                || !modifiers[0].children().any(|n| {
+                    n.attribute("key") == Some("sparse_infill_density")
+                        && n.attribute("value") == Some("80%")
+                }))
+        {
+            return Err("modifier_mismatch");
+        }
     }
-    let modifiers: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("part") &&
-        n.attribute("subtype") == Some("modifier_part")).collect();
-    if xml.descendants().filter(|n| n.has_tag_name("part")).count() != 1 + usize::from(modified) ||
-        modifiers.len() != usize::from(modified) ||
-        modified && !modifiers[0].children().any(|n| n.attribute("key") == Some("sparse_infill_density") &&
-                                                     n.attribute("value") == Some("80%")) {
-        return Err("modifier_mismatch");
-    }
-    Ok(json!({
+    let mut report_val = json!({
         "v":1,"plate":1,"gcodeSha256":sha256(gcode),"effectiveSettingsSha256":sha256(settings),
         "elapsedMs":elapsed,"warnings":null,"resources":null,
         "estimates":{"timeSeconds":stats["summary"]["time"],"weightGrams":stats["summary"]["weight"]},
         "layers":stats["summary"]["layer_count"],
         "validation":{"strict":true,"profilesMatch":true,"modifierCount":modifiers.len(),
-                      "fixturePlacementChecked":fixture,
+                      "fixturePlacementChecked":fixture && profile.id == BAMBU_A1_MINI_ID,
                       "linearExtrusionCommands":moves}
-    }).to_string().into_bytes())
+    });
+    if profile.id != BAMBU_A1_MINI_ID {
+        report_val["printerProfileId"] = json!(profile.id);
+        report_val["printerProfileSha256"] = json!(profile.profile_sha256());
+    }
+    Ok(report_val.to_string().into_bytes())
 }
 
 #[cfg(test)]
