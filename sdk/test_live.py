@@ -13,7 +13,7 @@ from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk/python"))
-from hiram_sdk import HiramClient, HiramError, sha256_hex
+from hiram_sdk import HiramClient, HiramApiError, sha256_hex
 
 
 def check(condition, message):
@@ -95,8 +95,8 @@ def run(binary, home):
             ops = {item["id"]: item for item in gw_caps.get("operations", [])}
             for required_op in ("file.mass", "file.center_of_mass", "fdm.verify", "cam.verify.v2"):
                 check(required_op in ops, f"missing {required_op} in capabilities: {list(ops)}")
-            pairs = {(p["from"], p["to"], p["policy"]) for p in ops["file.convert"].get("formatPairs", [])}
-            check(("step", "glb", "preview-v1") in pairs and ("step", "stl", "certified-mesh-v1") in pairs, pairs)
+            pairs = {(p["source"], p["target"], p["fidelityClass"]) for p in ops["file.convert"].get("formatPairs", [])}
+            check(("step", "glb", "preview_tessellation") in pairs and ("step", "stl", "certified_mesh") in pairs, pairs)
 
             # Negative vectors against live gateway (fail-closed density + independent fdm.verify availability)
             try:
@@ -106,21 +106,21 @@ def run(binary, home):
                     {"mode": "uniform", "densityGPerMm3": 0.0, "source": "live-neg"},
                 )
                 raise RuntimeError("expected 400 bad_density")
-            except HiramError as exc:
+            except HiramApiError as exc:
                 check(exc.status == 400 and exc.code == "bad_density", exc)
 
             try:
-                client.fdm_verify("ftc09-fdm-unavail", gcode=b"G28\n")
-                raise RuntimeError("expected 503 profile_unavailable for unconfigured orca-verify")
-            except HiramError as exc:
-                check(exc.status == 503 and exc.code == "profile_unavailable", exc)
+                client.fdm_verify("ftc09-fdm-unavail", gcode_bytes=b"G28\n")
+                raise RuntimeError("expected 503 unavailable for unstarted orca-verify")
+            except HiramApiError as exc:
+                check(exc.status == 503 and exc.code in ("unavailable", "profile_unavailable"), exc)
 
             op = complete(client, client.file_volume(key, step))
             receipt_hash = op["receiptSha256"]
             try:
                 client.get_receipt(key, "0" * 64)
                 raise RuntimeError("expected digest_mismatch for wrong expected receipt")
-            except HiramError as exc:
+            except HiramApiError as exc:
                 check(exc.code == "digest_mismatch", exc)
             receipt = json.loads(client.get_receipt(key, receipt_hash))
             check(receipt["authority"] == caps["authority"] and receipt["key"] == op["workerKey"], op)

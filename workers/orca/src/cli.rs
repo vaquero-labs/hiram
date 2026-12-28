@@ -118,7 +118,7 @@ fn run(home: &Path, args: &[String]) -> Result<Value> {
         return Err("bad_arguments");
     }
     match cmd {
-        "doctor" => Ok(json!({"pins":Engine::load(home)?.pins,"config":config})),
+        "doctor" => Ok(Engine::load(home)?.doctor_json(&config)),
         "serve" => service::serve(home, config, false).map(|_| Value::Null),
         "manifest" => Engine::load(home)?.manifest(&project()?),
         "demo" | "slice" | "run" => {
