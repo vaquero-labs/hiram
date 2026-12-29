@@ -1,16 +1,20 @@
 # Hiram CAM
 
-This preview runs `analyze.v1` for [four NIST STEP models](examples/README.md).
+For custom STEP files, use the [source CLI](../../README.md#use-your-own-step-file)
+or start `hiram cam analyze-v2 serve` for a configured gateway. Read the
+[tested coverage](../../docs/research/manufacturing-corpora.md) before selecting a workflow.
+
+The original `analyze.v1` profile handles [four NIST STEP models](examples/README.md).
 It has its own journal, authority, socket and worker process. It runs without
 OrcaSlicer, CamCraft, posts or proprietary feature recognition software.
-The service rejects unlisted STEP digests, drawings and `cam.v1` requests.
+The v1 service rejects unlisted STEP digests, drawings and `cam.v1` requests.
 
 ## Native runtime
 
 The unified build links OCCT 8.0.1 from [vendored source](native/README.md).
 The supervisor starts the same executable in a private child process. It clears
-the environment, checks the executable digest again and admits only the four
-approved STEP hashes. Rust serializes metrics, topology and GLB. The parent
+the environment and checks the executable digest again. The v1 worker admits
+only the four approved STEP hashes. Rust serializes metrics, topology and GLB. The parent
 checks the output digests, role sizes and triangle ranges before committing.
 
 ## Run the examples

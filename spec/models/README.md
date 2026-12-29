@@ -1,6 +1,6 @@
 # Formal verification of Hiram operations
 
-**First question** — Can two callers using the same operation key obtain different work, even when each worker correctly deduplicates requests? Yes, if a gateway retries on a new authority. The proposed gateway must persist the winning route before submitting. This is a model of a proposed component. There is no deployed unified gateway to certify.
+**First question** — Can two callers using the same operation key obtain different work, even when each worker correctly deduplicates requests? Yes, if a gateway retries on a new authority. The gateway must persist the winning route before submitting. The models below cover bounded abstractions. The [source preview review](../../docs/releases/v0.0.3-beta.md) covers separate tests of the implemented gateway.
 
 [API design](../../docs/forward-deployed/api.md) · [Delivery tasks](../../docs/forward-deployed/README.md#first-developer-integration) · [Journal implementation](../../crates/runtime/src/journal.rs) · [v1 contract](../v1/README.md)
 

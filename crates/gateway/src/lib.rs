@@ -8,6 +8,7 @@ pub mod codegen;
 pub mod db;
 pub mod flight;
 pub mod http;
+mod local;
 pub mod mcp;
 pub mod router;
 pub mod schema;

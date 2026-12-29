@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
     /* 1. Version checks & invalid-handle safety */
     if (hiram_abi_version_major() != HIRAM_ABI_VERSION_MAJOR) die("major version mismatch", 0);
     if (hiram_abi_version_minor() != HIRAM_ABI_VERSION_MINOR) die("minor version mismatch", 0);
-    if (strcmp(hiram_abi_version_string(), "1.1.0") != 0) die("version string mismatch", 0);
+    if (strcmp(hiram_abi_version_string(), "1.2.0") != 0) die("version string mismatch", 0);
 
     hiram_error_t err = {0};
     hiram_buffer_t buf = {0};
@@ -213,6 +213,14 @@ int main(int argc, char **argv) {
         die("missing receiptSha256 in volume response", 0);
     }
     hiram_free_buffer(&buf);
+
+    /* The caller resolves the path locally. Reusing the bytes must replay the same job. */
+    st = hiram_submit_file_volume_path(client, key1, strlen(key1), step_path, strlen(step_path), &buf, &err);
+    if (st != HIRAM_OK) die("volume_path replay", st);
+    hiram_free_buffer(&buf);
+    st = hiram_submit_file_volume_path(client, key1, strlen(key1), ".", 1, &buf, &err);
+    if (st != HIRAM_ERR_INVALID_ARG || !err.code || strcmp(err.code, "bad_step_file")) die("directory as STEP", st);
+    hiram_free_error(&err);
 
     /* 5. Competing operation on same key returns HIRAM_ERR_CONFLICT (409) */
     st = hiram_submit_file_surface_area(client, key1, strlen(key1), step_bytes, step_len, &buf, &err);

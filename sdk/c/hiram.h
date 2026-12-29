@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
- * Hiram Native Client C99 ABI (version 1.1)
+ * Hiram Native Client C99 ABI (version 1.2)
  *
  * Process-isolated client library (`libhiram_client.a` / `libhiram_client.dylib` / `libhiram_client.so`).
  * No CAD, B-Rep, slicer, or SQLite engine is linked into the calling process.
@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define HIRAM_ABI_VERSION_MAJOR 1u
-#define HIRAM_ABI_VERSION_MINOR 1u
+#define HIRAM_ABI_VERSION_MINOR 2u
 
 typedef int32_t hiram_status_t;
 
@@ -104,6 +104,37 @@ hiram_status_t hiram_capabilities(
     hiram_buffer_t *out_json,
     hiram_error_t *out_err
 );
+
+/* ABI 1.2. Read a UTF-8 path locally and submit its bytes to the HTTP gateway.
+ * Use a regular, nonempty STEP file up to 64 MiB including any generated policy.
+ * Results and errors have the same ownership as the byte-oriented functions. */
+hiram_status_t hiram_submit_file_analyze_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
+hiram_status_t hiram_submit_file_volume_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
+hiram_status_t hiram_submit_file_surface_area_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
+hiram_status_t hiram_submit_file_mass_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    const char *density_json, size_t density_json_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
+hiram_status_t hiram_submit_file_center_of_mass_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    const char *density_json, size_t density_json_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
+hiram_status_t hiram_submit_file_convert_path(
+    hiram_client_t *client, const char *key, size_t key_len,
+    const char *path, size_t path_len,
+    const char *target_format, size_t target_format_len,
+    hiram_buffer_t *out_json, hiram_error_t *out_err);
 
 /* Submit durable manufacturing operations (idempotent per principal + key). */
 hiram_status_t hiram_submit_file_analyze(

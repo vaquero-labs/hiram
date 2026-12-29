@@ -167,7 +167,7 @@ impl McpServer {
             ),
             (
                 "hiram_file_analyze",
-                "Analyze an approved STEP solid and return operation metadata, metrics, and receipt digest.",
+                "Analyze a closed STEP solid and return operation metadata, metrics, and receipt digest.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -182,7 +182,7 @@ impl McpServer {
             ),
             (
                 "hiram_file_volume",
-                "Compute receipt-backed B-Rep solid volume (mm3) for an approved STEP model.",
+                "Compute receipt-backed B-Rep solid volume (mm3) for a closed STEP model.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -197,7 +197,7 @@ impl McpServer {
             ),
             (
                 "hiram_file_surface_area",
-                "Compute receipt-backed B-Rep surface area (mm2) for an approved STEP model.",
+                "Compute receipt-backed B-Rep surface area (mm2) for a closed STEP model.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,

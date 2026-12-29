@@ -1,6 +1,6 @@
 # Forward-deployed delivery plan
 
-See the [post-merge review](review.md) for working paths, regressions, local measurements and the next acceptance tests. Use this plan for the original task and gate criteria.
+See the [v0.0.3-beta readiness review](../releases/v0.0.3-beta.md) for tested paths and outstanding acceptance tasks. The [first post-merge review](review.md) records the earlier baseline. This plan retains the original task and gate criteria.
 
 [Readiness and library choices](../research/forward-options.md) · [Engineering methods by task](methods.md) · [Algorithms and proof obligations](../research/forward-algorithms.md)
 

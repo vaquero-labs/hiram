@@ -358,6 +358,26 @@ def run(binary, home):
             preview = client.file_convert("ftc09-preview", source_analysis_key=key)
             check(preview["receiptSha256"] == receipt_hash, preview)
 
+            # Custom (non-allowlisted) closed solid, including path/bytes replay, geometry
+            # projections and both formats from the same retained v2 report.
+            custom = Path(home) / "customer part.step"
+            custom.write_bytes(box_step + b"\n")
+            analysis = complete(client, client.file_analyze_path("custom-analysis", custom))
+            check(analysis["profile"] == "cam-v2", analysis)
+            check(math.isclose(analysis["projection"]["metrics"]["volumeMm3"], 144000, abs_tol=1e-6), analysis)
+            report, digest = client.get_artifact("custom-analysis", "report")
+            check(digest == analysis["projection"]["metricsRoleSha256"], digest)
+            check(json.loads(report)["stepSha256"] == sha256_hex(custom.read_bytes()), report[:64])
+            again = client.file_analyze("custom-analysis", custom.read_bytes())
+            check(again["receiptSha256"] == analysis["receiptSha256"], again)
+            area = complete(client, client.file_surface_area_path("custom-area", custom))
+            check(math.isclose(area["projection"]["areaMm2"], 22480, abs_tol=1e-6), area)
+            for fmt in ("glb", "stl"):
+                preview = client.file_convert("custom-" + fmt, target_format=fmt, source_analysis_key="custom-analysis")
+                check(preview["receiptSha256"] == analysis["receiptSha256"], preview)
+                data, _ = client.get_artifact("custom-" + fmt, fmt)
+                check(len(data) > 84, fmt)
+
             # 3. file.mass, file.center-of-mass, file.convert (certified STL), 400 bad_density, 422 invalid_geometry
             water_rho = {"mode": "uniform", "densityGPerMm3": 0.001, "source": "water-1g-cm3"}
             try:
@@ -549,6 +569,7 @@ def run(binary, home):
                 HIRAM_TEST_API_TOKEN=token,
                 HIRAM_TEST_KEY=key,
                 HIRAM_TEST_RECEIPT_SHA256=receipt_hash,
+                HIRAM_TEST_STEP_PATH=str(ROOT / "workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp"),
                 HIRAM_TEST_TAMPER_URL=t_url,
             )
             sp.run(["sh", "sdk/check-codegen.sh"], cwd=ROOT, env=sdk_env, check=True, timeout=300)

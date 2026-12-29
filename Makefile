@@ -25,13 +25,19 @@ setup-cam: build-cam
 
 check:
 	sh scripts/test-install.sh
+	python3 -B benchmarks/test_parity_g13.py
+	python3 -B benchmarks/test_corpus.py
 	cargo test --workspace --frozen
 	go -C workers/orca/gateway test -count=1 ./...
 
 check-cam: build-cam
 	cargo test --frozen -p hiram-cam
 
-.PHONY: check-reports check-live check-sdk-live
+.PHONY: check-reports check-live check-sdk-live check-parity
+check-parity:
+	cargo build --frozen -p hiram -p hiram-abi
+	python3 -B benchmarks/parity_g13.py --hiram "$${CARGO_TARGET_DIR:-target}/debug/hiram"
+
 check-sdk-live:
 	cargo build --frozen -p hiram
 	python3 -B sdk/test_live.py "$${CARGO_TARGET_DIR:-target}/debug/hiram"

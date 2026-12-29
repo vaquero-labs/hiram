@@ -1,5 +1,7 @@
 # Hiram Wave 2 Technical Implementation & Verification Plan
 
+The [v0.0.3-beta review](../releases/v0.0.3-beta.md) records implementation evidence at `586687c`. The plan below preserves the starting assumptions and acceptance targets.
+
 **Document Status:** Master Execution & Verification Plan (Independently Audited & Cross-Verified)  
 **Baseline Commit:** Hiram `main` @ `3d02c1d` (`v0.0.2-beta`, 5 Wave 1 branches merged cleanly; 165/165 workspace tests, 41/41 frozen `SHA256SUMS`)  
 **Audited Host Environment:** Apple M3 Pro (`ARM64_T6030`, 12 cores, 18 GiB unified RAM), Darwin `27.2.0` (APFS), `rustc 1.99.1`, `Apple clang 16.0.0`, `go 1.27.3`, system `libsqlite3 3.54.0`  

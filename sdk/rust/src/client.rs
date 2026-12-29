@@ -19,6 +19,46 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    fn read_step_path(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>, ClientError> {
+        use std::io::Read;
+        const MAX: u64 = 64 << 20;
+        let bad = |msg: String| ClientError { status: 0, code: "bad_step_file".into(), message: msg, retryable: false };
+        let path = path.as_ref();
+        let meta = std::fs::metadata(path).map_err(|e| bad(e.to_string()))?;
+        if !meta.is_file() || !(1..=MAX).contains(&meta.len()) {
+            return Err(bad("expected a nonempty STEP file up to 64 MiB".into()));
+        }
+        let f = std::fs::File::open(path).map_err(|e| bad(e.to_string()))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        f.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| bad(e.to_string()))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX { return Err(bad("invalid STEP file length".into())); }
+        Ok(bytes)
+    }
+
+    pub fn file_analyze_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_analyze(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_volume_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_volume(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_surface_area_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_surface_area(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_mass_path(&self, key: &str, path: impl AsRef<std::path::Path>, density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_mass(key, &Self::read_step_path(path)?, density_spec)
+    }
+
+    pub fn file_center_of_mass_path(&self, key: &str, path: impl AsRef<std::path::Path>, density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_center_of_mass(key, &Self::read_step_path(path)?, density_spec)
+    }
+
+    pub fn file_convert_path(&self, key: &str, path: impl AsRef<std::path::Path>, target_format: &str) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_convert(key, target_format, &Self::read_step_path(path)?)
+    }
+
     pub fn file_analyze(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
         let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step"})).unwrap();
         let resp = self.transport.send("POST", "/v1/file/analyze", &[("Idempotency-Key", key)], Some("application/json"), &body)?;

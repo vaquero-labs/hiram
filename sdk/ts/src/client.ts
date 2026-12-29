@@ -42,6 +42,53 @@ export class HiramClient {
     return decodeJson<AsyncOperationResponse>(res.bytes);
   }
 
+  private async readStepPath(path: string): Promise<Uint8Array> {
+    const { open, stat } = await import("node:fs/promises");
+    const meta = await stat(path);
+    const limit = 64 << 20;
+    if (!meta.isFile() || meta.size <= 0 || meta.size > limit) {
+      throw new RangeError("expected a nonempty STEP file up to 64 MiB");
+    }
+    const handle = await open(path, "r");
+    try {
+      const bytes = new Uint8Array(meta.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, null);
+        if (bytesRead === 0) throw new Error("STEP file changed during read");
+        offset += bytesRead;
+      }
+      if ((await handle.stat()).size !== bytes.length) throw new Error("STEP file changed during read");
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async fileAnalyzePath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileAnalyze(key, await this.readStepPath(path));
+  }
+
+  async fileVolumePath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileVolume(key, await this.readStepPath(path));
+  }
+
+  async fileSurfaceAreaPath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileSurfaceArea(key, await this.readStepPath(path));
+  }
+
+  async fileMassPath(key: string, path: string, densitySpec: Record<string, unknown>): Promise<AsyncOperationResponse> {
+    return this.fileMass(key, await this.readStepPath(path), densitySpec);
+  }
+
+  async fileCenterOfMassPath(key: string, path: string, densitySpec: Record<string, unknown>): Promise<AsyncOperationResponse> {
+    return this.fileCenterOfMass(key, await this.readStepPath(path), densitySpec);
+  }
+
+  async fileConvertPath(key: string, path: string, targetFormat: string): Promise<AsyncOperationResponse> {
+    return this.fileConvert(key, targetFormat, { stepBytes: await this.readStepPath(path) });
+  }
+
   fileAnalyze(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
     return this.postOp("/v1/file/analyze", key, {
       stepBase64: toBase64(stepBytes),

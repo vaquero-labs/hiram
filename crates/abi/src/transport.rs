@@ -667,6 +667,10 @@ impl ClientBackend {
         )
     }
 
+    pub fn convert_step_path(&self, key: &str, step: &[u8], target: &str) -> Result<Vec<u8>, AbiError> {
+        self.file_convert(key, target, Some(step), None)
+    }
+
     pub fn file_convert(
         &self,
         key: &str,

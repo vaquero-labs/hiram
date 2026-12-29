@@ -3051,7 +3051,7 @@
     },
     "/v1/file/analyze": {
       "post": {
-        "description": "Binds (principal, Idempotency-Key) before dispatch and runs analyze.v1 to produce verified metrics, features, GLB preview, and face_map roles.",
+        "description": "Analyze closed STEP solids. Custom files require cam-v2. Metrics come from the receipt's report role on cam-v2 or metrics role on cam.",
         "operationId": "file.analyze",
         "parameters": [
           {
@@ -3179,7 +3179,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Analyze an approved STEP solid",
+        "summary": "Analyze a closed STEP solid",
         "tags": [
           "geometry_analysis"
         ],
@@ -3683,7 +3683,7 @@
     },
     "/v1/file/surface-area": {
       "post": {
-        "description": "Binds file.surface_area distinctly from file.volume and returns a receipt-linked areaMm2 projection backed by verified analyze.v1 metrics bytes.",
+        "description": "Binds file.surface_area distinctly from file.volume and returns a receipt-linked areaMm2 projection backed by the verified report (cam-v2) or metrics (cam).",
         "operationId": "file.surface_area",
         "parameters": [
           {
@@ -3811,7 +3811,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Compute B-Rep surface area from an approved STEP file",
+        "summary": "Compute B-Rep surface area from a closed STEP file",
         "tags": [
           "geometry_analysis"
         ],
@@ -3843,7 +3843,7 @@
     },
     "/v1/file/volume": {
       "post": {
-        "description": "Binds file.volume distinctly from file.surface_area and returns a receipt-linked volumeMm3 projection backed by verified analyze.v1 metrics bytes.",
+        "description": "Binds file.volume distinctly from file.surface_area and returns a receipt-linked volumeMm3 projection backed by the verified report (cam-v2) or metrics (cam).",
         "operationId": "file.volume",
         "parameters": [
           {
@@ -3971,7 +3971,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Compute B-Rep solid volume from an approved STEP file",
+        "summary": "Compute B-Rep solid volume from a closed STEP file",
         "tags": [
           "geometry_analysis"
         ],

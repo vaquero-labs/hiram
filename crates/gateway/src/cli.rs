@@ -344,12 +344,11 @@ pub fn file_entry(args: &[String]) -> ExitCode {
         println!(
             "Hiram geometry & CAD file operations\n\n\
              Usage:\n\
-               hiram file analyze <STEP> --key <KEY> [--wait]\n\
-               hiram file volume <STEP> --key <KEY> [--wait]\n\
-               hiram file surface-area <STEP> --key <KEY> [--wait]\n\
-               hiram file mass <STEP> --key <KEY> (--density <G_MM3> --density-source <SRC> | --density-json <FILE>) [--wait]\n\
-               hiram file center-of-mass <STEP> --key <KEY> (--density <G_MM3> --density-source <SRC> | --density-json <FILE>) [--wait]\n\
-               hiram file convert [<STEP>] --to glb|stl [--policy <POLICY>] --out <LOCAL_FILE> --key <KEY> [--from-analysis <ANALYSIS_KEY>]\n\
+               hiram file analyze|volume|surface-area <STEP> [--key KEY] [--wait]\n\
+               hiram file mass|center-of-mass <STEP> (--density G_MM3 --density-source SRC | --density-json FILE) [--key KEY] [--wait]\n\
+               hiram file convert [<STEP>] --to glb|stl [--out FILE] [--policy POLICY] [--key KEY] [--from-analysis KEY]\n\
+               Without gateway settings, start a private STEP worker and wait. Use --key to retry.\n\
+               Without --key, convert writes a new file beside the input unless --out is given.\n\
                hiram file lookup --key <KEY>\n\
                hiram file receipt --key <KEY> [--out <LOCAL_FILE>]\n\
                hiram file artifact --key <KEY> --role <ROLE> --out <LOCAL_FILE>\n\
@@ -367,43 +366,98 @@ pub fn file_entry(args: &[String]) -> ExitCode {
     }
 }
 
+fn read_step(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Inspect the opened descriptor without waiting for a named pipe writer.
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let limit = hiram_wire::CAM_MAX_INPUT;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
+        return Err(format!("{path}: expected a nonempty STEP file up to 64 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(format!("{path}: invalid STEP file length"));
+    }
+    Ok(bytes)
+}
+
 fn run_file(args: &[String]) -> Result<(), String> {
-    let (client, rest) = default_client_from_args(args)?;
+    // Never silently switch a configured client to another journal on failure.
+    let remote = ["HIRAM_API_URL", "HIRAM_API_TOKEN", "HIRAM_API_PRINCIPALS"]
+        .iter().any(|name| env::var_os(name).is_some())
+        || args.iter().any(|a| matches!(a.as_str(), "--url" | "--token"));
+    let configured = if remote { Some(default_client_from_args(args)?) } else { None };
+    let rest = configured.as_ref().map_or(args, |(_, rest)| rest.as_slice());
     let Some(sub) = rest.first().map(String::as_str) else {
         return Err("missing subcommand".into());
     };
     let tail = &rest[1..];
-    let get_flag = |flag: &str| -> Option<String> {
-        tail.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
-    };
-    let has_flag = |flag: &str| tail.iter().any(|a| a == flag);
-    let positional = || -> Option<&str> {
-        let mut i = 0;
-        while i < tail.len() {
-            if tail[i].starts_with("--") {
-                i += if matches!(tail[i].as_str(), "--wait") { 1 } else { 2 };
-            } else {
-                return Some(tail[i].as_str());
-            }
+    let mut flags = BTreeMap::new();
+    let mut input = None;
+    let mut it = tail.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if !arg.starts_with("--") {
+            if input.replace(arg).is_some() { return Err("expected one input path".into()); }
+            continue;
         }
-        None
+        let value = match arg {
+            "--wait" => "",
+            "--density" | "--density-source" | "--density-json" | "--key" | "--to" | "--policy"
+            | "--out" | "--from-analysis" | "--role" | "--receipt" => {
+                it.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("missing value for {arg}"))?
+            }
+            _ => return Err(format!("unknown flag {arg}")),
+        };
+        if flags.insert(arg, value).is_some() { return Err(format!("duplicate {arg}")); }
+    }
+    let submit = matches!(sub, "analyze" | "volume" | "surface-area" | "mass" | "center-of-mass" | "convert");
+    let auto_key = !flags.contains_key("--key") && submit;
+    let generated;
+    if auto_key {
+        generated = crate::local::nonce()?;
+        flags.insert("--key", &generated);
+    }
+    let get_flag = |flag: &str| flags.get(flag).map(|s| s.to_string());
+    let positional = || input;
+    let wait = !remote || auto_key || flags.contains_key("--wait");
+    let local;
+    let client = match &configured {
+        Some((client, _)) => client,
+        None => {
+            local = crate::local::Session::open(&default_hiram_home()?)?;
+            &local.client
+        }
+    };
+    let finish = |key: &str, mut op: hiram_wire::AsyncOperationResponse| -> Result<(), String> {
+        if wait && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled" | "integrity_hold") {
+            op = client.wait_terminal(key, Duration::from_secs(90))?;
+        }
+        println!("{}", serde_json::to_string_pretty(&op).unwrap());
+        if wait && op.status != "succeeded" {
+            return Err(format!("{key}: {} ({})", op.status, op.code.as_deref().unwrap_or("no result")));
+        }
+        Ok(())
     };
 
     match sub {
         "analyze" | "volume" | "surface-area" => {
             let file = positional().ok_or("missing STEP input file path")?;
             let key = get_flag("--key").ok_or("missing --key")?;
-            let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
-            let mut op = match sub {
+            let bytes = read_step(file)?;
+            let op = match sub {
                 "analyze" => client.file_analyze(&key, &bytes)?,
                 "volume" => client.file_volume(&key, &bytes)?,
                 _ => client.file_surface_area(&key, &bytes)?,
             };
-            if has_flag("--wait") && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
-                op = client.wait_terminal(&key, Duration::from_secs(60))?;
-            }
-            println!("{}", serde_json::to_string_pretty(&op).unwrap());
-            Ok(())
+            finish(&key, op)
         }
         "mass" | "center-of-mass" => {
             let file = positional().ok_or("missing STEP input file path")?;
@@ -427,29 +481,29 @@ fn run_file(args: &[String]) -> Result<(), String> {
                     "source": source
                 })
             };
-            let bytes = fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
-            let mut op = if sub == "mass" {
+            let bytes = read_step(file)?;
+            let op = if sub == "mass" {
                 client.file_mass(&key, &bytes, &density_spec)?
             } else {
                 client.file_center_of_mass(&key, &bytes, &density_spec)?
             };
-            if has_flag("--wait")
-                && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
-            {
-                op = client.wait_terminal(&key, Duration::from_secs(60))?;
-            }
-            println!("{}", serde_json::to_string_pretty(&op).unwrap());
-            Ok(())
+            finish(&key, op)
         }
         "convert" => {
             let key = get_flag("--key").ok_or("missing --key")?;
             let to = get_flag("--to").unwrap_or_else(|| "glb".into());
             let default_policy = if to == "stl" { "certified-mesh-v1" } else { "preview-v1" };
             let policy = get_flag("--policy").unwrap_or_else(|| default_policy.to_string());
-            let out_path = get_flag("--out").map(PathBuf::from);
+            if !matches!(to.as_str(), "glb" | "stl") { return Err("expected --to glb or stl".into()); }
+            let out_path = get_flag("--out").map(PathBuf::from).or_else(|| {
+                if auto_key { input.map(|p| Path::new(p).with_extension(&to)) } else { None }
+            });
+            if let Some(out) = &out_path && out.try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("{} exists, choose a new --out path", out.display()));
+            }
             let from_analysis = get_flag("--from-analysis");
             let step_bytes = match positional() {
-                Some(p) => Some(fs::read(p).map_err(|e| format!("read {p}: {e}"))?),
+                Some(p) => Some(read_step(p)?),
                 None => None,
             };
             let mut op = client.file_convert_with_policy(
@@ -464,12 +518,12 @@ fn run_file(args: &[String]) -> Result<(), String> {
             }
             if let Some(out) = out_path {
                 if op.status != "succeeded" {
-                    return Err(format!("convert operation `{key}` ended in state `{}`", op.status));
+                    return Err(format!("convert operation `{key}` ended in state `{}` ({})", op.status, op.code.as_deref().unwrap_or("no output")));
                 }
                 let role = if to == "stl" { "stl" } else { "glb" };
                 // `--out` is resolved strictly on the client after receipt + SHA-256 verification.
                 let (out_bytes, out_sha) = client.get_artifact(&key, role)?;
-                GatewayClient::write_verified_output(&out, &out_bytes)?;
+                GatewayClient::write_new_output(&out, &out_bytes)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({

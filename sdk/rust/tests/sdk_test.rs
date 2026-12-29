@@ -291,6 +291,10 @@ fn live_gateway_replay() {
     let expected_receipt = std::env::var("HIRAM_TEST_RECEIPT_SHA256").unwrap();
 
     let client = Client::new(&url, &token).unwrap();
+    if let Ok(path) = std::env::var("HIRAM_TEST_STEP_PATH") {
+        let by_path = client.file_volume_path(&key, path).unwrap();
+        assert_eq!(by_path.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
+    }
     let op = client.lookup_operation(&key).unwrap();
     assert_eq!(op.status, "succeeded");
     assert_eq!(op.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));

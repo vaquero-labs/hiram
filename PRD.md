@@ -4,13 +4,15 @@
 
 Draft for engineering review · 27 December 2026 · Local beta `0.0.2-beta` · Source `a952c5a`
 
-**Implementation update · 28 December 2026.** See the [post-merge review](docs/forward-deployed/review.md) for the tested subset at `3d02c1d` plus local fixes. The measurements, proposed commands and task checklist below describe the original baseline. The current checkout has a gateway, client ABI and four SDKs. The review supersedes older readiness statements for the paths it covers.
+**Source update · 29 December 2026.** The [custom STEP workflow](README.md#use-your-own-step-file) adds automatic CLI worker startup and six file path operations in C99 ABI 1.2 and four SDKs. The [manufacturing corpus](docs/research/manufacturing-corpora.md) records per-file outcomes, rejection categories and remaining validation tasks. This work follows the tagged review. G13 still has six open checks.
+
+**Implementation update · 28 December 2026.** The [v0.0.3-beta review](docs/releases/v0.0.3-beta.md) covers `586687c` and supersedes the [earlier review](docs/forward-deployed/review.md) for the paths retested. The local gateway, C99 client and four SDKs support a supervised pilot. Live slicer recovery failed and G13 remains open. The checklist and estimates below retain the original planning baseline.
 
 [Product contract](#product-contract) · [Technical primitives](#technical-primitives) · [Formal verification](#formal-verification) · [Task breakdown](#task-breakdown) · [Reproduce the evidence](#reproduce-the-evidence)
 
 Hiram runs manufacturing computations locally. A developer submits a model or program, identifies the intended operation and settings, then retrieves a result they can check against the original inputs. The same operation should work from a terminal, a web application, a native CAD plugin or an agent.
 
-The **toolchain** is the product. The **runtime** runs jobs in separate processes and keeps their records. The proposed **Hiram API** defines the operations. A single **C client ABI** will give native applications a stable way to invoke them.
+The **toolchain** is the product. The **runtime** runs jobs in separate processes and keeps their records. The **Hiram API** defines the operations. The **C client ABI** lets native applications invoke jobs across a process boundary.
 
 **Readiness.** The [roadmap assessment](docs/research/forward-options.md#readiness-by-requirement) maps all 30 requirements to 65 proposed tasks. None of the 13 release gates has complete passing evidence. Start with 18 shared tasks for a recoverable STEP preview, a held NC review and automatic print queue recovery. The broader Phase 1 plan has 40 tasks including those 18. Task counts measure scope. Effort and completion need separate estimates and acceptance records.
 

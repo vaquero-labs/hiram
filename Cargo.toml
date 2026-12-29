@@ -13,7 +13,8 @@ hiram-runtime = { path = "crates/runtime" }
 libc = "0.2"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# Receipt-backed measurements must survive decoding without one-ULP changes.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 
 [profile.release]
 strip = true

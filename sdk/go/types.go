@@ -6,9 +6,9 @@ import "encoding/json"
 
 const (
 	APIVersion      = "0.0.3-beta"
-	OpenAPI31SHA256 = "884671682d67962d18b99b6e523dd07f0cf21ace935fcc9e16c5fcd14c4308a5"
-	OpenAPI32SHA256 = "4ce10bcdce4dea7a980f007b38823aa2f8e48cde52eb8eb8c9725b1f153c3a10"
-	CatalogSHA256   = "46f168d7b4400c8ac02831a414820ea11531e5cf11eb97b0f14900b69494e05c"
+	OpenAPI31SHA256 = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e"
+	OpenAPI32SHA256 = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba"
+	CatalogSHA256   = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3"
 )
 
 type CatalogOp struct {

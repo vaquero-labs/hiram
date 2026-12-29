@@ -253,6 +253,12 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	client := NewClient(url, os.Getenv("HIRAM_TEST_API_TOKEN"))
 	key := os.Getenv("HIRAM_TEST_KEY")
 	expectedReceipt := os.Getenv("HIRAM_TEST_RECEIPT_SHA256")
+	if path := os.Getenv("HIRAM_TEST_STEP_PATH"); path != "" {
+		byPath, err := client.FileVolumePath(key, path)
+		if err != nil || byPath.ReceiptSHA256 != expectedReceipt {
+			t.Fatalf("file path replay: %v", err)
+		}
+	}
 
 	op, err := client.LookupOperation(key)
 	if err != nil {

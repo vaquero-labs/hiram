@@ -110,16 +110,26 @@ impl UnixWorkerTransport {
         if !same_user(&stream) {
             return Err(WorkerError::Unauthorized);
         }
+        Self::exchange_frame(&mut stream, wire, authority, op, body, data, self.timeout, true)
+    }
+
+    /// A socket request ends at EOF. The private stdio channel instead uses
+    /// the same length-delimited messages repeatedly until the CLI exits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exchange_frame(
+        mut stream: &mut UnixStream, wire: Wire, authority: Option<&str>, op: &str,
+        body: Value, data: Vec<u8>, timeout: Duration, one_shot: bool,
+    ) -> Result<(Value, Vec<u8>), WorkerError> {
         let id = next_req_id();
         let req = json!({"v":1,"id":id,"authority":authority,"op":op,"body":body});
         stream
-            .set_read_timeout(Some(self.timeout))
-            .and_then(|_| stream.set_write_timeout(Some(self.timeout)))
+            .set_read_timeout(Some(timeout))
+            .and_then(|_| stream.set_write_timeout(Some(timeout)))
             .and_then(|_| write_frame(&mut stream, Reply(req, data)))
             .map_err(|e| WorkerError::Unavailable(e.to_string()))?;
-        stream
-            .shutdown(Shutdown::Write)
-            .map_err(|e| WorkerError::Unavailable(e.to_string()))?;
+        if one_shot {
+            stream.shutdown(Shutdown::Write).map_err(|e| WorkerError::Unavailable(e.to_string()))?;
+        }
 
         let header = read_header(&mut stream).map_err(|_| WorkerError::BadFrame)?;
         let resp: Value = serde_json::from_slice(&header).map_err(|_| WorkerError::BadFrame)?;
@@ -156,7 +166,7 @@ impl UnixWorkerTransport {
                 return Err(WorkerError::DigestMismatch);
             }
         }
-        if !matches!(stream.read(&mut [0u8; 1]), Ok(0)) {
+        if one_shot && !matches!(stream.read(&mut [0u8; 1]), Ok(0)) {
             return Err(WorkerError::BadFrame);
         }
         Ok((resp["body"].clone(), payload))

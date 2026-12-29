@@ -1015,6 +1015,46 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    fn read_step_path(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>, ClientError> {
+        use std::io::Read;
+        const MAX: u64 = 64 << 20;
+        let bad = |msg: String| ClientError { status: 0, code: "bad_step_file".into(), message: msg, retryable: false };
+        let path = path.as_ref();
+        let meta = std::fs::metadata(path).map_err(|e| bad(e.to_string()))?;
+        if !meta.is_file() || !(1..=MAX).contains(&meta.len()) {
+            return Err(bad("expected a nonempty STEP file up to 64 MiB".into()));
+        }
+        let f = std::fs::File::open(path).map_err(|e| bad(e.to_string()))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        f.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| bad(e.to_string()))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX { return Err(bad("invalid STEP file length".into())); }
+        Ok(bytes)
+    }
+
+    pub fn file_analyze_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_analyze(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_volume_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_volume(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_surface_area_path(&self, key: &str, path: impl AsRef<std::path::Path>) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_surface_area(key, &Self::read_step_path(path)?)
+    }
+
+    pub fn file_mass_path(&self, key: &str, path: impl AsRef<std::path::Path>, density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_mass(key, &Self::read_step_path(path)?, density_spec)
+    }
+
+    pub fn file_center_of_mass_path(&self, key: &str, path: impl AsRef<std::path::Path>, density_spec: &Value) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_center_of_mass(key, &Self::read_step_path(path)?, density_spec)
+    }
+
+    pub fn file_convert_path(&self, key: &str, path: impl AsRef<std::path::Path>, target_format: &str) -> Result<AsyncOperationResponse, ClientError> {
+        self.file_convert(key, target_format, &Self::read_step_path(path)?)
+    }
+
     pub fn file_analyze(&self, key: &str, step_bytes: &[u8]) -> Result<AsyncOperationResponse, ClientError> {
         let body = serde_json::to_vec(&json!({"stepBase64": base64_encode(step_bytes), "sourceFormat": "step"})).unwrap();
         let resp = self.transport.send("POST", "/v1/file/analyze", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
@@ -1533,6 +1573,10 @@ fn live_gateway_replay() {
     let expected_receipt = std::env::var("HIRAM_TEST_RECEIPT_SHA256").unwrap();
 
     let client = Client::new(&url, &token).unwrap();
+    if let Ok(path) = std::env::var("HIRAM_TEST_STEP_PATH") {
+        let by_path = client.file_volume_path(&key, path).unwrap();
+        assert_eq!(by_path.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
+    }
     let op = client.lookup_operation(&key).unwrap();
     assert_eq!(op.status, "succeeded");
     assert_eq!(op.receipt_sha256.as_deref(), Some(expected_receipt.as_str()));
@@ -1905,6 +1949,37 @@ class HiramClient:
     def capabilities(self) -> Dict[str, Any]:
         _, _, raw = self._http.request("GET", "/v1/capabilities")
         return json.loads(raw.decode("utf-8"))
+
+    @staticmethod
+    def _read_step_path(path: str) -> bytes:
+        from pathlib import Path
+        source = Path(path)
+        limit = 64 << 20
+        if not source.is_file() or not 0 < source.stat().st_size <= limit:
+            raise ValueError("expected a nonempty STEP file up to 64 MiB")
+        with source.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if not 0 < len(data) <= limit:
+            raise ValueError("invalid STEP file length")
+        return data
+
+    def file_analyze_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_analyze(key, self._read_step_path(path))
+
+    def file_volume_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_volume(key, self._read_step_path(path))
+
+    def file_surface_area_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_surface_area(key, self._read_step_path(path))
+
+    def file_mass_path(self, key: str, path: str, density_spec: Dict[str, Any]) -> Dict[str, Any]:
+        return self.file_mass(key, self._read_step_path(path), density_spec)
+
+    def file_center_of_mass_path(self, key: str, path: str, density_spec: Dict[str, Any]) -> Dict[str, Any]:
+        return self.file_center_of_mass(key, self._read_step_path(path), density_spec)
+
+    def file_convert_path(self, key: str, path: str, target_format: str) -> Dict[str, Any]:
+        return self.file_convert(key, target_format, self._read_step_path(path))
 
     def file_analyze(self, key: str, step_bytes: bytes) -> Dict[str, Any]:
         body = json.dumps({
@@ -2411,6 +2486,9 @@ class HiramPythonSdkTest(unittest.TestCase):
         client = HiramClient(url, os.environ["HIRAM_TEST_API_TOKEN"])
         key = os.environ["HIRAM_TEST_KEY"]
         expected_receipt = os.environ["HIRAM_TEST_RECEIPT_SHA256"]
+        if os.environ.get("HIRAM_TEST_STEP_PATH"):
+            by_path = client.file_volume_path(key, os.environ["HIRAM_TEST_STEP_PATH"])
+            self.assertEqual(by_path["receiptSha256"], expected_receipt)
         op = client.lookup_operation(key)
         self.assertEqual(op["status"], "succeeded")
         self.assertEqual(op["receiptSha256"], expected_receipt)
@@ -2920,6 +2998,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 )
 
 type Client struct {
@@ -2959,6 +3039,78 @@ func (c *Client) postOp(path, key string, payload any) (*AsyncOperationResponse,
 		return nil, err
 	}
 	return &out, nil
+}
+
+func readStepPath(path string) ([]byte, error) {
+	const limit = 64 << 20
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, fmt.Errorf("expected a nonempty STEP file up to 64 MiB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > limit {
+		return nil, fmt.Errorf("invalid STEP file length")
+	}
+	return data, nil
+}
+
+func (c *Client) FileAnalyzePath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileAnalyze(key, step)
+}
+
+func (c *Client) FileVolumePath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileVolume(key, step)
+}
+
+func (c *Client) FileSurfaceAreaPath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileSurfaceArea(key, step)
+}
+
+func (c *Client) FileMassPath(key, path string, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileMass(key, step, densitySpec)
+}
+
+func (c *Client) FileCenterOfMassPath(key, path string, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileCenterOfMass(key, step, densitySpec)
+}
+
+func (c *Client) FileConvertPath(key, path string, targetFormat string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileConvert(key, targetFormat, step)
 }
 
 func (c *Client) FileAnalyze(key string, step []byte) (*AsyncOperationResponse, error) {
@@ -3445,6 +3597,12 @@ func TestLiveReplayIfConfigured(t *testing.T) {
 	client := NewClient(url, os.Getenv("HIRAM_TEST_API_TOKEN"))
 	key := os.Getenv("HIRAM_TEST_KEY")
 	expectedReceipt := os.Getenv("HIRAM_TEST_RECEIPT_SHA256")
+	if path := os.Getenv("HIRAM_TEST_STEP_PATH"); path != "" {
+		byPath, err := client.FileVolumePath(key, path)
+		if err != nil || byPath.ReceiptSHA256 != expectedReceipt {
+			t.Fatalf("file path replay: %v", err)
+		}
+	}
 
 	op, err := client.LookupOperation(key)
 	if err != nil {
@@ -3951,6 +4109,53 @@ export class HiramClient {
     return decodeJson<AsyncOperationResponse>(res.bytes);
   }
 
+  private async readStepPath(path: string): Promise<Uint8Array> {
+    const { open, stat } = await import("node:fs/promises");
+    const meta = await stat(path);
+    const limit = 64 << 20;
+    if (!meta.isFile() || meta.size <= 0 || meta.size > limit) {
+      throw new RangeError("expected a nonempty STEP file up to 64 MiB");
+    }
+    const handle = await open(path, "r");
+    try {
+      const bytes = new Uint8Array(meta.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, null);
+        if (bytesRead === 0) throw new Error("STEP file changed during read");
+        offset += bytesRead;
+      }
+      if ((await handle.stat()).size !== bytes.length) throw new Error("STEP file changed during read");
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async fileAnalyzePath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileAnalyze(key, await this.readStepPath(path));
+  }
+
+  async fileVolumePath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileVolume(key, await this.readStepPath(path));
+  }
+
+  async fileSurfaceAreaPath(key: string, path: string): Promise<AsyncOperationResponse> {
+    return this.fileSurfaceArea(key, await this.readStepPath(path));
+  }
+
+  async fileMassPath(key: string, path: string, densitySpec: Record<string, unknown>): Promise<AsyncOperationResponse> {
+    return this.fileMass(key, await this.readStepPath(path), densitySpec);
+  }
+
+  async fileCenterOfMassPath(key: string, path: string, densitySpec: Record<string, unknown>): Promise<AsyncOperationResponse> {
+    return this.fileCenterOfMass(key, await this.readStepPath(path), densitySpec);
+  }
+
+  async fileConvertPath(key: string, path: string, targetFormat: string): Promise<AsyncOperationResponse> {
+    return this.fileConvert(key, targetFormat, { stepBytes: await this.readStepPath(path) });
+  }
+
   fileAnalyze(key: string, stepBytes: Uint8Array): Promise<AsyncOperationResponse> {
     return this.postOp("/v1/file/analyze", key, {
       stepBase64: toBase64(stepBytes),
@@ -4429,6 +4634,8 @@ test("live gateway replay if configured", async (t) => {
   const client = new HiramClient(url, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
   const key = process.env["HIRAM_TEST_KEY"] ?? "";
   const expectedReceipt = process.env["HIRAM_TEST_RECEIPT_SHA256"] ?? "";
+  const path = process.env["HIRAM_TEST_STEP_PATH"];
+  if (path) assert.equal((await client.fileVolumePath(key, path)).receiptSha256, expectedReceipt);
 
   const op = await client.lookupOperation(key);
   assert.equal(op.status, "succeeded");

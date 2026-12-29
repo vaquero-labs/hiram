@@ -258,6 +258,8 @@ test("live gateway replay if configured", async (t) => {
   const client = new HiramClient(url, process.env["HIRAM_TEST_API_TOKEN"] ?? "");
   const key = process.env["HIRAM_TEST_KEY"] ?? "";
   const expectedReceipt = process.env["HIRAM_TEST_RECEIPT_SHA256"] ?? "";
+  const path = process.env["HIRAM_TEST_STEP_PATH"];
+  if (path) assert.equal((await client.fileVolumePath(key, path)).receiptSha256, expectedReceipt);
 
   const op = await client.lookupOperation(key);
   assert.equal(op.status, "succeeded");

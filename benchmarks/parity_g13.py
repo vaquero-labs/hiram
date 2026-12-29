@@ -48,36 +48,38 @@ def check(cond: bool, msg: Any) -> None:
         raise RuntimeError(str(msg))
 
 
+def require_cargo_tests(result: sp.CompletedProcess, *names: str) -> None:
+    """Reject failed builds and successful Cargo invocations which matched no tests."""
+    check(result.returncode == 0, result.stderr[-800:] or result.stdout[-800:])
+    lines = set(result.stdout.splitlines())
+    for name in names:
+        check(f"test {name} ... ok" in lines, f"required test did not pass: {name}")
+
+
 def resolve_binary_and_target(explicit: Optional[Path] = None) -> Tuple[Path, Path]:
+    if explicit is None and os.environ.get("HIRAM_BIN"):
+        explicit = Path(os.environ["HIRAM_BIN"])
     if explicit is not None:
         p = explicit.resolve()
-        check(p.is_file(), f"Explicit --hiram binary not found: {p}")
+        check(p.is_file(), f"Configured hiram binary not found: {p}")
         return p, p.parent.parent
-    candidates: List[Path] = []
-    if os.environ.get("HIRAM_BIN"):
-        candidates.append(Path(os.environ["HIRAM_BIN"]))
-    if os.environ.get("CARGO_TARGET_DIR"):
-        tdir = Path(os.environ["CARGO_TARGET_DIR"])
-        candidates.extend([tdir / "debug/hiram", tdir / "release/hiram"])
-    candidates.extend([ROOT / "target/debug/hiram", ROOT / "target/release/hiram"])
-    try:
-        common = (
-            sp.check_output(["git", "rev-parse", "--git-common-dir"], cwd=ROOT, timeout=10)
-            .decode("utf-8")
-            .strip()
-        )
-        common_path = Path(common) if os.path.isabs(common) else (ROOT / common)
-        main_root = common_path.resolve().parent
-        candidates.extend([main_root / "target/debug/hiram", main_root / "target/release/hiram"])
-    except Exception:
-        pass
-    for p in candidates:
+    # A sibling worktree can represent a different revision of the contract.
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    for p in (target / "debug/hiram", target / "release/hiram"):
         if p.is_file():
             resolved = p.resolve()
             return resolved, resolved.parent.parent
     raise RuntimeError(
-        "Cannot locate `hiram` binary; build with `cargo build --frozen -p hiram` or pass --hiram"
+        f"Cannot locate hiram in {target}. Run make check-parity or pass --hiram"
     )
+
+
+def binary_digest(binary: Path) -> str:
+    digest = hashlib.sha256()
+    with binary.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def git_head_sha() -> str:
@@ -687,7 +689,7 @@ int main(int argc, char **argv) {
     const char *uds_sock = argv[4];
     const char *prefix = argv[5];
 
-    if (hiram_abi_version_major() != 1 || hiram_abi_version_minor() != 1) die("abi ver", 0);
+    if (hiram_abi_version_major() != 1 || hiram_abi_version_minor() != HIRAM_ABI_VERSION_MINOR) die("abi ver", 0);
     hiram_client_t *cli = NULL;
     hiram_error_t err = {0};
     hiram_buffer_t buf = {0};
@@ -785,14 +787,24 @@ class Matrix:
             out[c["status"]] += 1
         return out
 
+    def gate_status(self) -> str:
+        counts = self.counts()
+        if counts["FAIL"]:
+            return "FAIL"
+        if counts["OPEN"] or not counts["TOTAL"]:
+            return "OPEN"
+        return "PASS"
+
     def render_markdown(self, meta: Dict[str, Any]) -> str:
         c = self.counts()
         lines = [
             "# Hiram `PARITY` (`G13`) Live Conformance Matrix",
             "",
+            f"- **G13 status** {self.gate_status()}",
             f"- **Host:** `{meta['os']} {meta['release']} ({meta['arch']})`",
             f"- **Commit:** `{meta['gitHead']}`",
             f"- **Binary:** `{meta['hiramBinary']}`",
+            f"- **Binary SHA-256:** `{meta['hiramSha256']}`",
             f"- **Summary:** **{c['PASS']} PASS**, **{c['FAIL']} FAIL**, **{c['OPEN']} OPEN** ({c['TOTAL']} total cells)",
             "",
             "| Cell ID | Group | Status | Time (ms) | Evidence |",
@@ -808,6 +820,7 @@ class Matrix:
 
 def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
     mx = Matrix()
+    initial_digest = binary_digest(binary)
     bin_str = str(binary)
     cargo_env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
 
@@ -840,23 +853,10 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
             text=True,
             timeout=120,
         )
-        if res.returncode == 0:
-            return f"100/100 frozen v1 edits verified via `cargo test --frozen -p hiram-conformance` ({c1} core + {c2} verify)"
-        # When `cmake` is absent on host PATH in a worktree, fall back to the compiled `contracts-*`
-        # test binary in `target_dir/debug/deps/` built from the same baseline commit.
-        deps_dir = target_dir / "debug/deps"
-        bins = sorted(
-            (
-                p for p in deps_dir.glob("contracts-*")
-                if p.is_file() and os.access(p, os.X_OK) and "." not in p.name
-            ),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        check(bool(bins), res.stderr[-800:] or res.stdout[-800:])
-        bin_res = sp.run([str(bins[0])], cwd=ROOT, capture_output=True, text=True, timeout=60)
-        check(bin_res.returncode == 0, bin_res.stderr[-800:] or bin_res.stdout[-800:])
-        return f"100/100 frozen v1 edits verified via compiled `hiram-conformance` (`{bins[0].name}`: {c1} core + {c2} verify)"
+        # A cached executable can belong to another checkout or predate a failed build.
+        require_cargo_tests(res, "frozen_vectors", "shared_rejections_and_boundaries",
+                            "verify_v1_vectors_and_cases")
+        return f"100/100 frozen v1 edits verified via `cargo test --frozen -p hiram-conformance` ({c1} core + {c2} verify)"
 
     mx.run_cell("frozen_100_v1_edits", "negative_control", check_100_frozen_v1_edits)
 
@@ -1058,16 +1058,12 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                 rel for rel in ("cam", "cam-v2", "cam-verify", "cam-verify-v2", "orca-verify")
                 if (Path(home) / rel / "run/worker-v2.sock").exists()
             ]
-            if v2_prod_socks:
-                mx.add(
-                    "transport_uds_v2_production_daemons", "transport", "PASS",
-                    f"worker-v2.sock active on {v2_prod_socks}",
-                )
-            else:
-                mx.add(
-                    "transport_uds_v2_production_daemons", "transport", "OPEN",
-                    "Production CLI daemons currently bind v1 worker.sock only; serve_v2() reactor verified in transport_uds_v2_runtime_reactor",
-                )
+            # Socket existence does not establish a working production protocol.
+            mx.add(
+                "transport_uds_v2_production_daemons", "transport", "OPEN",
+                f"Observed v2 socket paths on {v2_prod_socks}. Production daemon parity still needs "
+                "request, transfer and watch checks. The standalone reactor is tested separately.",
+            )
 
             def test_uds_v2_reactor() -> str:
                 res = sp.run(
@@ -1082,7 +1078,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                     text=True,
                     timeout=120,
                 )
-                check(res.returncode == 0, res.stderr[-800:] or res.stdout[-800:])
+                require_cargo_tests(res, "uds_v2_resumable_put_stream_offset_conflict_scm_rights_fd_and_race_free_watch")
                 return "Live UDS v2 `worker-v2.sock` reactor PASS (has_blobs, resumable put_stream, offset_conflict, SCM_RIGHTS put_fd/get_fd, mutable_descriptor, race-free watch)"
 
             mx.run_cell("transport_uds_v2_runtime_reactor", "transport", test_uds_v2_reactor)
@@ -1101,7 +1097,14 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                     text=True,
                     timeout=120,
                 )
-                check(res.returncode == 0, res.stderr[-800:] or res.stdout[-800:])
+                require_cargo_tests(
+                    res,
+                    "sse_pre_eof_incremental_delivery_and_early_disconnect_on_real_gateway",
+                    "sse_wire_edges_split_utf8_multiline_comments_chunked_and_early_stop",
+                    "sse_stale_revision_rejection_and_last_event_id_dedup",
+                    "sse_gap_resync_falls_back_to_authoritative_get_operation",
+                    "sse_slow_reader_bounded_disconnect_preserves_liveness_and_retention",
+                )
                 return "Live SSE snapshot + full `sse_edges` pre-EOF chunked/UTF-8/multiline/reconnect/slow-reader suite PASS"
 
             mx.run_cell("transport_sse_pre_eof", "transport", test_sse_stream)
@@ -1229,7 +1232,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                     text=True,
                     timeout=120,
                 )
-                check(fres.returncode == 0, fres.stderr[-800:] or fres.stdout[-800:])
+                require_cargo_tests(fres, "flight_ticket_auth_all_5_arrow_ipc_schemas_truncation_and_stalled_reader_4mib_cap")
 
                 return (
                     "Live Arrow IPC V5 `/v2/flight/tickets/*` PASS: "
@@ -1315,7 +1318,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                         text=True,
                         timeout=300,
                     )
-                    check(res.returncode == 0, res.stderr[-1200:] or res.stdout[-1200:])
+                    require_cargo_tests(res, "live_gateway_replay")
 
                 # Negative control: prove 1-byte generated SDK edit is detected (in /tmp copy, never touching repo!)
                 with tempfile.TemporaryDirectory(prefix="g13-drift-", dir="/tmp") as td:
@@ -1328,7 +1331,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                         ["diff", "-ru", "-x", "__pycache__", str(ROOT / "sdk/python"), str(td_p / "python_mut")],
                         capture_output=True,
                     ).returncode
-                    check(diff_rc != 0, "1-byte SDK mutation was not detected by diff!")
+                    check(diff_rc == 1, f"expected a 1-byte SDK difference, diff exited {diff_rc}")
                 return "0-drift codegen + all 4 SDKs (Rust, Python, Go, TS) live replay + tamper + SSE PASS; 1-byte drift control caught"
 
             mx.run_cell("clients_4_sdks_and_zero_drift_codegen", "client", test_codegen_and_4_sdks)
@@ -1384,7 +1387,12 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                     text=True,
                     timeout=120,
                 )
-                check(abi_res.returncode == 0, abi_res.stderr[-800:] or abi_res.stdout[-800:])
+                require_cargo_tests(
+                    abi_res,
+                    "native_abi_link_map_excludes_engines_and_exports_versioned_symbols",
+                    "wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants",
+                    "c99_and_cpp_consumers_compile_run_survive_child_sigsegv_and_recover",
+                )
                 return "Live C99 (static+shared) & C++17 ABI PASS against real workers w/ child SIGSEGV survival + `hiram-abi` link-map/WIT parity PASS"
 
             mx.run_cell("client_c99_cpp17_abi_and_sigsegv", "client", test_c99_cpp17_abi_sigsegv)
@@ -1553,7 +1561,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
             note += "; opt-in `wasm/hiram-wasm-host/` workspace not yet merged into this checkout"
         mx.add("client_wasmtime_wit_runtime_host", "client", "OPEN", note)
     else:
-        mx.add("client_wasmtime_wit_runtime_host", "client", "OPEN", f"Found {wasmtime_path}, but opt-in `wasm/hiram-wasm-host/` not yet merged into this checkout")
+        mx.add("client_wasmtime_wit_runtime_host", "client", "OPEN", f"Found {wasmtime_path}. External guest execution has not been verified by this matrix.")
 
     # Check live OrcaSlicer engine availability honestly without faking it
     with tempfile.TemporaryDirectory(prefix="gorca-", dir="/tmp") as ohome:
@@ -1579,18 +1587,22 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                 "OrcaSlicer present on host; live_restart / slice.v1 tracked separately under G3/FARM",
             )
 
+    check(binary_digest(binary) == initial_digest, "hiram changed during parity run")
     meta = {
         "os": cur_os,
         "release": platform.release(),
         "arch": cur_arch,
         "gitHead": git_head_sha(),
         "hiramBinary": str(binary),
+        "hiramSha256": initial_digest,
     }
     counts = mx.counts()
     return {
         "schemaVersion": 1,
         "kind": "parity-g13.v1",
-        "passed": counts["FAIL"] == 0,
+        "gateStatus": mx.gate_status(),
+        "passed": mx.gate_status() == "PASS",
+        "localChecksPassed": counts["FAIL"] == 0 and counts["PASS"] > 0,
         "host": meta,
         "counts": counts,
         "cells": mx.cells,
@@ -1602,6 +1614,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hiram", type=Path, default=None, help="Path to built `hiram` binary")
     parser.add_argument("--out-json", type=Path, default=None, help="Optional path to write JSON report")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Also fail on open cells. A single host normally leaves other platforms open.")
     parser.add_argument("--out-md", type=Path, default=None, help="Optional path to write Markdown matrix")
     args = parser.parse_args()
 
@@ -1615,7 +1629,7 @@ def main() -> int:
         args.out_md.write_text(md, encoding="utf-8")
     print(md)
     print(json.dumps(json_payload, indent=2))
-    return 0 if report["passed"] else 1
+    return 0 if report["passed" if args.require_complete else "localChecksPassed"] else 1
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 )
 
 type Client struct {
@@ -46,6 +48,78 @@ func (c *Client) postOp(path, key string, payload any) (*AsyncOperationResponse,
 		return nil, err
 	}
 	return &out, nil
+}
+
+func readStepPath(path string) ([]byte, error) {
+	const limit = 64 << 20
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, fmt.Errorf("expected a nonempty STEP file up to 64 MiB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > limit {
+		return nil, fmt.Errorf("invalid STEP file length")
+	}
+	return data, nil
+}
+
+func (c *Client) FileAnalyzePath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileAnalyze(key, step)
+}
+
+func (c *Client) FileVolumePath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileVolume(key, step)
+}
+
+func (c *Client) FileSurfaceAreaPath(key, path string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileSurfaceArea(key, step)
+}
+
+func (c *Client) FileMassPath(key, path string, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileMass(key, step, densitySpec)
+}
+
+func (c *Client) FileCenterOfMassPath(key, path string, densitySpec map[string]any) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileCenterOfMass(key, step, densitySpec)
+}
+
+func (c *Client) FileConvertPath(key, path string, targetFormat string) (*AsyncOperationResponse, error) {
+	step, err := readStepPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return c.FileConvert(key, targetFormat, step)
 }
 
 func (c *Client) FileAnalyze(key string, step []byte) (*AsyncOperationResponse, error) {

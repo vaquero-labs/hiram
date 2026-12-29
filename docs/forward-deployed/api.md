@@ -4,7 +4,9 @@
 
 **Product direction** — One API for CAD conversion, geometry analysis, 3D printing and CNC verification. Run jobs on your own machines and trace each result to the files and settings used.
 
-**What ships today** — The [beta](../../README.md) measures four approved STEP models, slices supported 3MF projects and checks a limited three-axis NC dialect against a pinned setup. Three separate profiles share a durable job protocol over local sockets and stdio. The HTTP adapter serves Orca. Broader format support, the unified API, SDKs and native client ABI are proposed.
+**Published beta** — The [v0.0.2-beta installer](../../README.md#quick-start) measures four approved STEP models, slices supported 3MF projects and checks a limited three-axis NC dialect against a pinned setup. Three profiles share a durable job protocol over local sockets and stdio.
+
+**Source preview** — The [v0.0.3-beta review](../releases/v0.0.3-beta.md) covers the implemented gateway, SDKs, native client and additional workers. Use that review for observed coverage and the design below for target behavior.
 
 **Technical description** — Hiram executes versioned computational geometry, additive manufacturing and numerical control jobs in worker processes. Each journal records job identity and state transitions. A terminal receipt binds the exact manifest digest, execution and outcome to the output descriptors. A verifier reports findings and the limits of its coverage. The receipt and archived inputs let a reviewer check which bytes were submitted. Physical conformance requires independent measurement.
 

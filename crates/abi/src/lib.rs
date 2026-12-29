@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const HIRAM_ABI_VERSION_MAJOR: u32 = 1;
-pub const HIRAM_ABI_VERSION_MINOR: u32 = 1;
-const ABI_VERSION_CSTR: &[u8] = b"1.1.0\0";
+pub const HIRAM_ABI_VERSION_MINOR: u32 = 2;
+const ABI_VERSION_CSTR: &[u8] = b"1.2.0\0";
 
 /// Opaque client handle type exposed in `hiram.h`.
 #[repr(C)]
@@ -379,6 +379,63 @@ pub unsafe extern "C" fn hiram_capabilities(
         })
     }
 }
+
+// Path variants read a bounded regular file on the caller's machine. A path
+// never enters the gateway request, manifest, or worker process.
+fn read_step_path(path: &str) -> Result<Vec<u8>, AbiError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let invalid = |message: String| AbiError::new(
+        StatusCode::InvalidArg, 0, false, "bad_step_file", message,
+    );
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK)
+        .open(path).map_err(|e| invalid(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| invalid(e.to_string()))?;
+    let limit = hiram_wire::CAM_MAX_INPUT;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
+        return Err(invalid("expected nonempty regular STEP file up to 64 MiB".into()));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| invalid(e.to_string()))?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(invalid("invalid STEP file length".into()));
+    }
+    Ok(bytes)
+}
+
+macro_rules! step_path_op {
+    ($symbol:ident, $method:ident $(, $opt:ident, $len:ident)?) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $symbol(
+            client: *mut hiram_client_t,
+            key: *const c_char,
+            key_len: usize,
+            path: *const c_char,
+            path_len: usize,
+            $($opt: *const c_char, $len: usize,)?
+            out_json: *mut hiram_buffer_t,
+            out_err: *mut hiram_error_t,
+        ) -> i32 {
+            unsafe {
+                ffi_guard(out_err, || {
+                    require_out_buf(out_json)?;
+                    let c = lookup_handle(client)?;
+                    let k = read_utf8(key, key_len, "key")?;
+                    let step = read_step_path(read_utf8(path, path_len, "path")?)?;
+                    let bytes = c.$method(k, &step $(, read_utf8($opt, $len, stringify!($opt))?)?)?;
+                    write_buffer(out_json, bytes)
+                })
+            }
+        }
+    };
+}
+
+step_path_op!(hiram_submit_file_analyze_path, file_analyze);
+step_path_op!(hiram_submit_file_volume_path, file_volume);
+step_path_op!(hiram_submit_file_surface_area_path, file_surface_area);
+step_path_op!(hiram_submit_file_mass_path, file_mass, density_json, density_json_len);
+step_path_op!(hiram_submit_file_center_of_mass_path, file_center_of_mass, density_json, density_json_len);
+step_path_op!(hiram_submit_file_convert_path, convert_step_path, target_format, target_format_len);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hiram_submit_file_analyze(
@@ -775,7 +832,7 @@ mod tests {
     #[test]
     fn handle_registry_rejects_null_bogus_and_double_release() {
         assert_eq!(hiram_abi_version_major(), 1);
-        assert_eq!(hiram_abi_version_minor(), 1);
+        assert_eq!(hiram_abi_version_minor(), 2);
         assert_eq!(hiram_client_release(ptr::null_mut()), StatusCode::InvalidHandle as i32);
         let bogus = 0xdead_beefusize as *mut hiram_client_t;
         assert_eq!(hiram_client_release(bogus), StatusCode::InvalidHandle as i32);

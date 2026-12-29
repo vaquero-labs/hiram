@@ -6,7 +6,22 @@
 - [**3D printing**](workers/orca/README.md) slices approved 3MF files and returns a G-code package and a report.
 - [**CNC verification**](workers/cam/README.md#verify-external-nc) checks a limited 3-axis NC dialect against a pinned setup. Hiram does not operate machines.
 
-One executable runs all three profiles locally. Each active profile owns a process, a durable SQLite journal, and a queue. Each job runs in its own process group.
+The published beta runs these three profiles locally from one executable. Each active profile owns a process, a durable SQLite journal, and a queue. Each job runs in its own process group.
+
+**Source preview · v0.0.3-beta** adds a local job API, four SDKs, a C99 client and independent FDM verification. The [readiness review](docs/releases/v0.0.3-beta.md) covers tested operations, open parity checks and a failed OrcaSlicer restart. Keep slicing supervised.
+
+## Use your own STEP file
+
+**Unreleased source after v0.0.3-beta.** From this checkout with the [build tools](#build-from-source) installed, run the following commands. Replace `part` with a path to a trusted, self-contained closed solid.
+
+```sh
+HIRAM_ORCA_EMBED_IMAGE=none cargo build --release --frozen -p hiram -p hiram-abi
+part="workers/cam/tests/fixtures/box.step"
+./target/release/hiram file volume "$part"
+./target/release/hiram file convert "$part" --to glb --out preview.glb
+```
+
+The sample has a volume of 144,000 mm³. Choose a new output path for each export. Without API settings, the CLI starts a private worker, waits and saves the job under `HIRAM_HOME/local-files` (default `~/.hiram/local-files`). Set `--key` to reuse a job. An explicit gateway URL or token selects the configured service. See the [measured coverage and limits](docs/research/manufacturing-corpora.md) and the [C99 example](sdk/c/step.c).
 
 [Quick start](#quick-start) · [Build from source](#build-from-source) · [API](#api-compatibility) · [Technical specs](https://hiram.sh/docs/specs) · [CLI reference](https://hiram.sh/docs/cli)
 
@@ -68,7 +83,7 @@ Install [rustup](https://rustup.rs/), CMake, Ninja, Make, a C++17 compiler and t
 From a fresh directory, install the native CLI and analyze the NIST FTC 09 plate in one go. The installer leaves existing unrelated commands alone. If a download already occupies `~/.local/bin/hiram`, use the standalone build below.
 
 ```sh
-git clone https://github.com/vaquero-labs/hiram.git &&
+git clone --branch v0.0.2-beta https://github.com/vaquero-labs/hiram.git &&
 cd hiram &&
 sh ./install.sh &&
 export PATH="$HOME/.local/bin:$PATH" &&
@@ -116,9 +131,11 @@ Timing starts at upload and ends when the client acknowledges the verified resul
 
 ## API compatibility
 
-All three profiles use the [v1 job protocol](spec/v1/README.md) over standard input and output or a Unix socket. Send a job to the worker that supports its type. Use its key to retrieve the result after a restart.
+The three published profiles use the [v1 job protocol](spec/v1/README.md) over standard input and output or a Unix socket. Send a job to the worker that supports its type. Use its key to retrieve the result after a restart.
 
-**Source checkout.** Run `hiram serve` with `HIRAM_API_TOKEN` set to start the REST gateway on loopback. Start the required workers separately under the same `HIRAM_HOME`. Check `GET /v1/capabilities` with a bearer token for available profiles. The [OpenAPI 3.1 document](openapi/openapi-3.1.json) describes request and response operations. The [3.2 document](openapi/openapi-3.2.json) also describes event streams. File conversion currently exports a GLB preview from an approved STEP analysis.
+**v0.0.3-beta checkout.** Run `hiram serve` with `HIRAM_API_TOKEN` set to start the REST gateway on loopback. Start the required workers separately under the same `HIRAM_HOME`. Check `GET /v1/capabilities` with a bearer token for available profiles. The [OpenAPI 3.1 document](openapi/openapi-3.1.json) describes request and response operations. The [3.2 document](openapi/openapi-3.2.json) also describes event streams.
+
+Use `hiram cam serve` for approved STEP measurements and GLB previews. Start `hiram cam analyze-v2 serve` for mass, center of mass and STL export. The current source also uses this worker for custom STEP files across all six operations. C99 ABI 1.2 and the Rust, Python, Go and TypeScript clients read local paths and submit bytes to the configured gateway. NC and FDM verification use their own profiles. Run `make check-sdk-live` for four SDKs or `make check-parity` for the broader local matrix. Read the reported G13 status separately from the host test exit code.
 
 Build the out-of-process client with `cargo build --frozen -p hiram-abi` and include [hiram.h](sdk/c/hiram.h). The client talks to a gateway or a worker. The [published beta protocol and C example](https://hiram.sh/docs/abi) remain available for direct worker integration. The executable also recognizes the legacy names `hiram-orca` and `hiram-cam`.
 

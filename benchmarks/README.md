@@ -1,5 +1,7 @@
 # Hiram benchmark
 
+For the custom STEP and CNC corpus, see [inputs, checksums and outcomes](../docs/research/manufacturing-corpora.md). Run [custom_files.py](custom_files.py) against a local directory to check additional files.
+
 ## Abstract
 
 How long does it take a local client to submit a manufacturing job and

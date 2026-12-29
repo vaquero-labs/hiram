@@ -1,5 +1,7 @@
 # Hiram implementation review
 
+For the subsequent Wave 2 implementation, see the [v0.0.3-beta readiness review](../releases/v0.0.3-beta.md). The findings below refer to the earlier merge.
+
 28 December 2026 · macOS arm64 · merge `3d02c1d` plus the local review changes · [PRD](../../PRD.md) · [Tasks and release gates](README.md)
 
 **Decision.** Proceed with a local demonstration on approved fixtures. Keep unattended print recovery, general CAD intake, production machining approval and G13 client parity open. The tested product is a local manufacturing toolchain with a job API and a C client ABI. Compute workers retain their own journals and process boundaries. An operation can succeed while its machining verdict is `fail`.

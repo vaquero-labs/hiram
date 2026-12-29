@@ -229,6 +229,9 @@ class HiramPythonSdkTest(unittest.TestCase):
         client = HiramClient(url, os.environ["HIRAM_TEST_API_TOKEN"])
         key = os.environ["HIRAM_TEST_KEY"]
         expected_receipt = os.environ["HIRAM_TEST_RECEIPT_SHA256"]
+        if os.environ.get("HIRAM_TEST_STEP_PATH"):
+            by_path = client.file_volume_path(key, os.environ["HIRAM_TEST_STEP_PATH"])
+            self.assertEqual(by_path["receiptSha256"], expected_receipt)
         op = client.lookup_operation(key)
         self.assertEqual(op["status"], "succeeded")
         self.assertEqual(op["receiptSha256"], expected_receipt)

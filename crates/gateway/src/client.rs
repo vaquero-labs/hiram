@@ -538,6 +538,14 @@ impl GatewayClient {
 
     /// Client-side verified atomic write helper (`--out` is ALWAYS resolved strictly on the client).
     pub fn write_verified_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        Self::publish_output(path, bytes, true)
+    }
+
+    pub(crate) fn write_new_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        Self::publish_output(path, bytes, false)
+    }
+
+    fn publish_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -563,6 +571,12 @@ impl GatewayClient {
             return Err(format!("write {} failed: {e}", path.display()));
         }
         drop(f);
+        if !overwrite {
+            // Publish a fully written sibling atomically, even when two clients race.
+            let result = fs::hard_link(&tmp_path, path);
+            let _ = fs::remove_file(&tmp_path);
+            return result.map_err(|e| format!("create {}: {e}", path.display()));
+        }
         fs::rename(&tmp_path, path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             format!("rename to {} failed: {e}", path.display())

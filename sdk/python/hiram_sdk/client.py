@@ -16,6 +16,37 @@ class HiramClient:
         _, _, raw = self._http.request("GET", "/v1/capabilities")
         return json.loads(raw.decode("utf-8"))
 
+    @staticmethod
+    def _read_step_path(path: str) -> bytes:
+        from pathlib import Path
+        source = Path(path)
+        limit = 64 << 20
+        if not source.is_file() or not 0 < source.stat().st_size <= limit:
+            raise ValueError("expected a nonempty STEP file up to 64 MiB")
+        with source.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if not 0 < len(data) <= limit:
+            raise ValueError("invalid STEP file length")
+        return data
+
+    def file_analyze_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_analyze(key, self._read_step_path(path))
+
+    def file_volume_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_volume(key, self._read_step_path(path))
+
+    def file_surface_area_path(self, key: str, path: str) -> Dict[str, Any]:
+        return self.file_surface_area(key, self._read_step_path(path))
+
+    def file_mass_path(self, key: str, path: str, density_spec: Dict[str, Any]) -> Dict[str, Any]:
+        return self.file_mass(key, self._read_step_path(path), density_spec)
+
+    def file_center_of_mass_path(self, key: str, path: str, density_spec: Dict[str, Any]) -> Dict[str, Any]:
+        return self.file_center_of_mass(key, self._read_step_path(path), density_spec)
+
+    def file_convert_path(self, key: str, path: str, target_format: str) -> Dict[str, Any]:
+        return self.file_convert(key, target_format, self._read_step_path(path))
+
     def file_analyze(self, key: str, step_bytes: bytes) -> Dict[str, Any]:
         body = json.dumps({
             "stepBase64": base64.b64encode(step_bytes).decode("ascii"),

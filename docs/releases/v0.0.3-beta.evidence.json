@@ -1,0 +1,260 @@
+{
+  "reviewedSource": "586687c",
+  "build": "HIRAM_ORCA_EMBED_IMAGE=none cargo build --release --frozen -p hiram -p hiram-abi",
+  "binarySha256": "ada418aea28d26c62846b65db49ed05dbd2427330f927508a8eaeb991faae816",
+  "parity": {
+    "schemaVersion": 1,
+    "kind": "parity-g13.v1",
+    "gateStatus": "OPEN",
+    "passed": false,
+    "localChecksPassed": true,
+    "host": {
+      "os": "Darwin",
+      "release": "27.2.0",
+      "arch": "arm64",
+      "gitHead": "586687c",
+      "hiramBinary": "target/release/hiram",
+      "hiramSha256": "ada418aea28d26c62846b65db49ed05dbd2427330f927508a8eaeb991faae816"
+    },
+    "counts": {
+      "PASS": 16,
+      "FAIL": 0,
+      "OPEN": 6,
+      "TOTAL": 22
+    },
+    "cells": [
+      {
+        "id": "frozen_sha256sums_all_5_suites",
+        "group": "negative_control",
+        "status": "PASS",
+        "evidence": "97/97 frozen SHA256SUMS OK across 5 suites (v1 + verify-fdm + cam-verify + analyze-v2 + verify-v2)",
+        "elapsed_ms": 36.39
+      },
+      {
+        "id": "frozen_100_v1_edits",
+        "group": "negative_control",
+        "status": "PASS",
+        "evidence": "100/100 frozen v1 edits verified via `cargo test --frozen -p hiram-conformance` (52 core + 48 verify)",
+        "elapsed_ms": 201.55
+      },
+      {
+        "id": "transport_rest_v1",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "REST /v1/* live PASS (capabilities, openapi 3.1/3.2, file.volume, cam.verify, fdm.verify)",
+        "elapsed_ms": 316.89
+      },
+      {
+        "id": "transport_rest_v2_and_frozen_corpora",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "REST /v2/* + frozen v2 corpora PASS (7/7 analyze-v2, 12/12 verify-v2)",
+        "elapsed_ms": 1231.12
+      },
+      {
+        "id": "transport_uds_v1",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "UDS v1 byte-identical receipt+artifact parity & capabilities PASS across 5/5 live sockets",
+        "elapsed_ms": 3.0
+      },
+      {
+        "id": "transport_uds_v2_production_daemons",
+        "group": "transport",
+        "status": "OPEN",
+        "evidence": "Observed v2 socket paths on []. Production daemon parity still needs request, transfer and watch checks. The standalone reactor is tested separately.",
+        "elapsed_ms": 0.0
+      },
+      {
+        "id": "transport_uds_v2_runtime_reactor",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "Live UDS v2 `worker-v2.sock` reactor PASS (has_blobs, resumable put_stream, offset_conflict, SCM_RIGHTS put_fd/get_fd, mutable_descriptor, race-free watch)",
+        "elapsed_ms": 256.4
+      },
+      {
+        "id": "transport_sse_pre_eof",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "Live SSE snapshot + full `sse_edges` pre-EOF chunked/UTF-8/multiline/reconnect/slow-reader suite PASS",
+        "elapsed_ms": 734.86
+      },
+      {
+        "id": "transport_ws_watch_and_4401",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "Live RFC 6455 `/v2/ws/session` PASS (pipelined auth, watch resync/snapshot, pre-auth 4401, bad-token 4401)",
+        "elapsed_ms": 4.64
+      },
+      {
+        "id": "transport_flight_arrow_ipc_and_401_403",
+        "group": "transport",
+        "status": "PASS",
+        "evidence": "Live Arrow IPC V5 `/v2/flight/tickets/*` PASS: glb:mesh.vertices.v1(2b/110440B), glb:mesh.triangles.v1(2b/134368B), stl:mesh.vertices.v1(1b/1880B), stl:mesh.triangles.v1(1b/1576B) + all-5-schema/4MiB cap; negatives: ttl>300(400), wrong-principal(403), tampered(401), expired(401)",
+        "elapsed_ms": 2509.46
+      },
+      {
+        "id": "client_cli",
+        "group": "client",
+        "status": "PASS",
+        "evidence": "Live CLI (`hiram file lookup/receipt`, `hiram fdm verify --wait`) byte-identical parity PASS",
+        "elapsed_ms": 122.22
+      },
+      {
+        "id": "client_mcp",
+        "group": "client",
+        "status": "PASS",
+        "evidence": "Live MCP stdio PASS (12 tools advertised; exact receiptSha256 match)",
+        "elapsed_ms": 22.38
+      },
+      {
+        "id": "clients_4_sdks_and_zero_drift_codegen",
+        "group": "client",
+        "status": "PASS",
+        "evidence": "0-drift codegen + all 4 SDKs (Rust, Python, Go, TS) live replay + tamper + SSE PASS; 1-byte drift control caught",
+        "elapsed_ms": 5041.66
+      },
+      {
+        "id": "client_c99_cpp17_abi_and_sigsegv",
+        "group": "client",
+        "status": "PASS",
+        "evidence": "Live C99 (static+shared) & C++17 ABI PASS against real workers w/ child SIGSEGV survival + `hiram-abi` link-map/WIT parity PASS",
+        "elapsed_ms": 8439.97
+      },
+      {
+        "id": "negative_409_key_conflict_and_403_cross_principal",
+        "group": "negative_control",
+        "status": "PASS",
+        "evidence": "Live 409 key_conflict (surface-area vs volume) & 403 cross-principal denial (5 endpoints + principal key isolation) PASS",
+        "elapsed_ms": 178.34
+      },
+      {
+        "id": "negative_sticky_409_integrity_hold",
+        "group": "negative_control",
+        "status": "PASS",
+        "evidence": "Live sticky 409 integrity_hold PASS across lookup/retry/cancel/receipt/ack; real worker stayed unknown_key",
+        "elapsed_ms": 302.39
+      },
+      {
+        "id": "negative_dropped_reply_recovery",
+        "group": "negative_control",
+        "status": "PASS",
+        "evidence": "Live dropped-reply recovery PASS: worker committed jobId=cc4119fd-410e-45f3-8c49-3216eceb2dc2, proxy dropped submit reply (HTTP 502), retry recovered identical jobId + receipt + 3 role digests",
+        "elapsed_ms": 200.1
+      },
+      {
+        "id": "host_linux_x86_64",
+        "group": "host_platform",
+        "status": "OPEN",
+        "evidence": "Unprovisioned on current host (Darwin arm64); requires Linux x86_64 CI runner",
+        "elapsed_ms": 0.0
+      },
+      {
+        "id": "host_linux_arm64",
+        "group": "host_platform",
+        "status": "OPEN",
+        "evidence": "Unprovisioned on current host (Darwin arm64); requires Linux arm64 CI runner",
+        "elapsed_ms": 0.0
+      },
+      {
+        "id": "host_windows_x86_64",
+        "group": "host_platform",
+        "status": "OPEN",
+        "evidence": "Unprovisioned on current host (Darwin arm64); requires Windows Job-Object/AppContainer host",
+        "elapsed_ms": 0.0
+      },
+      {
+        "id": "client_wasmtime_wit_runtime_host",
+        "group": "client",
+        "status": "OPEN",
+        "evidence": "External `wasmtime` CLI binary not installed on PATH",
+        "elapsed_ms": 0.0
+      },
+      {
+        "id": "profile_orca_live_slicer_slice_v1",
+        "group": "transport",
+        "status": "OPEN",
+        "evidence": "External OrcaSlicer engine not provisioned in fresh HIRAM_HOME (hiram orca doctor did not report ready)",
+        "elapsed_ms": 0.0
+      }
+    ]
+  },
+  "qualification": {
+    "mode": "full",
+    "summary": {
+      "failed": 0,
+      "passed": 181,
+      "skipped": 0,
+      "totalCases": 181,
+      "unknown": 0,
+      "verdict": "pass"
+    },
+    "gates": {
+      "D2": "blocked_no_identity",
+      "G3": "partial_local_drill",
+      "G8": "open_cross_os_pending"
+    }
+  },
+  "evaluation": {
+    "concurrency": 12,
+    "totals": {
+      "rollouts": 1000,
+      "elapsed_s": 11.512,
+      "throughput_rollouts_per_s": 86.87,
+      "job_failures": 0,
+      "witness_checked": 500,
+      "witness_verified": 500,
+      "witness_accuracy": 1.0,
+      "latency_ms": {
+        "min": 17.395,
+        "p50": 43.83,
+        "p95": 106.801,
+        "p99": 160.886,
+        "max": 271.811,
+        "mean": 53.675
+      }
+    },
+    "unknownCreditedAsDetection": false,
+    "families": {
+      "finish_contact": {
+        "count": 167,
+        "exactVerdictMatches": 167
+      },
+      "gouge_violation": {
+        "count": 167,
+        "exactVerdictMatches": 167
+      },
+      "tight_arc_travel": {
+        "count": 167,
+        "exactVerdictMatches": 167
+      },
+      "unmodeled_unknown": {
+        "count": 167,
+        "exactVerdictMatches": 167
+      },
+      "fdm_clean": {
+        "count": 166,
+        "exactVerdictMatches": 166
+      },
+      "fdm_defect": {
+        "count": 166,
+        "exactVerdictMatches": 166
+      }
+    }
+  },
+  "separateDebugLiveRestart": [
+    {
+      "outcome": "engine_terminated",
+      "elapsedMs": 3297,
+      "signalName": "SIGKILL",
+      "scratchCleaned": true,
+      "printerProfileId": "bambu-a1-mini-04-pla"
+    },
+    {
+      "outcome": "deadline",
+      "elapsedMs": 300008,
+      "scratchCleaned": true,
+      "printerProfileId": "bambu-a1-mini-04-pla"
+    }
+  ]
+}

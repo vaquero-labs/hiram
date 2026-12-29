@@ -2084,3 +2084,14 @@ fn wave2a_files_plateapi_independence_verify_v2_and_mcp_end_to_end() {
     server.shutdown();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn projected_measurements_round_trip_to_the_worker_value() {
+    // Previously each of these real STEP values changed by one ULP on JSON input.
+    for value in [14644823.305612635_f64, 188312.81311697522, 190.78955017103885] {
+        let report = serde_json::to_vec(&json!({"summary":{"volumeMm3":value}})).unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let projection = serde_json::to_string(&decoded["summary"]["volumeMm3"]).unwrap();
+        assert_eq!(projection.parse::<f64>().unwrap().to_bits(), value.to_bits());
+    }
+}

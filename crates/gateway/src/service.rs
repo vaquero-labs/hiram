@@ -333,27 +333,18 @@ impl GatewayService {
 
         let mut operations = Vec::new();
         for op in CATALOG {
-            let allowed = if op.id == "file.convert" {
-                principal.allows("cam") || principal.allows("cam-v2")
-            } else {
-                principal.allows(op.profile)
-            };
-            if !allowed {
+            let step = matches!(op.id, "file.analyze" | "file.volume" | "file.surface_area" | "file.convert");
+            if !principal.allows(op.profile) && !(step && principal.allows("cam-v2")) {
                 continue;
             }
-            let ready = if op.profile == "gateway" {
-                true
-            } else if op.id == "file.convert" {
-                profiles.get("cam").is_some_and(|p| p.ready)
-                    || profiles.get("cam-v2").is_some_and(|p| p.ready)
-            } else {
-                profiles.get(op.profile).is_some_and(|p| p.ready)
-            };
+            let v2 = step && principal.allows("cam-v2")
+                && (!principal.allows("cam") || (!profiles.get("cam").is_some_and(|p| p.ready)
+                    && profiles.get("cam-v2").is_some_and(|p| p.ready)));
+            let profile = if v2 { "cam-v2" } else { op.profile };
+            let ready = profile == "gateway" || profiles.get(profile).is_some_and(|p| p.ready);
             let format_pairs = if op.id == "file.convert" {
                 let mut pairs = Vec::new();
-                if principal.allows("cam") {
-                    pairs.push(catalog::step_to_glb_pair());
-                }
+                pairs.push(catalog::step_to_glb_pair());
                 if principal.allows("cam-v2") {
                     pairs.push(catalog::step_to_stl_pair());
                 }
@@ -366,13 +357,14 @@ impl GatewayService {
                 method: op.method.to_string(),
                 path: op.path.to_string(),
                 group: op.group.as_str().to_string(),
-                profile: op.profile.to_string(),
-                job_kind: op.job_kind.map(ToOwned::to_owned),
+                profile: profile.to_string(),
+                job_kind: if v2 { Some("analyze.v2".into()) } else { op.job_kind.map(ToOwned::to_owned) },
                 ready,
                 requires_idempotency_key: op.requires_idempotency_key,
                 input_formats: op.input_formats.iter().map(|s| (*s).to_string()).collect(),
                 output_formats: op.output_formats.iter().map(|s| (*s).to_string()).collect(),
-                required_roles: op.required_roles.iter().map(|s| (*s).to_string()).collect(),
+                required_roles: if v2 { ANALYZE_V2.roles } else { op.required_roles }
+                    .iter().map(|s| (*s).to_string()).collect(),
                 units: op.units.map(ToOwned::to_owned),
                 max_input_bytes: op.max_input_bytes,
                 max_output_bytes: op.max_output_bytes,
@@ -704,8 +696,9 @@ impl GatewayService {
                 false,
             ));
         }
-        let target_profile = if is_stl { "cam-v2" } else { "cam" };
-        self.require_profile_access(principal, target_profile)?;
+        if is_stl {
+            self.require_profile_access(principal, "cam-v2")?;
+        }
         let key = Self::require_key(external_key)?;
         labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
 
@@ -747,14 +740,12 @@ impl GatewayService {
             }
             let src_binding = self.authorized_binding(principal, src_key)?;
             let src_root = self.effective_worker_binding(&src_binding)?;
-            if src_root.profile != target_profile {
+            let target_profile = src_root.profile.as_str();
+            if target_profile != "cam-v2" && (is_stl || target_profile != "cam") {
                 return Err(ServiceError::new(
                     400,
                     "bad_request",
-                    format!(
-                        "sourceAnalysisKey belongs to profile `{}` (expected `{target_profile}`)",
-                        src_root.profile
-                    ),
+                    format!("sourceAnalysisKey profile `{target_profile}` cannot provide {target_format}"),
                     false,
                 ));
             }
@@ -769,8 +760,7 @@ impl GatewayService {
                     false,
                 ));
             }
-            if is_stl
-                && let Some(pins) = &client_pins_v2
+            if let Some(pins) = &client_pins_v2
                 && serde_json::to_value(pins).unwrap() != src_root.parsed_pins()
             {
                 return Err(ServiceError::new(
@@ -846,13 +836,14 @@ impl GatewayService {
                 false,
             ));
         };
-        if is_stl {
-            let options = json!({
-                "sourceFormat": "step",
-                "targetFormat": "stl",
-                "policy": policy,
-                "stlChordMm": chord
+        if is_stl || client_pins_v2.is_some() {
+            if client_pins.is_some() {
+                return Err(ServiceError::new(400, "bad_request", "use only pinsV2 for v2 analysis", false));
+            }
+            let mut options = json!({
+                "sourceFormat": "step", "targetFormat": target_format, "policy": policy
             });
+            if is_stl { options["stlChordMm"] = json!(chord); }
             let v2_policy = AnalyzeV2Policy {
                 schema_version: 1,
                 kind: "analyze-v2-policy.v1".to_string(),
@@ -1068,7 +1059,9 @@ impl GatewayService {
         client_pins: Option<AnalysisPins>,
         labels: Labels,
     ) -> Result<SubmitResult, ServiceError> {
-        self.require_profile_access(principal, "cam")?;
+        if !principal.allows("cam-v2") || client_pins.is_some() {
+            self.require_profile_access(principal, "cam")?;
+        }
         let key = Self::require_key(external_key)?;
         labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
         if step_bytes.is_empty() || step_bytes.len() > CAM_MAX_INPUT {
@@ -1086,6 +1079,39 @@ impl GatewayService {
         }
 
         let step_sha = sha256_hex(&step_bytes);
+        // Bind once, before submitting any bytes. A retry must never migrate to
+        // a different journal merely because a worker was upgraded or is offline.
+        let existing = self.store.find_owned(&principal.name, key)?;
+        let legacy = if existing.is_none() && principal.allows("cam") {
+            Some(self.active_endpoint("cam").and_then(|ep| {
+                self.transport.capabilities(&ep, ANALYZE)
+                    .map(|caps| (ep, caps)).map_err(ServiceError::from)
+            }))
+        } else { None };
+        let use_v2 = match &existing {
+            Some(binding) => binding.profile == "cam-v2" && client_pins.is_none(),
+            None if client_pins.is_some() || !principal.allows("cam-v2") => false,
+            None => match &legacy {
+                None => true,
+                Some(Err(e)) => e.status == 503 && self.active_endpoint("cam-v2").is_ok(),
+                Some(Ok((_, caps))) => caps["approvedSteps"].as_array()
+                    .is_some_and(|ids| !ids.iter().any(|id| id == &step_sha)),
+            },
+        };
+        if use_v2 {
+            let policy = AnalyzeV2Policy {
+                schema_version: 1,
+                kind: "analyze-v2-policy.v1".into(),
+                stl_chord_mm: 0.005,
+                require_closed_solid: true,
+                coincident_policy: "occurrence_sum".into(),
+                density: None,
+            };
+            return self.submit_analyze_v2_backed(
+                principal, external_key, operation, options, step_bytes, policy, None, labels,
+            ).and_then(Self::map_sync_domain_failure);
+        }
+        self.require_profile_access(principal, "cam")?;
         let descriptors = vec![SourceDescriptor {
             kind: "step".into(),
             sha256: step_sha.clone(),
@@ -1107,15 +1133,16 @@ impl GatewayService {
 
         // Fast-path existing binding BEFORE probing active endpoint so retries survive
         // worker upgrades, rotations, or active profile outages!
-        if let Some(existing) = self.store.find_owned(&principal.name, key)? {
+        if let Some(existing) = existing {
             return self.reconcile_existing(
                 &existing, operation, &norm_opts, &src_descs, &fp, uploads, &labels,
             );
         }
 
         // Fresh reservation: fetch current active worker authority & enrolled pins.
-        let endpoint = self.active_endpoint("cam")?;
-        let caps = self.transport.capabilities(&endpoint, ANALYZE)?;
+        let (endpoint, caps) = legacy.ok_or_else(|| {
+            ServiceError::new(503, "profile_unavailable", "CAM worker unavailable", true)
+        })??;
         let authority = caps["authority"]
             .as_str()
             .filter(|a| identifier(a))
@@ -2717,6 +2744,36 @@ impl GatewayService {
         Ok((desc.clone(), val))
     }
 
+    // V2 carries solid metrics in the authenticated report. Keep the public
+    // projection stable and point its digest at the actual receipt role.
+    fn step_metrics(
+        &self, target: &Binding, receipt_sha: &str, artifacts: &[Artifact],
+    ) -> Result<(Artifact, Value), ServiceError> {
+        if target.profile != "cam-v2" {
+            return self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics");
+        }
+        let (desc, report) = self.fetch_verified_role_json(target, receipt_sha, artifacts, "report")?;
+        let summary = &report["summary"];
+        let bounds = summary["boundsMm"].as_array().ok_or_else(invalid_output)?;
+        if bounds.len() != 6 || !bounds.iter().all(Value::is_number)
+            || report["massProperties"]["solidClosed"] != true
+            || report["massProperties"]["openShellCount"] != 0
+            || !report["sourceUnit"].is_string()
+            || !summary["volumeMm3"].as_f64().is_some_and(|n| n > 0.0)
+            || !summary["areaMm2"].as_f64().is_some_and(|n| n > 0.0)
+            || ![&summary["occurrenceCount"], &summary["faceCount"], &report["stl"]["triangles"]]
+                .iter().all(|n| n.as_u64().is_some_and(|n| n > 0))
+        {
+            return Err(invalid_output());
+        }
+        Ok((desc, json!({
+            "sourceUnit": report["sourceUnit"], "units": "mm", "stepSha256": report["stepSha256"],
+            "volumeMm3": summary["volumeMm3"], "areaMm2": summary["areaMm2"],
+            "boundsMm": bounds, "solidOccurrences": summary["occurrenceCount"],
+            "faces": summary["faceCount"], "triangles": report["stl"]["triangles"]
+        })))
+    }
+
     fn build_projection(
         &self,
         binding: &Binding,
@@ -2727,7 +2784,7 @@ impl GatewayService {
         match binding.operation.as_str() {
             "file.volume" => {
                 let (desc, metrics) =
-                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
+                    self.step_metrics(target, receipt_sha, artifacts)?;
                 let proj = VolumeProjection {
                     kind: "volume".into(),
                     volume_mm3: metrics["volumeMm3"].as_f64().ok_or_else(invalid_output)?,
@@ -2759,7 +2816,7 @@ impl GatewayService {
             }
             "file.surface_area" => {
                 let (desc, metrics) =
-                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
+                    self.step_metrics(target, receipt_sha, artifacts)?;
                 let proj = SurfaceAreaProjection {
                     kind: "surface_area".into(),
                     area_mm2: metrics["areaMm2"].as_f64().ok_or_else(invalid_output)?,
@@ -2980,7 +3037,7 @@ impl GatewayService {
             }
             "file.analyze" => {
                 let (desc, metrics) =
-                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "metrics")?;
+                    self.step_metrics(target, receipt_sha, artifacts)?;
                 Ok(json!({
                     "kind": "analyze",
                     "metricsRoleSha256": desc.sha256,

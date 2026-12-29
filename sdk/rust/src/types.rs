@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const API_VERSION: &str = "0.0.3-beta";
-pub const OPENAPI_31_SHA256: &str = "884671682d67962d18b99b6e523dd07f0cf21ace935fcc9e16c5fcd14c4308a5";
-pub const OPENAPI_32_SHA256: &str = "4ce10bcdce4dea7a980f007b38823aa2f8e48cde52eb8eb8c9725b1f153c3a10";
-pub const CATALOG_SHA256: &str = "46f168d7b4400c8ac02831a414820ea11531e5cf11eb97b0f14900b69494e05c";
+pub const OPENAPI_31_SHA256: &str = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e";
+pub const OPENAPI_32_SHA256: &str = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba";
+pub const CATALOG_SHA256: &str = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogOp {

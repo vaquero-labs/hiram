@@ -340,3 +340,71 @@ fn cli_api_file_convert_client_out_and_mcp_stdio() {
     server.shutdown();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[cfg(feature = "native-occt")]
+#[test]
+fn own_step_no_credentials_replay_conversions_and_refusals() {
+    let dir = temp_dir("own-step");
+    let source = dir.join("user part.step");
+    let mut bytes = fs::read(repo_root().join("workers/cam/tests/fixtures/box.step")).unwrap();
+    bytes.extend_from_slice(b"\n");
+    fs::write(&source, &bytes).unwrap();
+    let input = source.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hiram"));
+        cmd.env("HIRAM_HOME", &dir);
+        for name in [
+            "HIRAM_API_URL",
+            "HIRAM_API_TOKEN",
+            "HIRAM_API_PRINCIPALS",
+            "HIRAM_CAM_V2_WORKER_SHA256",
+            "HIRAM_CAM_V2_BREP_PACK_SHA256",
+            "HIRAM_CAM_V2_OCCT_FP_SHA256",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd.arg("file").args(args).output().unwrap()
+    };
+    let ok = |args: &[&str]| -> Value {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let a = ok(&["analyze", input]);
+    assert_eq!(a["profile"], "cam-v2");
+    assert_eq!(a["projection"]["metrics"]["stepSha256"], sha256_hex(&bytes));
+    let key = a["key"].as_str().unwrap();
+    let b = ok(&["analyze", input, "--key", key]);
+    assert_eq!(a["receiptSha256"], b["receiptSha256"]);
+    assert_eq!(ok(&["lookup", "--key", key])["jobId"], a["jobId"]);
+    assert!(!run(&["volume", input, "--key", key]).status.success());
+    let vol = ok(&["volume", input]);
+    assert!((vol["projection"]["volumeMm3"].as_f64().unwrap() - 144000.).abs() < 1e-6);
+    let area = ok(&["surface-area", input]);
+    assert!((area["projection"]["areaMm2"].as_f64().unwrap() - 22480.).abs() < 1e-6);
+    for fmt in ["glb", "stl"] {
+        let result = ok(&["convert", input, "--to", fmt]);
+        let path = source.with_extension(fmt);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(result["sha256"], sha256_hex(&data));
+        assert!(!run(&["convert", input, "--to", fmt]).status.success());
+        assert_eq!(data, fs::read(path).unwrap());
+    }
+    let reuse = ok(&[
+        "convert",
+        "--from-analysis",
+        key,
+        "--to",
+        "glb",
+        "--out",
+        dir.join("copy.glb").to_str().unwrap(),
+    ]);
+    assert_eq!(reuse["operation"]["receiptSha256"], a["receiptSha256"]);
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    fs::write(&source, &bytes[..128]).unwrap();
+    assert!(!run(&["volume", input]).status.success());
+    let big = fs::File::create(&source).unwrap();
+    big.set_len((64 << 20) + 1).unwrap();
+    assert!(!run(&["volume", input]).status.success());
+    fs::remove_dir_all(&dir).unwrap();
+}

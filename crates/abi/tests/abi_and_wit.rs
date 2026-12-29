@@ -177,7 +177,7 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
     // Verify C99 header `sdk/c/hiram.h` exposes matching C ABI v1.1 symbols for all core operations
     let header = fs::read_to_string(root.join("sdk/c/hiram.h")).unwrap();
     assert!(header.contains("SPDX-License-Identifier: AGPL-3.0-only"));
-    assert!(header.contains("#define HIRAM_ABI_VERSION_MINOR 1u"));
+    assert!(header.contains("#define HIRAM_ABI_VERSION_MINOR 2u"));
     for sym in [
         "hiram_abi_version_major",
         "hiram_abi_version_minor",
@@ -189,6 +189,12 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         "hiram_client_release",
         "hiram_capabilities",
         "hiram_submit_file_analyze",
+        "hiram_submit_file_analyze_path",
+        "hiram_submit_file_volume_path",
+        "hiram_submit_file_surface_area_path",
+        "hiram_submit_file_mass_path",
+        "hiram_submit_file_center_of_mass_path",
+        "hiram_submit_file_convert_path",
         "hiram_submit_file_volume",
         "hiram_submit_file_surface_area",
         "hiram_submit_file_mass",
@@ -273,6 +279,12 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
         "hiram_client_new_http",
         "hiram_client_new_uds",
         "hiram_client_release",
+        "hiram_submit_file_analyze_path",
+        "hiram_submit_file_volume_path",
+        "hiram_submit_file_surface_area_path",
+        "hiram_submit_file_mass_path",
+        "hiram_submit_file_center_of_mass_path",
+        "hiram_submit_file_convert_path",
         "hiram_submit_file_volume",
         "hiram_submit_file_mass",
         "hiram_submit_file_center_of_mass",
