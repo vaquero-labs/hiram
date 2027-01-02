@@ -21,6 +21,7 @@ extern crate alloc;
 pub mod budget;
 pub mod canonical;
 pub mod fdm;
+pub mod fdm_physics;
 pub mod math;
 pub mod nc;
 
@@ -30,6 +31,17 @@ pub use fdm::{
     FdmBuildVolume, FdmCheckId, FdmDialect, FdmFinding, FdmKeepOutBore, FdmPolicy, FdmReferenceField,
     FdmSummary, FdmVerifyReport, allocate_chord_cells, consume_retraction, field_deviations,
     verify_fdm_bounded, verify_fdm_bounded_fail_closed,
+};
+pub use fdm_physics::{
+    DepositInterval, FdmPhysicsOptions, FdmPhysicsReport, FirmwareType, KinematicResult,
+    MAX_KINEMATIC_CHAIN_SEGS, MAX_OCCUPANCY_GRID_DIM, MachineExclusionZone, MachineProfile,
+    MaterialProfile, MotionSegment, PhysicsFinding, PrintheadEnvelope, Role, SQRT2_MINUS_1,
+    Severity, StabilityResult, ThermalCollisionResult, audit_gcode_modal_and_dialect,
+    bead_thermal_tau_s, build_shroud_kernel, check_exclusion_zones, check_stability,
+    convex_hull_2d, disk_offsets, equilibrium_temp_c, material_min_weld_time_s, scurve_ramp,
+    segment_intersects_polygon, segment_scurve_profile, segment_trapezoid_profile,
+    simulate_kinematics, stadium_area_mm2, stamp_z_interval, verify_fdm_physics,
+    verify_thermal_and_collision,
 };
 pub use math::{
     CANONICAL_QNAN_F32_BITS, CANONICAL_QNAN_F64_BITS, canonicalize_nan_f32, canonicalize_nan_f64,
