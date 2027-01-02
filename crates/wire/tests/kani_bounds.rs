@@ -22,17 +22,18 @@ use hiram_wire::bounds::{
     MAX_INPUT_DESCRIPTORS, MAX_ROLES, verify_bounded_artifacts, verify_bounded_inputs,
 };
 use hiram_wire::{
-    ANALYZE, ANALYZE_V2, Artifact, CAM, SLICE, VERIFY, VERIFY_FDM, VERIFY_V2, Wire,
+    ANALYZE, ANALYZE_V2, Artifact, CAM, SLICE, VERIFY, VERIFY_FDM, VERIFY_FDM_V2, VERIFY_V2, Wire,
     checked_aggregate_bytes, digest, identifier,
 };
 
-const ALL_PROFILES: [(&str, Wire); 7] = [
+const ALL_PROFILES: [(&str, Wire); 8] = [
     ("slice.v1", SLICE),
     ("analyze.v1", ANALYZE),
     ("analyze.v2", ANALYZE_V2),
     ("verify.v1", VERIFY),
     ("verify.v2", VERIFY_V2),
     ("verify-fdm.v1", VERIFY_FDM),
+    ("verify-fdm.v2", VERIFY_FDM_V2),
     ("cam.v1", CAM),
 ];
 

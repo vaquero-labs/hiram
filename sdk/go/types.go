@@ -6,9 +6,9 @@ import "encoding/json"
 
 const (
 	APIVersion      = "0.0.3-beta"
-	OpenAPI31SHA256 = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e"
-	OpenAPI32SHA256 = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba"
-	CatalogSHA256   = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3"
+	OpenAPI31SHA256 = "4d3bb43d047b8d85594a026088ecc2bb6851eade46d66f24f6a897a6cd4bfe6c"
+	OpenAPI32SHA256 = "bfd9a28e9c22a2f62d7b172c238a487980a78a3ae46a0ec5550950e905a2ad7e"
+	CatalogSHA256   = "9173d6b372b5726c742ab9c2364fa9ab3932509141d6df23738571116dd9fe00"
 )
 
 type CatalogOp struct {
@@ -30,6 +30,7 @@ var CatalogOperations = []CatalogOp{
 	{ID: "cam.verify.v2", Method: "POST", Path: "/v2/cam/verify", SSEOnly: false},
 	{ID: "fdm.slice", Method: "POST", Path: "/v1/fdm/slice", SSEOnly: false},
 	{ID: "fdm.verify", Method: "POST", Path: "/v1/fdm/verify", SSEOnly: false},
+	{ID: "fdm.verify.v2", Method: "POST", Path: "/v2/fdm/verify", SSEOnly: false},
 	{ID: "operations.lookup", Method: "GET", Path: "/v1/async/operations/{key}", SSEOnly: false},
 	{ID: "operations.cancel", Method: "POST", Path: "/v1/async/operations/{key}/cancel", SSEOnly: false},
 	{ID: "operations.receipt", Method: "GET", Path: "/v1/async/operations/{key}/receipt", SSEOnly: false},

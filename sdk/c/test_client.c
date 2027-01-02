@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
     /* 1. Version checks & invalid-handle safety */
     if (hiram_abi_version_major() != HIRAM_ABI_VERSION_MAJOR) die("major version mismatch", 0);
     if (hiram_abi_version_minor() != HIRAM_ABI_VERSION_MINOR) die("minor version mismatch", 0);
-    if (strcmp(hiram_abi_version_string(), "1.2.0") != 0) die("version string mismatch", 0);
+    if (strcmp(hiram_abi_version_string(), "1.3.0") != 0) die("version string mismatch", 0);
 
     hiram_error_t err = {0};
     hiram_buffer_t buf = {0};

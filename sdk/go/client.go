@@ -228,6 +228,23 @@ func (c *Client) FdmVerify(key string, gcode, pkg []byte, policy map[string]any)
 	return c.postOp("/v1/fdm/verify", key, payload)
 }
 
+func (c *Client) FdmVerifyV2(key string, gcode, pkg, bgcode []byte, options map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	for k, v := range options {
+		payload[k] = v
+	}
+	if len(gcode) > 0 {
+		payload["gcodeBase64"] = base64.StdEncoding.EncodeToString(gcode)
+	}
+	if len(pkg) > 0 {
+		payload["packageBase64"] = base64.StdEncoding.EncodeToString(pkg)
+	}
+	if len(bgcode) > 0 {
+		payload["bgcodeBase64"] = base64.StdEncoding.EncodeToString(bgcode)
+	}
+	return c.postOp("/v2/fdm/verify", key, payload)
+}
+
 func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {
 	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key, nil, nil)
 	if err != nil {

@@ -400,6 +400,68 @@ impl GatewayClient {
         self.submit_json("/v1/fdm/verify", key, &payload)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn fdm_verify_v2(
+        &self,
+        key: &str,
+        gcode_bytes: Option<&[u8]>,
+        package_bytes: Option<&[u8]>,
+        bgcode_bytes: Option<&[u8]>,
+        cad_spec: Option<&Value>,
+        reference_bytes: Option<&[u8]>,
+        policy: Option<&Value>,
+        dialect: Option<&str>,
+        machine_profile: Option<&str>,
+        strict_flow: Option<bool>,
+        treat_thermal_warnings_as_fail: Option<bool>,
+        slice_receipt_sha256: Option<&str>,
+        expected_gcode_sha256: Option<&str>,
+        expected_effective_settings_sha256: Option<&str>,
+    ) -> Result<AsyncOperationResponse, String> {
+        let mut obj = json!({});
+        if let Some(g) = gcode_bytes {
+            obj["gcodeBase64"] = json!(base64_encode(g));
+        }
+        if let Some(p) = package_bytes {
+            obj["packageBase64"] = json!(base64_encode(p));
+        }
+        if let Some(b) = bgcode_bytes {
+            obj["bgcodeBase64"] = json!(base64_encode(b));
+        }
+        if let Some(cs) = cad_spec {
+            obj["cadSpec"] = cs.clone();
+        }
+        if let Some(r) = reference_bytes {
+            obj["referenceBase64"] = json!(base64_encode(r));
+        }
+        if let Some(pol) = policy {
+            obj["policy"] = pol.clone();
+        }
+        if let Some(d) = dialect {
+            obj["dialect"] = json!(d);
+        }
+        if let Some(mp) = machine_profile {
+            obj["machineProfile"] = json!(mp);
+        }
+        if let Some(sf) = strict_flow {
+            obj["strictFlow"] = json!(sf);
+        }
+        if let Some(tw) = treat_thermal_warnings_as_fail {
+            obj["treatThermalWarningsAsFail"] = json!(tw);
+        }
+        if let Some(s) = slice_receipt_sha256 {
+            obj["sliceReceiptSha256"] = json!(s);
+        }
+        if let Some(s) = expected_gcode_sha256 {
+            obj["expectedGcodeSha256"] = json!(s);
+        }
+        if let Some(s) = expected_effective_settings_sha256 {
+            obj["expectedEffectiveSettingsSha256"] = json!(s);
+        }
+        let payload = serde_json::to_vec(&obj).unwrap();
+        self.submit_json("/v2/fdm/verify", key, &payload)
+    }
+
     fn submit_json(
         &self,
         path: &str,

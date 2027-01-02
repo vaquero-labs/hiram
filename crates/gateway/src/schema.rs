@@ -171,6 +171,21 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "VerifyFdmV2Pins".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workerSha256", "interpreterSha256", "rulesSha256", "kernelAbiSha256"],
+            "properties": {
+                "workerSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "interpreterSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "rulesSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "kernelAbiSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
         "SlicePins".into(),
         json!({
             "type": "object",
@@ -603,6 +618,42 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
     );
 
     schemas.insert(
+        "FdmVerifyV2Request".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "gcodeBase64": { "type": "string", "contentEncoding": "base64" },
+                "packageBase64": { "type": "string", "contentEncoding": "base64" },
+                "bgcodeBase64": { "type": "string", "contentEncoding": "base64" },
+                "cadSpec": { "type": "object" },
+                "referenceBase64": { "type": "string", "contentEncoding": "base64" },
+                "policy": { "type": "object" },
+                "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                "machineProfile": {
+                    "type": "string",
+                    "enum": ["bambu_a1_mini", "bambu_p1s", "voron_24_klipper", "prusa_mk4", "elegoo_cc2_cosmos"]
+                },
+                "strictFlow": { "type": "boolean" },
+                "treatThermalWarningsAsFail": { "type": "boolean" },
+                "sliceReceiptSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "expectedGcodeSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "expectedEffectiveSettingsSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "pins": { "$ref": "#/components/schemas/VerifyFdmV2Pins" },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/components/schemas/Identifier" }
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
         "AckOperationRequest".into(),
         json!({
             "type": "object",
@@ -857,6 +908,59 @@ pub fn component_schemas(include_sse: bool) -> BTreeMap<String, Value> {
                 "authorizesProduction": { "type": "boolean", "const": false },
                 "findingsRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "reportRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "FdmVerifyV2Projection".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "kind",
+                "verdict",
+                "dialect",
+                "kernelAbi",
+                "inputKind",
+                "inputSha256",
+                "gcodeSha256",
+                "verificationContentSha256",
+                "checks",
+                "witnessesCount",
+                "warningsCount",
+                "exclusionZoneViolations",
+                "measuredTemperatureKnown",
+                "physicalDepositionKnown",
+                "authorizesProduction",
+                "findingsRoleSha256",
+                "canonicalRoleSha256",
+                "telemetryRoleSha256",
+                "receiptSha256"
+            ],
+            "properties": {
+                "kind": { "type": "string", "const": "fdm_verify_v2" },
+                "verdict": { "type": "string", "enum": ["pass", "fail", "unknown"] },
+                "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                "kernelAbi": { "type": "string" },
+                "inputKind": { "type": "string", "enum": ["gcode", "package", "bgcode"] },
+                "inputSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "gcodeSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "verificationContentSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "checks": { "type": "object" },
+                "witnessesCount": { "type": "integer", "minimum": 0 },
+                "warningsCount": { "type": "integer", "minimum": 0 },
+                "kinematicsSummary": { "type": "object" },
+                "thermalSummary": { "type": "object" },
+                "stabilitySummary": { "type": "object" },
+                "exclusionZoneViolations": { "type": "integer", "minimum": 0 },
+                "measuredTemperatureKnown": { "type": "boolean", "const": false },
+                "physicalDepositionKnown": { "type": "boolean", "const": false },
+                "authorizesProduction": { "type": "boolean", "const": false },
+                "findingsRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "canonicalRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+                "telemetryRoleSha256": { "$ref": "#/components/schemas/Sha256Hex" },
                 "receiptSha256": { "$ref": "#/components/schemas/Sha256Hex" }
             }
         }),

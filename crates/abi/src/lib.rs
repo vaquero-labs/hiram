@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const HIRAM_ABI_VERSION_MAJOR: u32 = 1;
-pub const HIRAM_ABI_VERSION_MINOR: u32 = 2;
-const ABI_VERSION_CSTR: &[u8] = b"1.2.0\0";
+pub const HIRAM_ABI_VERSION_MINOR: u32 = 3;
+const ABI_VERSION_CSTR: &[u8] = b"1.3.0\0";
 
 /// Opaque client handle type exposed in `hiram.h`.
 #[repr(C)]
@@ -683,6 +683,40 @@ pub unsafe extern "C" fn hiram_submit_fdm_verify(
     }
 }
 
+/// C ABI v1.3: submit independent FDM verify-fdm.v2 (`POST /v2/fdm/verify`).
+/// `input_kind` must be `"gcode"`, `"package"`, or `"bgcode"`; `options_json` may be NULL/0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hiram_submit_fdm_verify_v2(
+    client: *mut hiram_client_t,
+    key: *const c_char,
+    key_len: usize,
+    input_kind: *const c_char,
+    input_kind_len: usize,
+    input_data: *const u8,
+    input_len: usize,
+    options_json: *const c_char,
+    options_json_len: usize,
+    out_json: *mut hiram_buffer_t,
+    out_err: *mut hiram_error_t,
+) -> i32 {
+    unsafe {
+        ffi_guard(out_err, || {
+            require_out_buf(out_json)?;
+            let c = lookup_handle(client)?;
+            let k = read_utf8(key, key_len, "key")?;
+            let kind = read_utf8(input_kind, input_kind_len, "input_kind")?;
+            let data = read_bytes(input_data, input_len, "input_data")?;
+            let opts = if options_json_len > 0 {
+                Some(read_utf8(options_json, options_json_len, "options_json")?)
+            } else {
+                None
+            };
+            let bytes = c.fdm_verify_v2(k, kind, data, opts)?;
+            write_buffer(out_json, bytes)
+        })
+    }
+}
+
 /// C ABI v1.1: submit CAM verify.v2 (`POST /v2/cam/verify`).
 /// `options_json` is an optional JSON object containing dialect/controllerPolicy/modelReference/meshBase64.
 #[unsafe(no_mangle)]
@@ -832,7 +866,7 @@ mod tests {
     #[test]
     fn handle_registry_rejects_null_bogus_and_double_release() {
         assert_eq!(hiram_abi_version_major(), 1);
-        assert_eq!(hiram_abi_version_minor(), 2);
+        assert_eq!(hiram_abi_version_minor(), 3);
         assert_eq!(hiram_client_release(ptr::null_mut()), StatusCode::InvalidHandle as i32);
         let bogus = 0xdead_beefusize as *mut hiram_client_t;
         assert_eq!(hiram_client_release(bogus), StatusCode::InvalidHandle as i32);

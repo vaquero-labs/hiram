@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
- * Hiram Native Client C99 ABI (version 1.2)
+ * Hiram Native Client C99 ABI (version 1.3)
  *
  * Process-isolated client library (`libhiram_client.a` / `libhiram_client.dylib` / `libhiram_client.so`).
  * No CAD, B-Rep, slicer, or SQLite engine is linked into the calling process.
@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define HIRAM_ABI_VERSION_MAJOR 1u
-#define HIRAM_ABI_VERSION_MINOR 2u
+#define HIRAM_ABI_VERSION_MINOR 3u
 
 typedef int32_t hiram_status_t;
 
@@ -246,6 +246,22 @@ hiram_status_t hiram_submit_fdm_verify(
     size_t input_len,
     const char *policy_json,
     size_t policy_json_len,
+    hiram_buffer_t *out_json,
+    hiram_error_t *out_err
+);
+
+/* ABI v1.3: independent FDM verify-fdm.v2 (`POST /v2/fdm/verify`).
+ * `input_kind` must be `"gcode"`, `"package"`, or `"bgcode"`; `options_json` may be NULL/0. */
+hiram_status_t hiram_submit_fdm_verify_v2(
+    hiram_client_t *client,
+    const char *key,
+    size_t key_len,
+    const char *input_kind,
+    size_t input_kind_len,
+    const uint8_t *input_data,
+    size_t input_len,
+    const char *options_json,
+    size_t options_json_len,
     hiram_buffer_t *out_json,
     hiram_error_t *out_err
 );

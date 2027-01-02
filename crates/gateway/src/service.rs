@@ -11,12 +11,13 @@ use hiram_wire::{
     ANALYZE, ANALYZE_V2, AdvertisedOperation, AnalysisPins, AnalysisV2Pins, AnalyzeV2Policy,
     AnyManifest, ApiErrorDetail, ApiErrorResponse, Artifact, AsyncOperationResponse,
     CAM_MAX_INPUT, CATALOG, CamManifest, CamVerifyV2Projection, CapabilitiesResponse,
-    CenterOfMassProjection, ConvertProjection, DensitySpecDto, FdmVerifyProjection, Labels,
-    MassProjection, OccurrenceMassDto, OperationLinks, ProfileCapability, SLICE, SLICE_MAX_INPUT,
-    SliceManifest, SlicePins, SourceDescriptor, SurfaceAreaProjection, VERIFY, VERIFY_FDM,
-    VERIFY_FDM_MAX_INPUT, VERIFY_V2, VerifyContext, VerifyFdmManifest, VerifyFdmPins, VerifyPins,
-    VerifyReference, VerifyV2Pins, VerifyV2Policy, VolumeProjection, Wire, catalog, digest,
-    identifier, sha256_hex,
+    CenterOfMassProjection, ConvertProjection, DensitySpecDto, FdmVerifyProjection,
+    FdmVerifyV2Projection, Labels, MassProjection, OccurrenceMassDto, OperationLinks,
+    ProfileCapability, SLICE, SLICE_MAX_INPUT, SliceManifest, SlicePins, SourceDescriptor,
+    SurfaceAreaProjection, VERIFY, VERIFY_FDM, VERIFY_FDM_MAX_INPUT, VERIFY_FDM_V2, VERIFY_V2,
+    VerifyContext, VerifyFdmManifest, VerifyFdmPins, VerifyFdmV2Manifest, VerifyFdmV2Pins,
+    VerifyPins, VerifyReference, VerifyV2Pins, VerifyV2Policy, VolumeProjection, Wire, catalog,
+    digest, identifier, sha256_hex,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,6 +149,7 @@ pub fn wire_for_profile(profile: &str) -> Wire {
         "cam-verify-v2" => VERIFY_V2,
         "orca" => SLICE,
         "orca-verify" => VERIFY_FDM,
+        "orca-verify-v2" => VERIFY_FDM_V2,
         _ => ANALYZE,
     }
 }
@@ -159,6 +161,7 @@ pub const ALL_PROFILES: &[&str] = &[
     "cam-verify-v2",
     "orca",
     "orca-verify",
+    "orca-verify-v2",
 ];
 
 #[derive(Clone, Debug)]
@@ -287,6 +290,7 @@ impl GatewayService {
                 "cam-verify-v2" => vec!["verify.v2".into()],
                 "orca" => vec!["slice.v1".into()],
                 "orca-verify" => vec!["verify-fdm.v1".into()],
+                "orca-verify-v2" => vec!["verify-fdm.v2".into()],
                 _ => vec![],
             };
             let cap = if let Some(endpoint) = cfg.profile_endpoints.get(profile) {
@@ -1993,6 +1997,351 @@ impl GatewayService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn submit_fdm_verify_v2(
+        &self,
+        principal: &PrincipalPolicy,
+        external_key: Option<&str>,
+        gcode_bytes: Option<Vec<u8>>,
+        package_bytes: Option<Vec<u8>>,
+        bgcode_bytes: Option<Vec<u8>>,
+        cad_spec: Option<Value>,
+        reference_bytes: Option<Vec<u8>>,
+        policy_override: Option<Value>,
+        dialect: Option<&str>,
+        machine_profile: Option<&str>,
+        strict_flow: Option<bool>,
+        treat_thermal_warnings_as_fail: Option<bool>,
+        slice_receipt_sha256: Option<&str>,
+        expected_gcode_sha256: Option<&str>,
+        expected_effective_settings_sha256: Option<&str>,
+        client_pins: Option<VerifyFdmV2Pins>,
+        labels: Labels,
+    ) -> Result<SubmitResult, ServiceError> {
+        self.require_profile_access(principal, "orca-verify-v2")?;
+        let key = Self::require_key(external_key)?;
+        labels.check().map_err(|e| ServiceError::new(400, e, "invalid labels", false))?;
+        let primary_count = usize::from(gcode_bytes.is_some())
+            + usize::from(package_bytes.is_some())
+            + usize::from(bgcode_bytes.is_some());
+        if primary_count != 1 {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "specify exactly one of gcodeBase64, packageBase64, or bgcodeBase64",
+                false,
+            ));
+        }
+        if let Some(ref g) = gcode_bytes
+            && (g.is_empty() || std::str::from_utf8(g).is_err())
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "gcode must be non-empty UTF-8",
+                false,
+            ));
+        }
+        if let Some(ref p) = package_bytes
+            && p.is_empty()
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "package payload must be non-empty",
+                false,
+            ));
+        }
+        if let Some(ref b) = bgcode_bytes
+            && b.is_empty()
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "bgcode payload must be non-empty",
+                false,
+            ));
+        }
+        if let Some(ref r) = reference_bytes
+            && (r.is_empty() || std::str::from_utf8(r).is_err())
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "reference gcode must be non-empty UTF-8",
+                false,
+            ));
+        }
+        if let Some(p) = &client_pins
+            && !p.valid()
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_request",
+                "invalid VerifyFdmV2Pins digest",
+                false,
+            ));
+        }
+
+        let mut policy_obj = match policy_override {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    "policy must be a JSON object",
+                    false,
+                ));
+            }
+            None => serde_json::Map::new(),
+        };
+        if let Some(d) = dialect {
+            if !matches!(d, "marlin" | "klipper") {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    format!("unsupported FDM dialect `{d}` (expected `marlin` or `klipper`)"),
+                    false,
+                ));
+            }
+            policy_obj.insert("dialect".into(), json!(d));
+        }
+        if let Some(mp) = machine_profile {
+            if !matches!(
+                mp,
+                "bambu_a1_mini"
+                    | "bambu_p1s"
+                    | "voron_24_klipper"
+                    | "prusa_mk4"
+                    | "elegoo_cc2_cosmos"
+            ) {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_policy",
+                    format!("unsupported machineProfile `{mp}`"),
+                    false,
+                ));
+            }
+            policy_obj.insert("machineProfile".into(), json!(mp));
+        }
+        if let Some(sf) = strict_flow {
+            policy_obj.insert("strictFlow".into(), json!(sf));
+        }
+        if let Some(tw) = treat_thermal_warnings_as_fail {
+            policy_obj.insert("treatThermalWarningsAsFail".into(), json!(tw));
+        }
+        for (field, val) in [
+            ("sliceReceiptSha256", slice_receipt_sha256),
+            ("expectedGcodeSha256", expected_gcode_sha256),
+            ("expectedEffectiveSettingsSha256", expected_effective_settings_sha256),
+        ] {
+            if let Some(h) = val {
+                if !digest(h) {
+                    return Err(ServiceError::new(
+                        400,
+                        "bad_policy",
+                        format!("{field} must be a 64-hex SHA-256 digest"),
+                        false,
+                    ));
+                }
+                policy_obj.insert(field.into(), json!(h));
+            }
+        }
+        if policy_obj.contains_key("sliceReceiptSha256")
+            && !policy_obj.contains_key("expectedGcodeSha256")
+            && !policy_obj.contains_key("expectedEffectiveSettingsSha256")
+        {
+            return Err(ServiceError::new(
+                400,
+                "bad_policy",
+                "sliceReceiptSha256 requires expectedGcodeSha256 or expectedEffectiveSettingsSha256",
+                false,
+            ));
+        }
+
+        let policy_val = Value::Object(policy_obj);
+        let policy_bytes = canonical_json(&policy_val).into_bytes();
+        if policy_bytes.len() > hiram_wire::MAX_HEADER {
+            return Err(ServiceError::new(400, "bad_policy", "policy exceeds 64 KiB limit", false));
+        }
+
+        let cad_spec_bytes = match cad_spec {
+            Some(ref cs) if cs.is_object() => Some(canonical_json(cs).into_bytes()),
+            Some(_) => {
+                return Err(ServiceError::new(
+                    400,
+                    "bad_request",
+                    "cadSpec must be a JSON object",
+                    false,
+                ));
+            }
+            None => None,
+        };
+
+        let mut sizes = vec![policy_bytes.len()];
+        if let Some(g) = &gcode_bytes {
+            sizes.push(g.len());
+        }
+        if let Some(p) = &package_bytes {
+            sizes.push(p.len());
+        }
+        if let Some(b) = &bgcode_bytes {
+            sizes.push(b.len());
+        }
+        if let Some(cs) = &cad_spec_bytes {
+            sizes.push(cs.len());
+        }
+        if let Some(r) = &reference_bytes {
+            sizes.push(r.len());
+        }
+        hiram_wire::checked_aggregate_bytes(&sizes, VERIFY_FDM_MAX_INPUT)
+            .map_err(|e| ServiceError::new(400, e, "verify-fdm.v2 inputs exceed 32 MiB limit", false))?;
+
+        let pol_sha = sha256_hex(&policy_bytes);
+        let mut descriptors = vec![SourceDescriptor {
+            kind: "policy".into(),
+            sha256: pol_sha.clone(),
+            bytes: policy_bytes.len(),
+        }];
+        let mut uploads = vec![("policy", pol_sha.clone(), policy_bytes)];
+        let gcode_desc = gcode_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "gcode".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("gcode", s.clone(), b));
+            (s, n)
+        });
+        let pkg_desc = package_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "package".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("package", s.clone(), b));
+            (s, n)
+        });
+        let bg_desc = bgcode_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "bgcode".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("bgcode", s.clone(), b));
+            (s, n)
+        });
+        let cad_desc = cad_spec_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "cad_spec".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("cad_spec", s.clone(), b));
+            (s, n)
+        });
+        let ref_desc = reference_bytes.map(|b| {
+            let s = sha256_hex(&b);
+            let n = b.len();
+            descriptors.push(SourceDescriptor { kind: "reference".into(), sha256: s.clone(), bytes: n });
+            uploads.push(("reference", s.clone(), b));
+            (s, n)
+        });
+
+        let options = json!({
+            "kind": "verify-fdm.v2",
+            "policySha256": pol_sha
+        });
+        let norm_opts = canonical_json(&options);
+        let src_descs = canonical_json(&serde_json::to_value(&descriptors).unwrap());
+        let client_pins_canon = client_pins
+            .as_ref()
+            .map(|p| canonical_json(&serde_json::to_value(p).unwrap()));
+        let fp = compute_request_fingerprint(
+            "fdm.verify.v2",
+            &norm_opts,
+            &src_descs,
+            client_pins_canon.as_deref(),
+        );
+
+        if let Some(existing) = self.store.find_owned(&principal.name, key)? {
+            let res = self.reconcile_existing(
+                &existing,
+                "fdm.verify.v2",
+                &norm_opts,
+                &src_descs,
+                &fp,
+                uploads,
+                &labels,
+            )?;
+            return Self::map_sync_domain_failure(res);
+        }
+
+        let endpoint = self.active_endpoint("orca-verify-v2")?;
+        let caps = self.transport.capabilities(&endpoint, VERIFY_FDM_V2)?;
+        let authority = caps["authority"]
+            .as_str()
+            .filter(|a| identifier(a))
+            .ok_or_else(|| ServiceError::new(503, "unavailable", "worker missing authority", true))?
+            .to_string();
+        let pins: VerifyFdmV2Pins = if let Some(p) = client_pins {
+            p
+        } else {
+            serde_json::from_value(caps["pins"].clone()).map_err(|_| {
+                ServiceError::new(
+                    503,
+                    "profile_unavailable",
+                    "Orca verify-v2 worker is not ready or has no enrolled pins",
+                    true,
+                )
+            })?
+        };
+        let mut manifest_val = json!({
+            "kind": "verify-fdm.v2",
+            "pins": pins,
+            "policy": { "sha256": pol_sha, "bytes": uploads[0].2.len() }
+        });
+        if let Some((s, n)) = gcode_desc {
+            manifest_val["gcode"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = pkg_desc {
+            manifest_val["package"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = bg_desc {
+            manifest_val["bgcode"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = cad_desc {
+            manifest_val["cadSpec"] = json!({ "sha256": s, "bytes": n });
+        }
+        if let Some((s, n)) = ref_desc {
+            manifest_val["reference"] = json!({ "sha256": s, "bytes": n });
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+        VerifyFdmV2Manifest::parse(&manifest_bytes).map_err(|e| {
+            ServiceError::new(400, e, "invalid generated verify-fdm.v2 manifest", false)
+        })?;
+
+        let reservation = NewReservation {
+            principal: principal.name.clone(),
+            external_key: key.to_string(),
+            operation: "fdm.verify.v2".to_string(),
+            normalized_options: norm_opts,
+            source_descriptors: src_descs,
+            request_fingerprint: fp,
+            profile: "orca-verify-v2".to_string(),
+            authority,
+            worker_endpoint: endpoint,
+            worker_key: derive_worker_key(&principal.name, key),
+            pins_json: canonical_json(&serde_json::to_value(&pins).unwrap()),
+            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_bytes,
+            admission_state: "pending_admission".to_string(),
+            observed: false,
+            last_revision: 0,
+            last_job_id: None,
+            last_receipt_sha256: None,
+            last_snapshot_json: None,
+            reused_from_key: None,
+        };
+        let binding = match self.store.reserve_or_get(&reservation)? {
+            ReserveOutcome::Reserved(b) | ReserveOutcome::Existing(b) => b,
+        };
+        let res = self.dispatch_or_reconcile(&binding, uploads, &labels)?;
+        Self::map_sync_domain_failure(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_existing(
         &self,
         existing: &Binding,
@@ -2739,6 +3088,51 @@ impl GatewayService {
                     return Err(invalid_output());
                 }
             }
+            ("orca-verify-v2", "findings") => {
+                if val["schemaVersion"] != 2
+                    || val["kind"] != "verify-fdm.findings.v2"
+                    || val["pins"] != target.parsed_pins()
+                    || !matches_input("policy", "policySha256")
+                    || !matches!(
+                        val["verdict"].as_str().ok_or_else(invalid_output)?,
+                        "pass" | "fail" | "unknown"
+                    )
+                    || val["authorizesProduction"] != json!(false)
+                    || val["measuredTemperatureKnown"] != json!(false)
+                {
+                    return Err(invalid_output());
+                }
+                let expected_input_kind = if input("gcode").is_some() {
+                    "gcode"
+                } else if input("package").is_some() {
+                    "package"
+                } else {
+                    "bgcode"
+                };
+                if val["inputKind"] != expected_input_kind
+                    || !matches_input(expected_input_kind, "inputSha256")
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("orca-verify-v2", "canonical") => {
+                if val["schemaVersion"] != 2
+                    || val["kind"] != "verify-fdm.canonical.v2"
+                    || !matches!(
+                        val["verdict"].as_str().ok_or_else(invalid_output)?,
+                        "pass" | "fail" | "unknown"
+                    )
+                    || val["authorizesProduction"] != json!(false)
+                    || val["measuredTemperatureKnown"] != json!(false)
+                {
+                    return Err(invalid_output());
+                }
+            }
+            ("orca-verify-v2", "telemetry") => {
+                if val["schemaVersion"] != 2 || val["kind"] != "verify-fdm.telemetry.v2" {
+                    return Err(invalid_output());
+                }
+            }
             _ => return Err(invalid_output()),
         }
         Ok((desc.clone(), val))
@@ -3152,6 +3546,85 @@ impl GatewayService {
                     authorizes_production: false,
                     findings_role_sha256: f_desc.sha256,
                     report_role_sha256: r_desc.sha256,
+                    receipt_sha256: receipt_sha.to_string(),
+                };
+                serde_json::to_value(proj).map_err(|_| invalid_output())
+            }
+            "fdm.verify.v2" => {
+                let (f_desc, findings) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "findings")?;
+                let (c_desc, canonical) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "canonical")?;
+                let (t_desc, telemetry) =
+                    self.fetch_verified_role_json(target, receipt_sha, artifacts, "telemetry")?;
+                let content_sha = findings["verificationContentSha256"]
+                    .as_str()
+                    .ok_or_else(invalid_output)?;
+                if content_sha != c_desc.sha256
+                    || telemetry["verificationContentSha256"].as_str() != Some(content_sha)
+                    || findings["verdict"] != canonical["verdict"]
+                {
+                    return Err(invalid_output());
+                }
+                let witnesses_count = canonical["witnesses"]
+                    .as_array()
+                    .map(Vec::len)
+                    .ok_or_else(invalid_output)?;
+                let warnings_count = canonical
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let proj = FdmVerifyV2Projection {
+                    kind: "fdm_verify_v2".into(),
+                    verdict: canonical["verdict"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    dialect: canonical["dialect"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    kernel_abi: canonical["kernelAbi"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    input_kind: findings["inputKind"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    input_sha256: findings["inputSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    gcode_sha256: canonical["gcodeSha256"]
+                        .as_str()
+                        .ok_or_else(invalid_output)?
+                        .to_string(),
+                    verification_content_sha256: content_sha.to_string(),
+                    checks: canonical["checks"].clone(),
+                    witnesses_count,
+                    warnings_count,
+                    kinematics_summary: canonical
+                        .get("kinematicsSummary")
+                        .filter(|v| !v.is_null())
+                        .cloned(),
+                    thermal_summary: canonical
+                        .get("thermalSummary")
+                        .filter(|v| !v.is_null())
+                        .cloned(),
+                    stability_summary: canonical
+                        .get("stabilitySummary")
+                        .filter(|v| !v.is_null())
+                        .cloned(),
+                    exclusion_zone_violations: canonical["exclusionZoneViolations"]
+                        .as_u64()
+                        .unwrap_or(0) as u32,
+                    measured_temperature_known: false,
+                    physical_deposition_known: false,
+                    authorizes_production: false,
+                    findings_role_sha256: f_desc.sha256,
+                    canonical_role_sha256: c_desc.sha256,
+                    telemetry_role_sha256: t_desc.sha256,
                     receipt_sha256: receipt_sha.to_string(),
                 };
                 serde_json::to_value(proj).map_err(|_| invalid_output())

@@ -237,6 +237,29 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def fdm_verify_v2(
+        self,
+        key: str,
+        gcode_bytes: Optional[bytes] = None,
+        package_bytes: Optional[bytes] = None,
+        bgcode_bytes: Optional[bytes] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = dict(options or {})
+        if gcode_bytes is not None:
+            payload["gcodeBase64"] = base64.b64encode(gcode_bytes).decode("ascii")
+        if package_bytes is not None:
+            payload["packageBase64"] = base64.b64encode(package_bytes).decode("ascii")
+        if bgcode_bytes is not None:
+            payload["bgcodeBase64"] = base64.b64encode(bgcode_bytes).decode("ascii")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v2/fdm/verify",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def lookup_operation(self, key: str) -> Dict[str, Any]:
         _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}")
         return json.loads(raw.decode("utf-8"))

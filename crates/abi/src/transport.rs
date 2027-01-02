@@ -803,6 +803,51 @@ impl ClientBackend {
         self.submit_json_op("/v1/fdm/verify", key, &Value::Object(obj))
     }
 
+    pub fn fdm_verify_v2(
+        &self,
+        key: &str,
+        input_kind: &str,
+        input_data: &[u8],
+        options_json: Option<&str>,
+    ) -> Result<Vec<u8>, AbiError> {
+        let mut obj = match options_json {
+            Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
+                Ok(Value::Object(m)) => m,
+                _ => {
+                    return Err(AbiError::new(
+                        StatusCode::InvalidArg,
+                        0,
+                        false,
+                        "bad_policy",
+                        "options_json must be a JSON object",
+                    ));
+                }
+            },
+            _ => serde_json::Map::new(),
+        };
+        match input_kind {
+            "gcode" => {
+                obj.insert("gcodeBase64".into(), json!(base64_encode(input_data)));
+            }
+            "package" => {
+                obj.insert("packageBase64".into(), json!(base64_encode(input_data)));
+            }
+            "bgcode" => {
+                obj.insert("bgcodeBase64".into(), json!(base64_encode(input_data)));
+            }
+            _ => {
+                return Err(AbiError::new(
+                    StatusCode::InvalidArg,
+                    0,
+                    false,
+                    "bad_request",
+                    "input_kind must be `gcode`, `package`, or `bgcode`",
+                ));
+            }
+        }
+        self.submit_json_op("/v2/fdm/verify", key, &Value::Object(obj))
+    }
+
     pub fn lookup(&self, key: &str) -> Result<Vec<u8>, AbiError> {
         if !identifier(key) {
             return Err(AbiError::new(StatusCode::InvalidArg, 0, false, "bad_request", "invalid key"));

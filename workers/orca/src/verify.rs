@@ -246,6 +246,8 @@ pub struct VerifyPolicy {
     pub allow_conditional_m622: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub require_bgcode_crc32: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_klipper_planner_macros: bool,
 }
 
 impl Default for VerifyPolicy {
@@ -313,6 +315,7 @@ impl VerifyPolicy {
             ams_max_retraction_mm: None,
             allow_conditional_m622: false,
             require_bgcode_crc32: true,
+            allow_klipper_planner_macros: false,
         }
     }
 
@@ -1004,14 +1007,9 @@ pub fn verify_gcode_checked(
     Ok(verify_gcode(gcode, policy, reference))
 }
 
-/// Independently verify a Prusa Binary G-code (`.bgcode` v1) file using our
-/// `#![forbid(unsafe_code)]` pure-Rust decoder, enforcing CRC32 policy and
-/// provenance expectations (`expectedGcodeSha256`) against the decoded G-code text.
-pub fn verify_bgcode(
-    data: &[u8],
-    policy: &VerifyPolicy,
-    reference: Option<&ReferenceField>,
-) -> Result<VerifyReport> {
+/// Decode a `.bgcode` v1 payload using our `#![forbid(unsafe_code)]` pure-Rust
+/// decoder, honoring `policy.require_bgcode_crc32` and `policy.expected_gcode_sha256`.
+pub fn decode_bgcode_checked(data: &[u8], policy: &VerifyPolicy) -> Result<String> {
     policy.validate()?;
     let decoded = crate::bgcode::decode_with_options(
         data,
@@ -1022,22 +1020,22 @@ pub fn verify_bgcode(
         },
     )?;
     let text = decoded.gcode();
-    let mut report = verify_gcode_checked(&text, policy, reference)?;
-    report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
-    Ok(report)
+    if let Some(expected) = policy.expected_gcode_sha256.as_deref()
+        && sha256(text.as_bytes()) != expected
+    {
+        return Err("digest_mismatch");
+    }
+    Ok(text)
 }
 
-/// Independently verify a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader,
-/// cross-checking `expected_gcode_sha256` (argument and/or policy) against
-/// `Metadata/plate_1.gcode` (or `Metadata/plate_1.bgcode`) and
-/// `policy.expected_effective_settings_sha256` against `Metadata/project_settings.config`
-/// (failing closed with `digest_mismatch` on tamper).
-pub fn verify_package(
+/// Extract G-code text and optional `Metadata/project_settings.config` SHA-256
+/// from a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader, enforcing
+/// `.md5` and policy/expected digest bindings.
+pub fn extract_package_gcode(
     package: &[u8],
     expected_gcode_sha256: Option<&str>,
     policy: &VerifyPolicy,
-    reference: Option<&ReferenceField>,
-) -> Result<VerifyReport> {
+) -> Result<(String, Option<String>)> {
     policy.validate()?;
     let files = archive::unpack_isolated(package, MAX_OUTPUT * 3)?;
     if files
@@ -1048,13 +1046,14 @@ pub fn verify_package(
     {
         return Err("invalid_output");
     }
-    let decoded_bgcode_text;
-    let (raw_member_bytes, md5_key, text): (&[u8], &str, &str) =
+    let (raw_member_bytes, md5_key, text): (&[u8], &str, String) =
         if let Some(gcode_bytes) = files.get("metadata/plate_1.gcode") {
             if gcode_bytes.contains(&0) {
                 return Err("invalid_output");
             }
-            let text = std::str::from_utf8(gcode_bytes).map_err(|_| "invalid_output")?;
+            let text = std::str::from_utf8(gcode_bytes)
+                .map_err(|_| "invalid_output")?
+                .to_owned();
             (gcode_bytes.as_slice(), "metadata/plate_1.gcode.md5", text)
         } else if let Some(bgcode_bytes) = files.get("metadata/plate_1.bgcode") {
             let decoded = crate::bgcode::decode_with_options(
@@ -1065,11 +1064,10 @@ pub fn verify_package(
                     require_crc32: policy.require_bgcode_crc32,
                 },
             )?;
-            decoded_bgcode_text = decoded.gcode();
             (
                 bgcode_bytes.as_slice(),
                 "metadata/plate_1.bgcode.md5",
-                decoded_bgcode_text.as_str(),
+                decoded.gcode(),
             )
         } else {
             return Err("invalid_output");
@@ -1101,7 +1099,36 @@ pub fn verify_package(
             return Err("digest_mismatch");
         }
     }
-    let mut report = verify_gcode(text, policy, reference);
+    Ok((text, actual_settings_sha))
+}
+
+/// Independently verify a Prusa Binary G-code (`.bgcode` v1) file using our
+/// `#![forbid(unsafe_code)]` pure-Rust decoder, enforcing CRC32 policy and
+/// provenance expectations (`expectedGcodeSha256`) against the decoded G-code text.
+pub fn verify_bgcode(
+    data: &[u8],
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> Result<VerifyReport> {
+    let text = decode_bgcode_checked(data, policy)?;
+    let mut report = verify_gcode_checked(&text, policy, reference)?;
+    report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
+    Ok(report)
+}
+
+/// Independently verify a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader,
+/// cross-checking `expected_gcode_sha256` (argument and/or policy) against
+/// `Metadata/plate_1.gcode` (or `Metadata/plate_1.bgcode`) and
+/// `policy.expected_effective_settings_sha256` against `Metadata/project_settings.config`
+/// (failing closed with `digest_mismatch` on tamper).
+pub fn verify_package(
+    package: &[u8],
+    expected_gcode_sha256: Option<&str>,
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> Result<VerifyReport> {
+    let (text, actual_settings_sha) = extract_package_gcode(package, expected_gcode_sha256, policy)?;
+    let mut report = verify_gcode(&text, policy, reference);
     report.effective_settings_sha256 = actual_settings_sha;
     report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
     Ok(report)
@@ -1226,7 +1253,8 @@ struct ModalState {
     first_excess_line: Option<usize>,
     first_deficit_line: Option<usize>,
     /// Mid-print `G28` after deposition awaiting `M420 S1` / `BED_MESH_PROFILE LOAD=...`.
-    mid_print_g28_unrestored: Option<(usize, [f64; 3])>,
+    /// Tuple: `(line_no, pos_xyz, homes_z)`.
+    mid_print_g28_unrestored: Option<(usize, [f64; 3], bool)>,
     /// Mid-print `G91` entered after deposition awaiting matching `G90`.
     mid_print_g91_open: Option<(usize, [f64; 3])>,
     mid_print_g91_reported: bool,
@@ -1244,6 +1272,16 @@ struct ModalState {
     pause_events: usize,
     /// Advisory comment-only wipe flag (`;WIPE_START`..`;WIPE_END`); NEVER waives physical checks.
     in_wipe_comment: bool,
+    /// Captured planner parameters (`M201/M203/M204/M205/M900`, `SET_VELOCITY_LIMIT`,
+    /// `SET_PRESSURE_ADVANCE`) forwarded into `verify-fdm.v2` physics verification.
+    accel_print_mm_s2: Option<f64>,
+    accel_travel_mm_s2: Option<f64>,
+    max_accel_xy_mm_s2: Option<f64>,
+    max_accel_z_mm_s2: Option<f64>,
+    max_vel_xy_mm_s: Option<f64>,
+    max_vel_z_mm_s: Option<f64>,
+    square_corner_velocity_mm_s: Option<f64>,
+    pressure_advance_s: Option<f64>,
     /// Continuous depositing chain tracking so closing a valid loop at its own start corner
     /// does not falsely trip `overlapping_bead_collision`.
     chain_active: bool,
@@ -1352,6 +1390,14 @@ impl Default for ModalState {
             conditional_m622_line: None,
             pause_events: 0,
             in_wipe_comment: false,
+            accel_print_mm_s2: None,
+            accel_travel_mm_s2: None,
+            max_accel_xy_mm_s2: None,
+            max_accel_z_mm_s2: None,
+            max_vel_xy_mm_s: None,
+            max_vel_z_mm_s: None,
+            square_corner_velocity_mm_s: None,
+            pressure_advance_s: None,
             chain_active: false,
             chain_layer_z_um: 0,
             chain_first_seg_id: 0,
@@ -1937,6 +1983,12 @@ fn run_verifier(
             _ if cmd_eq(cmd, "BED_MESH_PROFILE") => {
                 handle_bed_mesh_profile(words, line_no, &mut state, &mut ctx);
             }
+            _ if ctx.policy.allow_klipper_planner_macros && cmd_eq(cmd, "SET_VELOCITY_LIMIT") => {
+                handle_set_velocity_limit(words, line_no, &mut state, &mut ctx);
+            }
+            _ if ctx.policy.allow_klipper_planner_macros && cmd_eq(cmd, "SET_PRESSURE_ADVANCE") => {
+                handle_set_pressure_advance(words, line_no, &mut state, &mut ctx);
+            }
             _ => {
                 ctx.record(Finding {
                     check: CheckId::ModalCoverage,
@@ -1953,13 +2005,18 @@ fn run_verifier(
     }
 
     // End-of-program modal & safety hazard checks:
-    if let Some((g28_line, pos)) = state.mid_print_g28_unrestored.take() {
+    // At EOF (no subsequent deposition), standard X/Y-only parking (`G28 X0`, `G28 Y0`, `G28 X0 Y0`)
+    // is permitted, whereas Z-homing (`G28` / `G28 Z`) after deposition without bed-mesh restore
+    // still fails `mid_print_g28_mesh_wipe`.
+    if let Some((g28_line, pos, homes_z)) = state.mid_print_g28_unrestored.take()
+        && homes_z
+    {
         ctx.record(Finding {
             check: CheckId::ZHeightIntegrity,
             severity: Verdict::Fail,
             code: "mid_print_g28_mesh_wipe".to_owned(),
             line: g28_line,
-            message: "Mid-print G28 homing executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
+            message: "Mid-print Z-homing G28 executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
             position_xyz_mm: Some(pos),
             observed: None,
             limit: None,
@@ -2230,6 +2287,148 @@ fn handle_bed_mesh_profile<'a>(
     }
 }
 
+fn handle_set_velocity_limit<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    for w in words {
+        let Some((k, v)) = w.split_once('=') else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_macro".to_owned(),
+                line: line_no,
+                message: format!("Unsupported SET_VELOCITY_LIMIT parameter '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        };
+        let Ok(val) = v.parse::<f64>() else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "malformed_number".to_owned(),
+                line: line_no,
+                message: format!("Malformed SET_VELOCITY_LIMIT value '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        };
+        if !val.is_finite() || val < 0.0 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "invalid_planner_param".to_owned(),
+                line: line_no,
+                message: format!("Invalid SET_VELOCITY_LIMIT parameter '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(val),
+                limit: None,
+            });
+            return;
+        }
+        if k.eq_ignore_ascii_case("VELOCITY") && val > 0.0 {
+            state.max_vel_xy_mm_s = Some(val);
+        } else if k.eq_ignore_ascii_case("ACCEL") && val > 0.0 {
+            state.accel_print_mm_s2 = Some(val);
+            state.max_accel_xy_mm_s2 = Some(val);
+        } else if k.eq_ignore_ascii_case("SQUARE_CORNER_VELOCITY") {
+            state.square_corner_velocity_mm_s = Some(val);
+        } else if k.eq_ignore_ascii_case("ACCEL_TO_DECEL")
+            || k.eq_ignore_ascii_case("MINIMUM_CRUISE_RATIO")
+        {
+            // Recognized Klipper planner tuning parameter.
+        } else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_macro".to_owned(),
+                line: line_no,
+                message: format!("Unsupported SET_VELOCITY_LIMIT key '{k}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        }
+    }
+}
+
+fn handle_set_pressure_advance<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    for w in words {
+        let Some((k, v)) = w.split_once('=') else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_macro".to_owned(),
+                line: line_no,
+                message: format!("Unsupported SET_PRESSURE_ADVANCE parameter '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        };
+        if k.eq_ignore_ascii_case("EXTRUDER") {
+            continue;
+        }
+        let Ok(val) = v.parse::<f64>() else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "malformed_number".to_owned(),
+                line: line_no,
+                message: format!("Malformed SET_PRESSURE_ADVANCE value '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        };
+        if !val.is_finite() || val < 0.0 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "invalid_planner_param".to_owned(),
+                line: line_no,
+                message: format!("Invalid SET_PRESSURE_ADVANCE parameter '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(val),
+                limit: None,
+            });
+            return;
+        }
+        if k.eq_ignore_ascii_case("ADVANCE") {
+            state.pressure_advance_s = Some(val);
+        } else if k.eq_ignore_ascii_case("SMOOTH_TIME") {
+            // Recognized Klipper PA smoothing parameter.
+        } else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_macro".to_owned(),
+                line: line_no,
+                message: format!("Unsupported SET_PRESSURE_ADVANCE key '{k}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        }
+    }
+}
+
 #[inline]
 fn check_depositing_modal_hazards(
     line_no: usize,
@@ -2243,7 +2442,7 @@ fn check_depositing_modal_hazards(
     {
         return;
     }
-    if let Some((g28_line, _)) = state.mid_print_g28_unrestored.take() {
+    if let Some((g28_line, _, _)) = state.mid_print_g28_unrestored.take() {
         ctx.record(Finding {
             check: CheckId::ZHeightIntegrity,
             severity: Verdict::Fail,
@@ -2609,21 +2808,36 @@ fn handle_g_command<'a>(
                 }
             }
         }
+        let homes_z = !any_axis || saw_z;
         state.chain_active = false;
         if state.has_deposited {
-            if let Some((prev_line, prev_pos)) = state.mid_print_g28_unrestored.take() {
-                ctx.record(Finding {
-                    check: CheckId::ZHeightIntegrity,
-                    severity: Verdict::Fail,
-                    code: "mid_print_g28_mesh_wipe".to_owned(),
-                    line: prev_line,
-                    message: "Mid-print G28 homing executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
-                    position_xyz_mm: Some(prev_pos),
-                    observed: None,
-                    limit: None,
-                });
+            if let Some((prev_line, prev_pos, prev_homes_z)) = state.mid_print_g28_unrestored.take()
+            {
+                if prev_homes_z {
+                    ctx.record(Finding {
+                        check: CheckId::ZHeightIntegrity,
+                        severity: Verdict::Fail,
+                        code: "mid_print_g28_mesh_wipe".to_owned(),
+                        line: prev_line,
+                        message: "Mid-print Z-homing G28 executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
+                        position_xyz_mm: Some(prev_pos),
+                        observed: None,
+                        limit: None,
+                    });
+                    state.mid_print_g28_unrestored =
+                        Some((line_no, [state.x, state.y, state.z], homes_z));
+                } else {
+                    // Preserve earlier XY-only G28 line unless this G28 homes Z.
+                    state.mid_print_g28_unrestored = if homes_z {
+                        Some((line_no, [state.x, state.y, state.z], true))
+                    } else {
+                        Some((prev_line, prev_pos, false))
+                    };
+                }
+            } else {
+                state.mid_print_g28_unrestored =
+                    Some((line_no, [state.x, state.y, state.z], homes_z));
             }
-            state.mid_print_g28_unrestored = Some((line_no, [state.x, state.y, state.z]));
         }
         if !any_axis || saw_x { state.x = 0.0; }
         if !any_axis || saw_y { state.y = 0.0; }
@@ -3271,16 +3485,76 @@ fn handle_m_command<'a>(
             state.conditional_m622_line = None;
             state.chain_active = false;
         }
-    } else if cmd_eq(cmd, "M84")
-        || cmd_eq(cmd, "M18")
-        || cmd_eq(cmd, "M73")
-        || cmd_eq(cmd, "M201")
-        || cmd_eq(cmd, "M203")
-        || cmd_eq(cmd, "M204")
-        || cmd_eq(cmd, "M205")
-        || cmd_eq(cmd, "M900")
-    {
-        // Supported planner / sync / progress metadata commands.
+    } else if cmd_eq(cmd, "M201") {
+        let mut xy_max: Option<f64> = None;
+        for w in words {
+            if let Ok(v) = parse_word_f64(w)
+                && v > 0.0
+            {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'X' | b'Y' => xy_max = Some(xy_max.map_or(v, |prev| prev.min(v))),
+                    b'Z' => state.max_accel_z_mm_s2 = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(a) = xy_max {
+            state.max_accel_xy_mm_s2 = Some(a);
+        }
+    } else if cmd_eq(cmd, "M203") {
+        let mut xy_max: Option<f64> = None;
+        for w in words {
+            if let Ok(v) = parse_word_f64(w)
+                && v > 0.0
+            {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'X' | b'Y' => xy_max = Some(xy_max.map_or(v, |prev| prev.min(v))),
+                    b'Z' => state.max_vel_z_mm_s = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(v) = xy_max {
+            state.max_vel_xy_mm_s = Some(v);
+        }
+    } else if cmd_eq(cmd, "M204") {
+        for w in words {
+            if let Ok(v) = parse_word_f64(w)
+                && v > 0.0
+            {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'P' | b'S' => state.accel_print_mm_s2 = Some(v),
+                    b'T' => state.accel_travel_mm_s2 = Some(v),
+                    _ => {}
+                }
+            }
+        }
+    } else if cmd_eq(cmd, "M205") {
+        let mut xy_jerk: Option<f64> = None;
+        for w in words {
+            if let Ok(v) = parse_word_f64(w)
+                && v >= 0.0
+            {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'X' | b'Y' => xy_jerk = Some(xy_jerk.map_or(v, |prev| prev.min(v))),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(scv) = xy_jerk {
+            state.square_corner_velocity_mm_s = Some(scv);
+        }
+    } else if cmd_eq(cmd, "M900") {
+        for w in words {
+            if w.as_bytes()[0].to_ascii_uppercase() == b'K'
+                && let Ok(v) = parse_word_f64(w)
+                && v >= 0.0
+            {
+                state.pressure_advance_s = Some(v);
+            }
+        }
+    } else if cmd_eq(cmd, "M84") || cmd_eq(cmd, "M18") || cmd_eq(cmd, "M73") {
+        // Supported motor disable / progress metadata commands.
     } else {
         // M220 (feed override), M221 (flow override), M207/M208, M600, etc. MUST stay Unknown!
         ctx.record(Finding {
@@ -4703,6 +4977,765 @@ fn compare_against_reference(ctx: &mut VerifierCtx<'_>, reference: &ReferenceFie
     (total_excess, total_deficit)
 }
 
+// ===========================================================================
+// Physics Motion Stream & Planner Parameter Extraction (`verify-fdm.v2`)
+// ===========================================================================
+
+/// Machine-level kinematic overrides captured from `M201/M203/M205/M900` and
+/// Klipper `SET_VELOCITY_LIMIT` / `SET_PRESSURE_ADVANCE` commands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlannerOverrides {
+    pub max_velocity_mm_s: Option<f64>,
+    pub max_z_velocity_mm_s: Option<f64>,
+    pub max_accel_mm_s2: Option<f64>,
+    pub max_z_accel_mm_s2: Option<f64>,
+    pub square_corner_velocity_mm_s: Option<f64>,
+    pub pressure_advance_s: Option<f64>,
+}
+
+/// Extracted chronological `MotionSegment` stream + planner overrides ready for
+/// `hiram_verify_kernel::fdm_physics::verify_fdm_physics`.
+#[derive(Clone, Debug)]
+pub struct ExtractedPhysicsStream {
+    pub segments: Vec<hiram_verify_kernel::MotionSegment>,
+    pub overrides: PlannerOverrides,
+}
+
+fn parse_advisory_role(comment: &str) -> Option<hiram_verify_kernel::Role> {
+    use hiram_verify_kernel::Role;
+    let trimmed = comment.trim_start();
+    let raw = trimmed
+        .strip_prefix("TYPE:")
+        .or_else(|| trimmed.strip_prefix("FEATURE:"))
+        .or_else(|| trimmed.strip_prefix("type:"))
+        .or_else(|| trimmed.strip_prefix("feature:"))?
+        .trim();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("outer") || lower == "wall-outer" || lower.contains("external perimeter") {
+        Some(Role::OuterWall)
+    } else if lower.contains("inner") || lower == "wall-inner" || lower.contains("perimeter") {
+        Some(Role::InnerWall)
+    } else if lower.contains("bridge") {
+        Some(Role::Bridge)
+    } else if lower.contains("overhang") {
+        Some(Role::Overhang)
+    } else if lower.contains("skirt") {
+        Some(Role::Skirt)
+    } else if lower.contains("brim") {
+        Some(Role::Brim)
+    } else if lower.contains("wipe") {
+        Some(Role::Wipe)
+    } else if lower.contains("infill") || lower.contains("solid") || lower.contains("fill") || lower.contains("skin") {
+        Some(Role::Infill)
+    } else {
+        None
+    }
+}
+
+fn infer_physics_bead_width_mm(vol_mm3: f64, len_mm: f64, height_mm: f64, nozzle_mm: f64) -> f64 {
+    if len_mm <= 1e-9 || height_mm <= 1e-9 {
+        return 1.05 * nozzle_mm;
+    }
+    let area = vol_mm3 / len_mm;
+    let w = area / height_mm + height_mm * (1.0 - 0.25 * PI);
+    w.clamp(0.25 * nozzle_mm, 6.0 * nozzle_mm)
+}
+
+/// Extract chronological `hiram_verify_kernel::MotionSegment`s (shifted into
+/// `origin_xy`-centered coordinates for exclusion-zone alignment) together with
+/// `M201/M203/M204/M205/M900` & Klipper `SET_VELOCITY_LIMIT`/`SET_PRESSURE_ADVANCE`
+/// planner parameters.
+pub fn extract_physics_motion_stream(
+    gcode: &str,
+    policy: &VerifyPolicy,
+    origin_xy: [f64; 2],
+) -> Result<ExtractedPhysicsStream> {
+    use hiram_verify_kernel::{MotionSegment, Role};
+
+    policy.validate()?;
+    let filament_area = policy.filament_area_mm2();
+    let mut state = ModalState::default();
+    let mut overrides = PlannerOverrides::default();
+    let mut segments: Vec<MotionSegment> = Vec::new();
+    let mut current_role = Role::OuterWall;
+    let mut cur_path_id: usize = 0;
+    let mut in_extrude_chain = false;
+    let mut pending_break = true;
+    let mut xy_positioned = false;
+    let mut layer_z_um_map: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut last_layer_um: Option<i64> = None;
+    let mut last_layer_height_mm = policy.nominal_layer_height_mm;
+    let mut last_layer_idx: Option<usize> = None;
+
+    for raw_line in gcode.lines() {
+        if raw_line.as_bytes().contains(&0) {
+            continue;
+        }
+        let (code_part, comment_part) = match raw_line.split_once(';') {
+            Some((c, cm)) => (c, Some(cm)),
+            None => (raw_line, None),
+        };
+        if let Some(cm) = comment_part {
+            let cm_trim = cm.trim();
+            if cm_trim.eq_ignore_ascii_case("WIPE_START") {
+                state.in_wipe_comment = true;
+            } else if cm_trim.eq_ignore_ascii_case("WIPE_END") {
+                state.in_wipe_comment = false;
+            } else if let Some(r) = parse_advisory_role(cm_trim) {
+                if r != current_role {
+                    current_role = r;
+                    in_extrude_chain = false;
+                }
+            }
+        }
+        let Ok(clean) = strip_checksum_and_line_num(code_part) else {
+            continue;
+        };
+        if clean.is_empty() {
+            continue;
+        }
+        let mut words = clean.split_ascii_whitespace();
+        let Some(cmd) = words.next() else { continue };
+
+        if cmd_eq(cmd, "G90") {
+            state.xyz_mode = AxisMode::Absolute;
+            if policy.dialect == Dialect::Marlin {
+                state.e_mode = Some(AxisMode::Absolute);
+            }
+        } else if cmd_eq(cmd, "G91") {
+            state.xyz_mode = AxisMode::Relative;
+            if policy.dialect == Dialect::Marlin {
+                state.e_mode = Some(AxisMode::Relative);
+            }
+        } else if cmd_eq(cmd, "M82") {
+            state.e_mode = Some(AxisMode::Absolute);
+        } else if cmd_eq(cmd, "M83") {
+            state.e_mode = Some(AxisMode::Relative);
+        } else if cmd_eq(cmd, "G92") {
+            for w in words {
+                if let Ok(v) = parse_word_f64(w) {
+                    match w.as_bytes()[0].to_ascii_uppercase() {
+                        b'X' => {
+                            state.x = v;
+                            pending_break = true;
+                            in_extrude_chain = false;
+                        }
+                        b'Y' => {
+                            state.y = v;
+                            pending_break = true;
+                            in_extrude_chain = false;
+                        }
+                        b'Z' => {
+                            state.z = v;
+                            pending_break = true;
+                            in_extrude_chain = false;
+                        }
+                        b'E' => state.e = v,
+                        _ => {}
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "G28") {
+            let mut any_axis = false;
+            let mut sx = false;
+            let mut sy = false;
+            let mut sz = false;
+            for w in words {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'X' => {
+                        any_axis = true;
+                        sx = true;
+                    }
+                    b'Y' => {
+                        any_axis = true;
+                        sy = true;
+                    }
+                    b'Z' => {
+                        any_axis = true;
+                        sz = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !any_axis || sx {
+                state.x = 0.0;
+            }
+            if !any_axis || sy {
+                state.y = 0.0;
+            }
+            if !any_axis || sz {
+                state.z = 0.0;
+            }
+            pending_break = true;
+            in_extrude_chain = false;
+        } else if cmd_eq(cmd, "G4") || cmd_eq(cmd, "G04") || cmd_eq(cmd, "M400") {
+            pending_break = true;
+            in_extrude_chain = false;
+        } else if cmd_eq(cmd, "G10") {
+            let mut p_tool: Option<usize> = None;
+            let mut s_arg: Option<f64> = None;
+            let mut saw_r = false;
+            let mut saw_l = false;
+            for w in words {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'P' => {
+                        if let Ok(idx) = parse_tool_index(w) {
+                            p_tool = Some(idx);
+                        }
+                    }
+                    b'S' => {
+                        if let Ok(v) = parse_word_f64(w) {
+                            s_arg = Some(v);
+                        }
+                    }
+                    b'R' => saw_r = true,
+                    b'L' => saw_l = true,
+                    _ => {}
+                }
+            }
+            if saw_l {
+                continue;
+            }
+            if p_tool.is_some() || saw_r {
+                let target_tool = p_tool.unwrap_or(state.active_tool);
+                if let Some(s) = s_arg {
+                    let eff = if s < 0.0 { 0.0 } else { s };
+                    state.tool_nozzle_target_c[target_tool] = Some(eff);
+                }
+            } else if let Some(retract_mm) = policy.firmware_retract_mm
+                && let Ok((new_debt, _)) = consume_retraction(state.debt_mm, -retract_mm)
+            {
+                state.debt_mm = new_debt;
+                in_extrude_chain = false;
+                pending_break = true;
+            }
+        } else if cmd_eq(cmd, "G11") {
+            if let Some(retract_mm) = policy.firmware_retract_mm
+                && let Ok((new_debt, _)) = consume_retraction(state.debt_mm, retract_mm)
+            {
+                state.debt_mm = new_debt;
+            }
+        } else if cmd.as_bytes()[0].eq_ignore_ascii_case(&b'T') {
+            if let Ok(idx) = parse_tool_index(cmd) {
+                state.active_tool = idx;
+                pending_break = true;
+                in_extrude_chain = false;
+            }
+        } else if cmd_eq(cmd, "M104") || cmd_eq(cmd, "M109") || cmd_eq(cmd, "M140") || cmd_eq(cmd, "M190") {
+            let mut temp = None;
+            let mut tool_opt = None;
+            for w in words {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'S' | b'R' => {
+                        if let Ok(v) = parse_word_f64(w) {
+                            temp = Some(v);
+                        }
+                    }
+                    b'T' => {
+                        if let Ok(idx) = parse_tool_index(w) {
+                            tool_opt = Some(idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = temp {
+                let target_tool = tool_opt.unwrap_or(state.active_tool);
+                if cmd_eq(cmd, "M104") || cmd_eq(cmd, "M109") {
+                    state.tool_nozzle_target_c[target_tool] = Some(t);
+                    if cmd_eq(cmd, "M109") {
+                        state.tool_nozzle_waited_c[target_tool] = Some(t);
+                        pending_break = true;
+                        in_extrude_chain = false;
+                    }
+                } else {
+                    state.bed_target_c = Some(t);
+                    if cmd_eq(cmd, "M190") {
+                        state.bed_waited_c = Some(t);
+                        pending_break = true;
+                        in_extrude_chain = false;
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "M106") {
+            let mut p_idx: Option<u32> = None;
+            let mut s_val: Option<f64> = None;
+            for w in words {
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'P' => {
+                        if let Ok(v) = parse_word_f64(w)
+                            && v >= 0.0
+                            && v <= 255.0
+                        {
+                            p_idx = Some(v.round() as u32);
+                        }
+                    }
+                    b'S' => {
+                        if let Ok(v) = parse_word_f64(w)
+                            && v >= 0.0
+                        {
+                            s_val = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let pwm = s_val.unwrap_or(255.0);
+            match p_idx {
+                None | Some(0) | Some(1) => state.fan_pwm = pwm,
+                Some(2) => state.aux_fan_pwm = pwm,
+                Some(3) => state.chamber_fan_pwm = pwm,
+                Some(other) => {
+                    state.other_fans_pwm.insert(other, pwm);
+                }
+            }
+        } else if cmd_eq(cmd, "M107") {
+            let mut p_idx: Option<u32> = None;
+            for w in words {
+                if w.as_bytes()[0].to_ascii_uppercase() == b'P'
+                    && let Ok(v) = parse_word_f64(w)
+                    && v >= 0.0
+                    && v <= 255.0
+                {
+                    p_idx = Some(v.round() as u32);
+                }
+            }
+            match p_idx {
+                None | Some(0) | Some(1) => state.fan_pwm = 0.0,
+                Some(2) => state.aux_fan_pwm = 0.0,
+                Some(3) => state.chamber_fan_pwm = 0.0,
+                Some(other) => {
+                    state.other_fans_pwm.insert(other, 0.0);
+                }
+            }
+        } else if cmd_eq(cmd, "M200") {
+            let mut d_arg = None;
+            let mut s_arg = None;
+            for w in words {
+                if let Ok(v) = parse_word_f64(w) {
+                    match w.as_bytes()[0].to_ascii_uppercase() {
+                        b'D' => d_arg = Some(v),
+                        b'S' => s_arg = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            if d_arg == Some(0.0) || s_arg == Some(0.0) {
+                if let Some(old_d) = state.volumetric_e_diameter_mm.take()
+                    && state.e_mode == Some(AxisMode::Absolute)
+                {
+                    state.e /= PI * (0.5 * old_d) * (0.5 * old_d);
+                }
+            } else if let Some(d) = d_arg
+                && d > 0.0
+                && d <= 10.0
+            {
+                if state.volumetric_e_diameter_mm.is_none()
+                    && state.e_mode == Some(AxisMode::Absolute)
+                {
+                    state.e *= PI * (0.5 * d) * (0.5 * d);
+                }
+                state.volumetric_e_diameter_mm = Some(d);
+            }
+        } else if cmd_eq(cmd, "M201") {
+            let mut xy: Option<f64> = None;
+            for w in words {
+                if let Ok(v) = parse_word_f64(w)
+                    && v > 0.0
+                {
+                    match w.as_bytes()[0].to_ascii_uppercase() {
+                        b'X' | b'Y' => xy = Some(xy.map_or(v, |p| p.min(v))),
+                        b'Z' => {
+                            state.max_accel_z_mm_s2 = Some(v);
+                            overrides.max_z_accel_mm_s2 = Some(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(a) = xy {
+                state.max_accel_xy_mm_s2 = Some(a);
+                overrides.max_accel_mm_s2 = Some(a);
+            }
+        } else if cmd_eq(cmd, "M203") {
+            let mut xy: Option<f64> = None;
+            for w in words {
+                if let Ok(v) = parse_word_f64(w)
+                    && v > 0.0
+                {
+                    match w.as_bytes()[0].to_ascii_uppercase() {
+                        b'X' | b'Y' => xy = Some(xy.map_or(v, |p| p.min(v))),
+                        b'Z' => {
+                            state.max_vel_z_mm_s = Some(v);
+                            overrides.max_z_velocity_mm_s = Some(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(v) = xy {
+                state.max_vel_xy_mm_s = Some(v);
+                overrides.max_velocity_mm_s = Some(v);
+            }
+        } else if cmd_eq(cmd, "M204") {
+            for w in words {
+                if let Ok(v) = parse_word_f64(w)
+                    && v > 0.0
+                {
+                    match w.as_bytes()[0].to_ascii_uppercase() {
+                        b'P' | b'S' => state.accel_print_mm_s2 = Some(v),
+                        b'T' => state.accel_travel_mm_s2 = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "M205") {
+            let mut xy: Option<f64> = None;
+            for w in words {
+                if let Ok(v) = parse_word_f64(w)
+                    && v >= 0.0
+                    && matches!(w.as_bytes()[0].to_ascii_uppercase(), b'X' | b'Y')
+                {
+                    xy = Some(xy.map_or(v, |p| p.min(v)));
+                }
+            }
+            if let Some(scv) = xy {
+                state.square_corner_velocity_mm_s = Some(scv);
+                overrides.square_corner_velocity_mm_s = Some(scv);
+            }
+        } else if cmd_eq(cmd, "M900") {
+            for w in words {
+                if w.as_bytes()[0].to_ascii_uppercase() == b'K'
+                    && let Ok(v) = parse_word_f64(w)
+                    && v >= 0.0
+                {
+                    state.pressure_advance_s = Some(v);
+                    if v > 0.0 {
+                        overrides.pressure_advance_s = Some(v);
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "SET_VELOCITY_LIMIT") {
+            for w in words {
+                if let Some((k, v)) = w.split_once('=')
+                    && let Ok(val) = v.parse::<f64>()
+                    && val.is_finite()
+                    && val >= 0.0
+                {
+                    if k.eq_ignore_ascii_case("VELOCITY") && val > 0.0 {
+                        state.max_vel_xy_mm_s = Some(val);
+                        overrides.max_velocity_mm_s = Some(val);
+                    } else if k.eq_ignore_ascii_case("ACCEL") && val > 0.0 {
+                        state.accel_print_mm_s2 = Some(val);
+                        state.max_accel_xy_mm_s2 = Some(val);
+                        overrides.max_accel_mm_s2 = Some(val);
+                    } else if k.eq_ignore_ascii_case("SQUARE_CORNER_VELOCITY") {
+                        state.square_corner_velocity_mm_s = Some(val);
+                        overrides.square_corner_velocity_mm_s = Some(val);
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "SET_PRESSURE_ADVANCE") {
+            for w in words {
+                if let Some((k, v)) = w.split_once('=')
+                    && k.eq_ignore_ascii_case("ADVANCE")
+                    && let Ok(val) = v.parse::<f64>()
+                    && val.is_finite()
+                    && val >= 0.0
+                {
+                    state.pressure_advance_s = Some(val);
+                    if val > 0.0 {
+                        overrides.pressure_advance_s = Some(val);
+                    }
+                }
+            }
+        } else if cmd_eq(cmd, "M620") || cmd_eq(cmd, "M621") {
+            if cmd_eq(cmd, "M620") {
+                if !state.in_ams_toolchange {
+                    state.ams_pre_debt_mm = state.debt_mm;
+                }
+                state.in_ams_toolchange = true;
+            } else if state.in_ams_toolchange {
+                state.in_ams_toolchange = false;
+                state.debt_mm = state.debt_mm.min(state.ams_pre_debt_mm);
+            }
+            pending_break = true;
+            in_extrude_chain = false;
+        } else if cmd_eq(cmd, "G0")
+            || cmd_eq(cmd, "G00")
+            || cmd_eq(cmd, "G1")
+            || cmd_eq(cmd, "G01")
+            || cmd_eq(cmd, "G2")
+            || cmd_eq(cmd, "G02")
+            || cmd_eq(cmd, "G3")
+            || cmd_eq(cmd, "G03")
+        {
+            let is_arc = cmd_eq(cmd, "G2")
+                || cmd_eq(cmd, "G02")
+                || cmd_eq(cmd, "G3")
+                || cmd_eq(cmd, "G03");
+            let ccw = cmd_eq(cmd, "G3") || cmd_eq(cmd, "G03");
+            let mut tx = state.x;
+            let mut ty = state.y;
+            let mut tz = state.z;
+            let mut has_xy_word = false;
+            let mut e_arg: Option<f64> = None;
+            let mut f_arg: Option<f64> = None;
+            let mut i_arg: Option<f64> = None;
+            let mut j_arg: Option<f64> = None;
+            let mut r_arg: Option<f64> = None;
+
+            for w in words {
+                let Ok(v) = parse_word_f64(w) else {
+                    continue;
+                };
+                match w.as_bytes()[0].to_ascii_uppercase() {
+                    b'X' => {
+                        tx = if state.xyz_mode == AxisMode::Absolute { v } else { state.x + v };
+                        has_xy_word = true;
+                    }
+                    b'Y' => {
+                        ty = if state.xyz_mode == AxisMode::Absolute { v } else { state.y + v };
+                        has_xy_word = true;
+                    }
+                    b'Z' => tz = if state.xyz_mode == AxisMode::Absolute { v } else { state.z + v },
+                    b'E' => e_arg = Some(v),
+                    b'F' if v > 0.0 => f_arg = Some(v),
+                    b'I' => i_arg = Some(v),
+                    b'J' => j_arg = Some(v),
+                    b'R' => r_arg = Some(v),
+                    _ => {}
+                }
+            }
+            if let Some(f) = f_arg {
+                state.feed_mm_min = Some(f);
+            }
+
+            let mut deposited_e = 0.0_f64;
+            if let Some(ev) = e_arg {
+                let raw_delta_e = match state.e_mode.unwrap_or(AxisMode::Absolute) {
+                    AxisMode::Absolute => {
+                        let d = ev - state.e;
+                        state.e = ev;
+                        d
+                    }
+                    AxisMode::Relative => {
+                        state.e += ev;
+                        ev
+                    }
+                };
+                let lin_delta_e = raw_delta_e_to_linear_mm(raw_delta_e, &state);
+                if let Ok((new_debt, eff)) = consume_retraction(state.debt_mm, lin_delta_e) {
+                    state.debt_mm = new_debt;
+                    deposited_e = eff;
+                    if lin_delta_e < -1e-6 {
+                        in_extrude_chain = false;
+                    }
+                }
+            }
+
+            let xy_len = cr_hypot(tx - state.x, ty - state.y);
+            let dz_abs = (tz - state.z).abs();
+            let speed_mm_s = state.feed_mm_min.map_or(60.0, |f| (f / 60.0).max(1e-3));
+            let fan_pct = (state.fan_pwm / 255.0 * 100.0).clamp(0.0, 100.0);
+            let aux_fan_pct = (state.aux_fan_pwm / 255.0 * 100.0).clamp(0.0, 100.0);
+            let nozzle_temp_c = state.tool_nozzle_target_c[state.active_tool]
+                .or(state.tool_nozzle_waited_c[state.active_tool]);
+            let bed_temp_c = state.bed_target_c.or(state.bed_waited_c);
+
+            if deposited_e > 1e-12 && (xy_len > 1e-9 || is_arc) {
+                let z_mid = 0.5 * (state.z + tz);
+                let z_um = (z_mid * 1000.0).round() as i64;
+                let layer_idx = if let Some(&idx) = layer_z_um_map.get(&z_um) {
+                    idx
+                } else {
+                    let next_idx = layer_z_um_map.len();
+                    layer_z_um_map.insert(z_um, next_idx);
+                    next_idx
+                };
+                if last_layer_idx != Some(layer_idx) {
+                    in_extrude_chain = false;
+                }
+                let layer_h = match last_layer_um {
+                    Some(prev_um) if z_um > prev_um => {
+                        let dz = (z_um - prev_um) as f64 / 1000.0;
+                        last_layer_um = Some(z_um);
+                        last_layer_height_mm =
+                            dz.clamp(policy.min_layer_height_mm, policy.max_layer_height_mm);
+                        last_layer_height_mm
+                    }
+                    None => {
+                        last_layer_um = Some(z_um);
+                        last_layer_height_mm = if z_mid > 0.0 && z_mid <= policy.max_first_layer_z_mm
+                        {
+                            z_mid.clamp(policy.min_layer_height_mm, policy.max_layer_height_mm)
+                        } else {
+                            policy.nominal_layer_height_mm
+                        };
+                        last_layer_height_mm
+                    }
+                    _ => last_layer_height_mm,
+                };
+                last_layer_idx = Some(layer_idx);
+
+                if !in_extrude_chain {
+                    cur_path_id = cur_path_id.saturating_add(1);
+                    in_extrude_chain = true;
+                }
+                let role = if state.in_wipe_comment {
+                    Role::Wipe
+                } else {
+                    current_role
+                };
+                let total_vol = deposited_e * filament_area;
+
+                if is_arc {
+                    let center = if let Some(r_signed) = r_arg {
+                        let r_abs = r_signed.abs();
+                        let dx = tx - state.x;
+                        let dy = ty - state.y;
+                        let chord = cr_hypot(dx, dy);
+                        if r_abs > 1e-6 && chord > 1e-6 && 2.0 * r_abs >= chord - 1e-4 {
+                            let h = (r_abs * r_abs - 0.25 * chord * chord).max(0.0).sqrt();
+                            let mx = 0.5 * (state.x + tx);
+                            let my = 0.5 * (state.y + ty);
+                            let side = if ccw == (r_signed > 0.0) { 1.0 } else { -1.0 };
+                            Some((mx + side * h * (-dy / chord), my + side * h * (dx / chord)))
+                        } else {
+                            None
+                        }
+                    } else if i_arg.is_some() || j_arg.is_some() {
+                        Some((state.x + i_arg.unwrap_or(0.0), state.y + j_arg.unwrap_or(0.0)))
+                    } else {
+                        None
+                    };
+                    if let Some((cx, cy)) = center {
+                        let r0 = cr_hypot(state.x - cx, state.y - cy);
+                        if r0 > 1e-6 {
+                            let a0 = cr_atan2(state.y - cy, state.x - cx);
+                            let a1 = cr_atan2(ty - cy, tx - cx);
+                            let sign = if ccw { 1.0 } else { -1.0 };
+                            let raw_sweep = (sign * (a1 - a0)).rem_euclid(TAU);
+                            let sweep = if raw_sweep <= 1e-12 { TAU } else { raw_sweep };
+                            let arc_len = r0 * sweep;
+                            let width = infer_physics_bead_width_mm(
+                                total_vol,
+                                arc_len,
+                                layer_h,
+                                policy.nozzle_diameter_mm,
+                            );
+                            let steps = ((sweep / (PI / 16.0)).ceil() as usize).clamp(4, 128);
+                            let mut px = state.x;
+                            let mut py = state.y;
+                            let mut pz = state.z;
+                            for k in 1..=steps {
+                                let frac = (k as f64) / (steps as f64);
+                                let (nx, ny) = if k == steps {
+                                    (tx, ty)
+                                } else {
+                                    let ang = a0 + sign * sweep * frac;
+                                    (cx + r0 * cr_cos(ang), cy + r0 * cr_sin(ang))
+                                };
+                                let nz = state.z + frac * (tz - state.z);
+                                let mut seg = MotionSegment::extrude(
+                                    cur_path_id,
+                                    [px - origin_xy[0], py - origin_xy[1], pz],
+                                    [nx - origin_xy[0], ny - origin_xy[1], nz],
+                                    speed_mm_s,
+                                );
+                                seg.line_width = width;
+                                seg.layer_height = layer_h;
+                                seg.accel = state.accel_print_mm_s2;
+                                seg.pressure_advance = state.pressure_advance_s;
+                                seg.nozzle_temp_c = nozzle_temp_c;
+                                seg.bed_temp_c = bed_temp_c;
+                                seg.fan_pct = fan_pct;
+                                seg.aux_fan_pct = aux_fan_pct;
+                                seg.role = role;
+                                seg.break_before = pending_break;
+                                seg.layer_index = Some(layer_idx);
+                                seg.layer_z_hi = Some(pz.max(nz));
+                                segments.push(seg);
+                                pending_break = false;
+                                px = nx;
+                                py = ny;
+                                pz = nz;
+                            }
+                        }
+                    }
+                } else {
+                    let width = infer_physics_bead_width_mm(
+                        total_vol,
+                        xy_len,
+                        layer_h,
+                        policy.nozzle_diameter_mm,
+                    );
+                    let mut seg = MotionSegment::extrude(
+                        cur_path_id,
+                        [state.x - origin_xy[0], state.y - origin_xy[1], state.z],
+                        [tx - origin_xy[0], ty - origin_xy[1], tz],
+                        speed_mm_s,
+                    );
+                    seg.line_width = width;
+                    seg.layer_height = layer_h;
+                    seg.accel = state.accel_print_mm_s2;
+                    seg.pressure_advance = state.pressure_advance_s;
+                    seg.nozzle_temp_c = nozzle_temp_c;
+                    seg.bed_temp_c = bed_temp_c;
+                    seg.fan_pct = fan_pct;
+                    seg.aux_fan_pct = aux_fan_pct;
+                    seg.role = role;
+                    seg.break_before = pending_break;
+                    seg.layer_index = Some(layer_idx);
+                    seg.layer_z_hi = Some(state.z.max(tz));
+                    segments.push(seg);
+                    pending_break = false;
+                }
+                state.x = tx;
+                state.y = ty;
+                state.z = tz;
+                xy_positioned = true;
+                continue;
+            } else if xy_len > 1e-9 || dz_abs > 1e-9 {
+                in_extrude_chain = false;
+                if xy_positioned {
+                    let mut seg = MotionSegment::travel(
+                        cur_path_id.saturating_add(1),
+                        [state.x - origin_xy[0], state.y - origin_xy[1], state.z],
+                        [tx - origin_xy[0], ty - origin_xy[1], tz],
+                        speed_mm_s,
+                    );
+                    seg.layer_height = last_layer_height_mm;
+                    seg.accel = state.accel_travel_mm_s2.or(state.accel_print_mm_s2);
+                    seg.pressure_advance = state.pressure_advance_s;
+                    seg.nozzle_temp_c = nozzle_temp_c;
+                    seg.bed_temp_c = bed_temp_c;
+                    seg.fan_pct = fan_pct;
+                    seg.aux_fan_pct = aux_fan_pct;
+                    seg.break_before = pending_break;
+                    seg.layer_index = last_layer_idx;
+                    segments.push(seg);
+                    pending_break = false;
+                } else if has_xy_word {
+                    // First XY positioning move establishes starting XY without fabricating a
+                    // synthetic travel across the bed-origin cutter corner from implicit (0,0,0).
+                    xy_positioned = true;
+                    pending_break = true;
+                }
+            }
+
+            state.x = tx;
+            state.y = ty;
+            state.z = tz;
+        }
+    }
+
+    Ok(ExtractedPhysicsStream {
+        segments,
+        overrides,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4841,5 +5874,57 @@ mod tests {
         assert_eq!(VerifyPolicy::parse(br#"{"amsMaxRetractionMm": 0.0}"#), Err("bad_policy"));
         assert_eq!(VerifyPolicy::parse(br#"{"amsMaxRetractionMm": -5.0}"#), Err("bad_policy"));
         assert!(VerifyPolicy::parse(br#"{"firmwareRetractMm": 0.8, "allowMultiTool": true}"#).is_ok());
+    }
+
+    #[test]
+    fn eof_xy_only_g28_parking_passes_while_midprint_and_z_homing_g28_fail() {
+        let policy = VerifyPolicy::a1_mini_pla();
+        let e20 = 20.0 * (0.42 * 0.20) / policy.filament_area_mm2();
+        let header = format!(
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\n\
+             G28\nG0 X60 Y60 Z0.200 F6000\nG1 X80 Y60 E{e20:.5} F1800\n"
+        );
+
+        // 1. Standard Marlin/Cura end-of-print X/Y parking (`G28 X0`, `G28 Y0`, `G28 X0 Y0`) MUST PASS.
+        for park in ["G28 X0\nM84\n", "G28 Y0\nM84\n", "G28 X0\nG28 Y0\nM84\n"] {
+            let gcode = format!("{header}G0 Z5.0 F6000\n{park}");
+            let rep = verify_gcode(&gcode, &policy, None);
+            assert_eq!(
+                rep.verdict,
+                Verdict::Pass,
+                "EOF XY-only park `{park}` must not false-fail; findings={:?}",
+                rep.findings
+            );
+        }
+
+        // 2. Mid-print `G28 X0` BEFORE further deposition without mesh restore MUST FAIL.
+        let mid_xy = format!(
+            "{header}G28 X0\nG0 X60 Y60 Z0.400 F6000\nG1 X80 Y60 E{e20:.5} F1800\nM84\n"
+        );
+        let rep_mid = verify_gcode(&mid_xy, &policy, None);
+        assert_eq!(rep_mid.verdict, Verdict::Fail);
+        assert!(
+            rep_mid
+                .findings
+                .iter()
+                .any(|f| f.code == "mid_print_g28_mesh_wipe"),
+            "mid-print G28 X0 before further deposition must fail: {:?}",
+            rep_mid.findings
+        );
+
+        // 3. EOF Z-homing `G28` or `G28 Z0` without mesh restore MUST FAIL.
+        for z_home in ["G28\nM84\n", "G28 Z0\nM84\n", "G28 X0\nG28 Z0\nM84\n"] {
+            let gcode = format!("{header}{z_home}");
+            let rep_z = verify_gcode(&gcode, &policy, None);
+            assert_eq!(rep_z.verdict, Verdict::Fail, "EOF Z-homing `{z_home}` must fail");
+            assert!(
+                rep_z
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "mid_print_g28_mesh_wipe"),
+                "EOF Z-homing `{z_home}` must emit mid_print_g28_mesh_wipe: {:?}",
+                rep_z.findings
+            );
+        }
     }
 }

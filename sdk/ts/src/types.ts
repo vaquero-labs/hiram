@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generated deterministically by hiram-gateway::codegen from hiram-wire::CATALOG.
 export const API_VERSION = "0.0.3-beta" as const;
-export const OPENAPI_31_SHA256 = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e" as const;
-export const OPENAPI_32_SHA256 = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba" as const;
-export const CATALOG_SHA256 = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3" as const;
+export const OPENAPI_31_SHA256 = "4d3bb43d047b8d85594a026088ecc2bb6851eade46d66f24f6a897a6cd4bfe6c" as const;
+export const OPENAPI_32_SHA256 = "bfd9a28e9c22a2f62d7b172c238a487980a78a3ae46a0ec5550950e905a2ad7e" as const;
+export const CATALOG_SHA256 = "9173d6b372b5726c742ab9c2364fa9ab3932509141d6df23738571116dd9fe00" as const;
 
 export interface CatalogOperation {
   readonly id: string;
@@ -24,6 +24,7 @@ export const CATALOG_OPERATIONS: readonly CatalogOperation[] = [
   { id: "cam.verify.v2", method: "POST", path: "/v2/cam/verify", sseOnly: false },
   { id: "fdm.slice", method: "POST", path: "/v1/fdm/slice", sseOnly: false },
   { id: "fdm.verify", method: "POST", path: "/v1/fdm/verify", sseOnly: false },
+  { id: "fdm.verify.v2", method: "POST", path: "/v2/fdm/verify", sseOnly: false },
   { id: "operations.lookup", method: "GET", path: "/v1/async/operations/{key}", sseOnly: false },
   { id: "operations.cancel", method: "POST", path: "/v1/async/operations/{key}/cancel", sseOnly: false },
   { id: "operations.receipt", method: "GET", path: "/v1/async/operations/{key}/receipt", sseOnly: false },

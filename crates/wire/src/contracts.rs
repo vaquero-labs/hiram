@@ -66,6 +66,19 @@ pub const VERIFY_FDM: Wire = Wire {
     output: VERIFY_FDM_MAX_OUTPUT,
 };
 
+pub const VERIFY_FDM_V2: Wire = Wire {
+    uploads: &[
+        ("gcode", VERIFY_FDM_MAX_INPUT),
+        ("package", VERIFY_FDM_MAX_INPUT),
+        ("bgcode", VERIFY_FDM_MAX_INPUT),
+        ("policy", MAX_HEADER),
+        ("cad_spec", VERIFY_FDM_MAX_INPUT),
+        ("reference", VERIFY_FDM_MAX_INPUT),
+    ],
+    roles: &["findings", "canonical", "telemetry"],
+    output: VERIFY_FDM_MAX_OUTPUT,
+};
+
 pub const CAM: Wire = Wire {
     uploads: &[("step", CAM_MAX_INPUT), ("plan", CAM_MAX_INPUT)],
     roles: &["program", "setup", "simulation"],
@@ -349,6 +362,28 @@ impl VerifyFdmPins {
         [&self.worker_sha256, &self.interpreter_sha256, &self.rules_sha256]
             .iter()
             .all(|s| digest(s))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmV2Pins {
+    pub worker_sha256: String,
+    pub interpreter_sha256: String,
+    pub rules_sha256: String,
+    pub kernel_abi_sha256: String,
+}
+
+impl VerifyFdmV2Pins {
+    pub fn valid(&self) -> bool {
+        [
+            &self.worker_sha256,
+            &self.interpreter_sha256,
+            &self.rules_sha256,
+            &self.kernel_abi_sha256,
+        ]
+        .iter()
+        .all(|s| digest(s))
     }
 }
 
@@ -781,12 +816,157 @@ impl VerifyFdmManifest {
     }
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VerifyFdmV2Manifest {
+    pub kind: String,
+    pub pins: VerifyFdmV2Pins,
+    pub policy: Blob,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub gcode: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub package: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub bgcode: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub cad_spec: Option<Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub reference: Option<Blob>,
+}
+
+impl VerifyFdmV2Manifest {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() > MAX_HEADER || !object(data, false) {
+            return Err("bad_manifest");
+        }
+        let m: Self = serde_json::from_slice(data).map_err(|_| "bad_manifest")?;
+        if m.kind != "verify-fdm.v2" || !m.pins.valid() || m.policy.bytes > MAX_HEADER {
+            return Err("bad_manifest");
+        }
+        let primary_count =
+            usize::from(m.gcode.is_some()) + usize::from(m.package.is_some()) + usize::from(m.bgcode.is_some());
+        if primary_count != 1 {
+            return Err("bad_manifest");
+        }
+        let inputs: Vec<&Blob> = [
+            Some(&m.policy),
+            m.gcode.as_ref(),
+            m.package.as_ref(),
+            m.bgcode.as_ref(),
+            m.cad_spec.as_ref(),
+            m.reference.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut sizes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if !digest(&input.sha256) {
+                return Err("bad_manifest");
+            }
+            sizes.push(input.bytes);
+        }
+        checked_aggregate_bytes(&sizes, VERIFY_FDM_MAX_INPUT).map_err(|_| "bad_manifest")?;
+        Ok(m)
+    }
+
+    pub fn parse_raw(data: &[u8]) -> Result<RawContract<Self>> {
+        let parsed = Self::parse(data)?;
+        Ok(RawContract::new(data.to_vec(), parsed))
+    }
+
+    pub fn verify(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        if r.state != "succeeded" || r.code != "ok" || r.execution == 0 {
+            return Err("bad_receipt");
+        }
+        if !self.pins_match(r.pins.get()) {
+            return Err("bad_receipt");
+        }
+        let artifacts = parse_artifacts(r.artifacts)?;
+        VERIFY_FDM_V2.artifacts(&artifacts)
+    }
+
+    pub fn verify_terminal(&self, data: &[u8], job: &Value) -> Result<()> {
+        let r = self.verify_common(data, job)?;
+        match r.state.as_str() {
+            "succeeded" => {
+                if r.code != "ok" || r.execution == 0 || !self.pins_match(r.pins.get()) {
+                    return Err("bad_receipt");
+                }
+                let artifacts = parse_artifacts(r.artifacts)?;
+                VERIFY_FDM_V2.artifacts(&artifacts)
+            }
+            "failed" => {
+                if r.code == "ok"
+                    || r.code == "cancelled"
+                    || !identifier(&r.code)
+                    || r.execution == 0
+                    || !r.artifacts.is_empty()
+                    || !self.pins_match(r.pins.get())
+                {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            "cancelled" => {
+                if r.code != "cancelled" || !r.artifacts.is_empty() {
+                    return Err("bad_receipt");
+                }
+                if r.execution == 0 {
+                    if r.pins.get() != "null" && !self.pins_match(r.pins.get()) {
+                        return Err("bad_receipt");
+                    }
+                    if job["revision"].as_u64() == Some(1) && r.pins.get() != "null" {
+                        return Err("bad_receipt");
+                    }
+                } else if !self.pins_match(r.pins.get()) {
+                    return Err("bad_receipt");
+                }
+                Ok(())
+            }
+            _ => Err("bad_receipt"),
+        }
+    }
+
+    fn pins_match(&self, raw: &str) -> bool {
+        raw.starts_with('{')
+            && serde_json::from_str::<VerifyFdmV2Pins>(raw).is_ok_and(|p| p == self.pins)
+    }
+
+    fn verify_common<'a>(&self, data: &'a [u8], job: &Value) -> Result<CamReceipt<'a>> {
+        if data.len() > MAX_HEADER || !object(data, true) {
+            return Err("bad_receipt");
+        }
+        let r: CamReceipt<'a> = serde_json::from_slice(data).map_err(|_| "bad_receipt")?;
+        if r.v != 1
+            || r.kind != "verify-fdm.v2"
+            || r.finished_at.is_empty()
+            || !identifier(&r.authority)
+            || !identifier(&r.key)
+            || !identifier(&r.job_id)
+            || !digest(&r.manifest_sha256)
+            || job["authority"] != r.authority
+            || job["key"] != r.key
+            || job["jobId"] != r.job_id
+            || job["manifestSha256"] != r.manifest_sha256
+            || job["state"] != r.state
+            || job["code"] != r.code
+            || job["execution"] != r.execution
+        {
+            return Err("bad_receipt");
+        }
+        Ok(r)
+    }
+}
+
 /// Unified manifest parser supporting all v1 and Wave 2 job kinds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnyManifest {
     Slice(SliceManifest),
     Cam(CamManifest),
     VerifyFdm(VerifyFdmManifest),
+    VerifyFdmV2(VerifyFdmV2Manifest),
 }
 
 impl AnyManifest {
@@ -797,6 +977,9 @@ impl AnyManifest {
         if let Ok(fdm) = VerifyFdmManifest::parse(data) {
             return Ok(Self::VerifyFdm(fdm));
         }
+        if let Ok(fdm_v2) = VerifyFdmV2Manifest::parse(data) {
+            return Ok(Self::VerifyFdmV2(fdm_v2));
+        }
         CamManifest::parse(data).map(Self::Cam)
     }
 
@@ -805,6 +988,7 @@ impl AnyManifest {
             Self::Slice(_) => SLICE,
             Self::Cam(m) => m.wire(),
             Self::VerifyFdm(_) => VERIFY_FDM,
+            Self::VerifyFdmV2(_) => VERIFY_FDM_V2,
         }
     }
 
@@ -813,6 +997,7 @@ impl AnyManifest {
             Self::Slice(_) => "slice.v1",
             Self::Cam(m) => m.kind_name(),
             Self::VerifyFdm(_) => "verify-fdm.v1",
+            Self::VerifyFdmV2(_) => "verify-fdm.v2",
         }
     }
 
@@ -821,6 +1006,7 @@ impl AnyManifest {
             Self::Slice(m) => m.verify(receipt_bytes, job),
             Self::Cam(m) => m.verify(receipt_bytes, job),
             Self::VerifyFdm(m) => m.verify(receipt_bytes, job),
+            Self::VerifyFdmV2(m) => m.verify(receipt_bytes, job),
         }
     }
 
@@ -829,6 +1015,7 @@ impl AnyManifest {
             Self::Slice(m) => m.verify_terminal(receipt_bytes, job),
             Self::Cam(m) => m.verify_terminal(receipt_bytes, job),
             Self::VerifyFdm(m) => m.verify_terminal(receipt_bytes, job),
+            Self::VerifyFdmV2(m) => m.verify_terminal(receipt_bytes, job),
         }
     }
 }
@@ -1793,5 +1980,79 @@ mod wave2_tests {
         }))
         .unwrap();
         assert_eq!(VerifyV2Policy::parse(&preview_policy), Err("preview_only_model"));
+    }
+
+    #[test]
+    fn verify_fdm_v2_manifest_enforces_3way_xor_and_terminal_receipt() {
+        let valid_bytes = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v2",
+            "pins": {
+                "workerSha256": hex64('1'),
+                "interpreterSha256": hex64('2'),
+                "rulesSha256": hex64('3'),
+                "kernelAbiSha256": hex64('4')
+            },
+            "policy": {"sha256": hex64('c'), "bytes": 200},
+            "bgcode": {"sha256": hex64('d'), "bytes": 4096},
+            "cadSpec": {"sha256": hex64('e'), "bytes": 512}
+        }))
+        .unwrap();
+        let m = VerifyFdmV2Manifest::parse(&valid_bytes).unwrap();
+        let any = AnyManifest::parse(&valid_bytes).unwrap();
+        assert_eq!(any.kind_name(), "verify-fdm.v2");
+        assert_eq!(any.wire(), VERIFY_FDM_V2);
+
+        // Two primary inputs rejected
+        let two = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v2",
+            "pins": m.pins,
+            "policy": {"sha256": hex64('c'), "bytes": 200},
+            "gcode": {"sha256": hex64('a'), "bytes": 1024},
+            "bgcode": {"sha256": hex64('d'), "bytes": 4096}
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmV2Manifest::parse(&two), Err("bad_manifest"));
+
+        // Zero primary inputs rejected
+        let zero = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v2",
+            "pins": m.pins,
+            "policy": {"sha256": hex64('c'), "bytes": 200}
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmV2Manifest::parse(&zero), Err("bad_manifest"));
+
+        // Succeeded terminal receipt must contain findings + canonical + telemetry roles
+        let msha = crate::validate::sha256_hex(&valid_bytes);
+        let job = json!({
+            "authority": "orca-verify-v2-1",
+            "key": "fdm-v2-1",
+            "jobId": "j-v2-1",
+            "manifestSha256": msha,
+            "state": "succeeded",
+            "execution": 1,
+            "code": "ok"
+        });
+        let receipt = serde_json::to_vec(&json!({
+            "v": 1,
+            "authority": "orca-verify-v2-1",
+            "key": "fdm-v2-1",
+            "jobId": "j-v2-1",
+            "manifestSha256": msha,
+            "state": "succeeded",
+            "execution": 1,
+            "code": "ok",
+            "kind": "verify-fdm.v2",
+            "pins": m.pins,
+            "finishedAt": "2027-01-01T12:00:00Z",
+            "artifacts": [
+                {"role": "findings", "sha256": hex64('f'), "bytes": 120},
+                {"role": "canonical", "sha256": hex64('9'), "bytes": 240},
+                {"role": "telemetry", "sha256": hex64('8'), "bytes": 80}
+            ]
+        }))
+        .unwrap();
+        assert!(m.verify(&receipt, &job).is_ok());
+        assert!(m.verify_terminal(&receipt, &job).is_ok());
     }
 }

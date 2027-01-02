@@ -1,8 +1,8 @@
 {
   "apiVersion": "0.0.3-beta",
   "digests": {
-    "openapi-3.1.json": "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e",
-    "openapi-3.2.json": "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba",
+    "openapi-3.1.json": "4d3bb43d047b8d85594a026088ecc2bb6851eade46d66f24f6a897a6cd4bfe6c",
+    "openapi-3.2.json": "bfd9a28e9c22a2f62d7b172c238a487980a78a3ae46a0ec5550950e905a2ad7e",
     "schemas/ack-operation-request.schema.json": "35adbc90b2fbb43058f2d243eb0e3b9bd2374f7fe992058f6ed1b194623f5c8e",
     "schemas/advertised-operation.schema.json": "cc8b86bdee2d884afad06ebb5061eebfb01be5345b8d5d5aa0c964ffd27f5b66",
     "schemas/analysis-pins.schema.json": "1f63681cc68c6fdbaeccb9bbe4d60bd1a1d11c89dd195a0953e825f38d55405f",
@@ -21,6 +21,8 @@
     "schemas/fdm-slice-request.schema.json": "0fe836144d7c12a7021c7f8ae43810b26748854a227687e2be97b31c1a402cef",
     "schemas/fdm-verify-projection.schema.json": "d81316c749d1d3ad1e2de555704297c402edf90f408372d8e685207eee0bb9f3",
     "schemas/fdm-verify-request.schema.json": "859ba49c6722af0e7a4cc5d93a0a73d4916fef61ba3fc66182ed43f52522e20f",
+    "schemas/fdm-verify-v2-projection.schema.json": "d306d0ae6e3c608683212b565f671fecea5798359b95223524bbe4a632e05c93",
+    "schemas/fdm-verify-v2-request.schema.json": "348c21ebf62b6a16832d3089dbd360d7a09dc15658ee98a320de4c3acde61998",
     "schemas/file-analyze-request.schema.json": "710473b724bde96d6571c257a0816ded74aeb48662e65c1ee4a9e7cce9d00950",
     "schemas/file-center-of-mass-request.schema.json": "5280bb8411f2304b8051236ac8bd1e4621cf43cd202a599009a9c03868d31bbd",
     "schemas/file-convert-request.schema.json": "a91670a31b84355e3df0fc97cdf672b5ce4efaef404ee9aa4db266ad2793967f",
@@ -40,6 +42,7 @@
     "schemas/surface-area-projection.schema.json": "46fe8210644ec6ed73a3e89db9c5db3589bea07f5d7ec2ed497b1341a5776b55",
     "schemas/unavailable-operation.schema.json": "d7f6b8e6839aac31f5c437e1cb4ee6b9ef77b892bcb37873e428a4eb0ef8cd5b",
     "schemas/verify-fdm-pins.schema.json": "70bf54d462357f20db903f1fff7328516cd4cc4209eca8b191e7f5b1311b8d07",
+    "schemas/verify-fdm-v2-pins.schema.json": "1edb80b080b52ed747640a02215cdaffe02e037f748378b31040910436beff59",
     "schemas/verify-pins.schema.json": "0372f5929df9aa36c3ebc1b1bba187ff6325f83d4dd5d0bc623b61cf09bc9071",
     "schemas/verify-v2-pins.schema.json": "12a6c06b4c322d2c229db80b213b8ed48686fb6e87310eed6149be440ae475f7",
     "schemas/volume-projection.schema.json": "702c15897c5f24fd20848b4ad0e71397809cb5e8705185342960dbba6c914e2c"
@@ -164,6 +167,17 @@
       "method": "POST",
       "path": "/v1/fdm/verify",
       "profile": "orca-verify",
+      "requiresIdempotencyKey": true,
+      "sseOnly": false
+    },
+    {
+      "group": "fdm_printing",
+      "id": "fdm.verify.v2",
+      "jobKind": "verify-fdm.v2",
+      "mcpTool": "hiram_fdm_verify_v2",
+      "method": "POST",
+      "path": "/v2/fdm/verify",
+      "profile": "orca-verify-v2",
       "requiresIdempotencyKey": true,
       "sseOnly": false
     },

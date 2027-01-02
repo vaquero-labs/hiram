@@ -44,14 +44,13 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::f64::consts::{LOG2_E, PI, SQRT_2};
+use core::f64::consts::{PI, SQRT_2};
 
 use crate::KERNEL_ABI_ID;
 use crate::budget::{KernelBudget, KernelFault, KernelResult};
 use crate::canonical::{CanonJson, canonical_f64, sha256_hex, verification_content_sha256};
 use crate::math::{
-    CANONICAL_QNAN_F64_BITS, canonicalize_nan_f64, cr_ceil, cr_cos, cr_floor, cr_hypot, cr_sin,
-    cr_sqrt,
+    cr_ceil, cr_cos, cr_exp, cr_floor, cr_hypot, cr_ln, cr_powf_pos, cr_sin, cr_sqrt,
 };
 use crate::nc::Verdict;
 
@@ -68,13 +67,8 @@ pub const MAX_OCCUPANCY_GRID_DIM: usize = 560;
 /// Maximum findings retained per severity bucket to bound report memory.
 const MAX_FINDINGS_PER_BUCKET: usize = 128;
 
-// Cody-Waite hi/lo split of ln(2):
-// LN2_HI has bottom 20 mantissa bits zero so `k * LN2_HI` is exact for |k| <= 1075.
-const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
-const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
-
 // =============================================================================
-// 0. Isolated `#![no_std]` Transcendental Wrappers (Wave-2 `cr_exp`/`cr_ln` hook)
+// 0. Deterministic `#![no_std]` Elementary Wrappers (`<= 0.5 ULP` `crate::math`)
 // =============================================================================
 
 #[inline]
@@ -95,137 +89,11 @@ fn kernel_round(x: f64) -> f64 {
 }
 
 #[inline]
-fn scale_pow2(val: f64, k: i32) -> f64 {
-    if k > 1023 {
-        let p1 = f64::from_bits(((512 + 1023) as u64) << 52);
-        let p2 = f64::from_bits((((k - 512) + 1023) as u64) << 52);
-        (val * p1) * p2
-    } else if k < -1022 {
-        let p1 = f64::from_bits(((-512 + 1023) as u64) << 52);
-        let rem = k + 512;
-        if rem < -1022 {
-            let p2 = f64::from_bits(((-512 + 1023) as u64) << 52);
-            let p3 = f64::from_bits((((rem + 512) + 1023) as u64) << 52);
-            ((val * p1) * p2) * p3
-        } else {
-            let p2 = f64::from_bits(((rem + 1023) as u64) << 52);
-            (val * p1) * p2
-        }
-    } else {
-        let p = f64::from_bits(((k + 1023) as u64) << 52);
-        val * p
-    }
-}
-
-/// Isolated `exp(x)` wrapper for Tier-B thermal physics.
-/// Wave 1 uses a pure `#![no_std]` Cody-Waite range-reduced degree-16 Taylor
-/// evaluation (~1 ULP across binary64); Wave 2 swaps directly to `crate::math::cr_exp`.
-#[inline]
-fn kernel_exp(x: f64) -> f64 {
-    if x.is_nan() {
-        return canonicalize_nan_f64(x);
-    }
-    if x == 0.0 {
-        return 1.0;
-    }
-    if x >= 709.782_712_893_384 {
-        return f64::INFINITY;
-    }
-    if x <= -745.133_219_101_941_2 {
-        return 0.0;
-    }
-    let k = kernel_round(x * LOG2_E) as i32;
-    let kf = k as f64;
-    let r = (x - kf * LN2_HI) - kf * LN2_LO;
-
-    // Degree-16 Horner evaluation of sum_{n=0}^{16} r^n / n! on |r| <= ln(2)/2.
-    let mut p = 1.0 / 20_922_789_888_000.0; // 1/16!
-    p = 1.0 / 1_307_674_368_000.0 + r * p; // 1/15!
-    p = 1.0 / 87_178_291_200.0 + r * p; // 1/14!
-    p = 1.0 / 6_227_020_800.0 + r * p; // 1/13!
-    p = 1.0 / 479_001_600.0 + r * p; // 1/12!
-    p = 1.0 / 39_916_800.0 + r * p; // 1/11!
-    p = 1.0 / 3_628_800.0 + r * p; // 1/10!
-    p = 1.0 / 362_880.0 + r * p; // 1/9!
-    p = 1.0 / 40_320.0 + r * p; // 1/8!
-    p = 1.0 / 5_040.0 + r * p; // 1/7!
-    p = 1.0 / 720.0 + r * p; // 1/6!
-    p = 1.0 / 120.0 + r * p; // 1/5!
-    p = 1.0 / 24.0 + r * p; // 1/4!
-    p = 1.0 / 6.0 + r * p; // 1/3!
-    p = 0.5 + r * p; // 1/2!
-    p = 1.0 + r * p; // 1/1!
-    p = 1.0 + r * p; // 1/0!
-
-    scale_pow2(p, k)
-}
-
-/// Isolated `ln(x)` wrapper for Tier-B thermal physics.
-/// Wave 1 uses a pure `#![no_std]` mantissa range reduction to `[sqrt(1/2), sqrt(2)]`
-/// plus odd-power artanh series (~1 ULP across binary64); Wave 2 swaps directly
-/// to `crate::math::cr_ln`.
-#[inline]
-fn kernel_ln(x: f64) -> f64 {
-    if x.is_nan() {
-        return canonicalize_nan_f64(x);
-    }
-    if x < 0.0 {
-        return f64::from_bits(CANONICAL_QNAN_F64_BITS);
-    }
-    if x == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if x.is_infinite() {
-        return f64::INFINITY;
-    }
-    if x == 1.0 {
-        return 0.0;
-    }
-
-    let mut v = x;
-    let mut e_bias = 0i32;
-    if (v.to_bits() >> 52) == 0 {
-        // Normalize subnormal inputs by scaling by 2^54.
-        v *= f64::from_bits(((54 + 1023) as u64) << 52);
-        e_bias = -54;
-    }
-    let b = v.to_bits();
-    let mut e = ((b >> 52) as i32) - 1023 + e_bias;
-    let mut m = f64::from_bits((b & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-    if m >= SQRT_2 {
-        m *= 0.5;
-        e += 1;
-    }
-
-    // u = (m - 1) / (m + 1), |u| <= 3 - 2*sqrt(2) ~= 0.17157, u^2 <= 0.02944.
-    let u = (m - 1.0) / (m + 1.0);
-    let u2 = u * u;
-    let mut p = 1.0 / 23.0;
-    p = 1.0 / 21.0 + u2 * p;
-    p = 1.0 / 19.0 + u2 * p;
-    p = 1.0 / 17.0 + u2 * p;
-    p = 1.0 / 15.0 + u2 * p;
-    p = 1.0 / 13.0 + u2 * p;
-    p = 1.0 / 11.0 + u2 * p;
-    p = 1.0 / 9.0 + u2 * p;
-    p = 1.0 / 7.0 + u2 * p;
-    p = 1.0 / 5.0 + u2 * p;
-    p = 1.0 / 3.0 + u2 * p;
-    p = 1.0 + u2 * p;
-
-    let ln_m = 2.0 * u * p;
-    let ef = e as f64;
-    ef * LN2_HI + (ln_m + ef * LN2_LO)
-}
-
-#[inline]
 fn pow_convection(f: f64) -> f64 {
     if f <= 0.0 {
         0.0
-    } else if f == 1.0 {
-        1.0
     } else {
-        kernel_exp(0.65 * kernel_ln(f))
+        cr_powf_pos(f, 0.65)
     }
 }
 
@@ -1820,7 +1688,7 @@ pub fn material_min_weld_time_s(t_glass_c: f64) -> f64 {
 /// Heated-bed boundary layer equilibrium temperature (°C) at height `z_mm`.
 #[inline]
 pub fn equilibrium_temp_c(z_mm: f64, t_amb: f64, t_bed: f64) -> f64 {
-    t_amb + kernel_exp(-z_mm.max(0.0) / 1.2) * (t_bed - t_amb)
+    t_amb + cr_exp(-z_mm.max(0.0) / 1.2) * (t_bed - t_amb)
 }
 
 /// Single vertical deposited solid Z-interval in an XY grid cell.
@@ -2538,7 +2406,7 @@ pub fn verify_thermal_and_collision(
                         let t_eq = equilibrium_temp_c(weld_sub_z, mat.t_ambient_c, t_bed);
                         let t_sub = t_eq
                             + (weld_sub_temp - t_eq)
-                                * kernel_exp(-dt_sub / weld_sub_tau.max(0.5));
+                                * cr_exp(-dt_sub / weld_sub_tau.max(0.5));
                         dep_temp = 0.80 * t_noz + 0.20 * t_sub;
                         backed_samples += 1;
 
@@ -2552,7 +2420,7 @@ pub fn verify_thermal_and_collision(
                             } else if t_eq >= mat.t_glass_c {
                                 f64::INFINITY
                             } else {
-                                tau_new * kernel_ln((t_int - t_eq) / (mat.t_glass_c - t_eq))
+                                tau_new * cr_ln((t_int - t_eq) / (mat.t_glass_c - t_eq))
                             };
                             if t_above_tg < t_weld_min {
                                 quenched_samples += 1;

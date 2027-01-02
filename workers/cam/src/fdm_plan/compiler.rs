@@ -1692,21 +1692,30 @@ fn format_fan_cmd(firmware: FirmwareType, pwm: u8) -> String {
 }
 
 fn parse_m106_pwm(line: &str) -> Option<u8> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with("M106") {
+    let code = line.split(';').next().unwrap_or("").trim();
+    let mut toks = code.split_whitespace();
+    let cmd = toks.next()?;
+    if !cmd.eq_ignore_ascii_case("M106") {
         return None;
     }
-    for tok in trimmed.split_whitespace().skip(1) {
-        if tok.starts_with(';') {
-            break;
-        }
-        if let Some(rest) = tok.strip_prefix('S')
+    let mut pwm: Option<u8> = None;
+    for tok in toks {
+        if let Some(rest) = tok.strip_prefix('P').or_else(|| tok.strip_prefix('p')) {
+            let Ok(idx) = rest.parse::<f64>() else {
+                return None;
+            };
+            // Isolate part-cooling fan (P0 / omitted P / Bambu P1) from aux (P2),
+            // chamber (P3), or other auxiliary fans (matching `orca`'s M106 P<idx> isolation).
+            if !(idx >= 0.0 && (idx - idx.round()).abs() < 1e-9 && (idx.round() as u32) <= 1) {
+                return None;
+            }
+        } else if let Some(rest) = tok.strip_prefix('S').or_else(|| tok.strip_prefix('s'))
             && let Ok(val) = rest.parse::<f64>()
         {
-            return Some(val.clamp(0.0, 255.0).round() as u8);
+            pwm = Some(val.clamp(0.0, 255.0).round() as u8);
         }
     }
-    None
+    pwm
 }
 
 /// Pass 4: Backward time-integrated `M106` fan look-ahead pre-ramp injection.
@@ -2923,5 +2932,100 @@ pub fn compile_program(program: &Program, config: &CompilerConfig) -> CompileOut
         resolved_nodes: nodes,
         stats,
         gcode_sha256,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fdm_plan::ir::Provenance;
+
+    #[test]
+    fn parse_m106_pwm_ignores_aux_and_chamber_fans_p2_p3() {
+        assert_eq!(parse_m106_pwm("M106 S200"), Some(200));
+        assert_eq!(parse_m106_pwm("M106 P0 S150 ; part fan"), Some(150));
+        assert_eq!(parse_m106_pwm("M106 P1 S255 ; Bambu part fan"), Some(255));
+        assert_eq!(parse_m106_pwm("M106 S180 P1"), Some(180));
+        // Aux (P2), chamber (P3), and other non-part indices must be ignored regardless of token order.
+        assert_eq!(parse_m106_pwm("M106 P2 S255 ; aux fan"), None);
+        assert_eq!(parse_m106_pwm("M106 S255 P2"), None);
+        assert_eq!(parse_m106_pwm("M106 P3 S128 ; chamber fan"), None);
+        assert_eq!(parse_m106_pwm("M106 P4 S64"), None);
+        assert_eq!(parse_m106_pwm("M1060 S255"), None);
+    }
+
+    #[test]
+    fn macro_and_passthrough_aux_chamber_m106_do_not_clobber_cur_fan_pwm() {
+        let mut recipe_half = ProcessRecipe::default();
+        recipe_half.fan_speed = 50.0; // PWM 128
+
+        // Use z = 0.6 (above first-layer zero-fan rule) and disable auto-cooling scaling
+        // so the compiler targets exact PWM 128 (`M106 P1 S128`) on all 3 segments.
+        let seg1 = IRNode::Extrude(ExtrudePath {
+            points: vec![[10.0, 10.0, 0.6], [30.0, 10.0, 0.6]],
+            role: Role::OuterWall,
+            recipe: recipe_half.clone(),
+            provenance: Provenance::default(),
+            closed: false,
+            stress_direction: None,
+            contracts: Vec::new(),
+            tool_normals: None,
+            segment_flow_scale: None,
+            arcs: Vec::new(),
+        });
+        let aux_macro = IRNode::Macro(MacroEvent {
+            gcode: "M106 P2 S255 ; aux full blast".into(),
+            comment: "aux fan".into(),
+            provenance: Provenance::default(),
+        });
+        let seg2 = IRNode::Extrude(ExtrudePath {
+            points: vec![[30.0, 10.0, 0.6], [50.0, 10.0, 0.6]],
+            role: Role::OuterWall,
+            recipe: recipe_half.clone(),
+            provenance: Provenance::default(),
+            closed: false,
+            stress_direction: None,
+            contracts: Vec::new(),
+            tool_normals: None,
+            segment_flow_scale: None,
+            arcs: Vec::new(),
+        });
+        let chamber_passthrough = IRNode::RawPassthrough {
+            lines: vec!["M106 P3 S0 ; chamber off".into()],
+            label: "chamber_fan".into(),
+        };
+        let seg3 = IRNode::Extrude(ExtrudePath {
+            points: vec![[50.0, 10.0, 0.6], [70.0, 10.0, 0.6]],
+            role: Role::OuterWall,
+            recipe: recipe_half,
+            provenance: Provenance::default(),
+            closed: false,
+            stress_direction: None,
+            contracts: Vec::new(),
+            tool_normals: None,
+            segment_flow_scale: None,
+            arcs: Vec::new(),
+        });
+
+        let program = Program::new(
+            vec![seg1, aux_macro, seg2, chamber_passthrough, seg3],
+            MachineProfile::bambu_a1_mini(),
+        );
+        let mut cfg = CompilerConfig::default();
+        cfg.enable_cooling_pass = false;
+        let out = compile_program(&program, &cfg);
+        // Part-cooling fan `M106 P1 S128` must be emitted only once (before seg1),
+        // NOT re-emitted after either `M106 P2 S255` (Macro) or `M106 P3 S0` (RawPassthrough).
+        let part_fan_cmds: Vec<&String> = out
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("M106 P1 S128"))
+            .collect();
+        assert_eq!(
+            part_fan_cmds.len(),
+            1,
+            "aux/chamber M106 P2/P3 must not clobber cur_fan_pwm; lines={:?}",
+            out.lines
+        );
     }
 }

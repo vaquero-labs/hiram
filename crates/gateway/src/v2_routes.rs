@@ -4,7 +4,10 @@ use crate::flight::{FlightService, FlightTicketRequest};
 use crate::http::{HttpRequest, write_error, write_json};
 use crate::service::{GatewayService, PrincipalPolicy, ServiceError};
 use crate::ws::{WsReactor, WsReactorConfig};
-use hiram_wire::{CAM_MAX_INPUT, CamVerifyV2Request, Labels, base64_decode, object};
+use hiram_wire::{
+    CAM_MAX_INPUT, CamVerifyV2Request, FdmVerifyV2Request, Labels, VERIFY_FDM_MAX_INPUT,
+    base64_decode, object,
+};
 use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -112,6 +115,69 @@ pub fn handle_v2_route(
                 r.model_reference,
                 r.dexel_pitch_mm,
                 reference,
+                r.pins,
+                labels,
+            )
+        });
+        match res {
+            Ok(out) => {
+                let loc = out.operation.links.self_href.clone();
+                write_json(&mut stream, out.http_status, &[("Location", &loc)], &out.operation);
+            }
+            Err(e) => write_error(&mut stream, &e),
+        }
+        return;
+    }
+
+    // 3b. `POST /v2/fdm/verify` (verify-fdm.v2: physics + GPU Split-Trust + bgcode).
+    if req.method == "POST" && req.path == "/v2/fdm/verify" {
+        let key = req.header("idempotency-key");
+        let res = parse_strict_json::<FdmVerifyV2Request>(&req.body).and_then(|r| {
+            let gcode = match r.gcode_base64 {
+                Some(ref b64) => Some(
+                    base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                        .map_err(|e| ServiceError::new(400, e, "invalid gcodeBase64", false))?,
+                ),
+                None => None,
+            };
+            let pkg = match r.package_base64 {
+                Some(ref b64) => Some(
+                    base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                        .map_err(|e| ServiceError::new(400, e, "invalid packageBase64", false))?,
+                ),
+                None => None,
+            };
+            let bgcode = match r.bgcode_base64 {
+                Some(ref b64) => Some(
+                    base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                        .map_err(|e| ServiceError::new(400, e, "invalid bgcodeBase64", false))?,
+                ),
+                None => None,
+            };
+            let reference = match r.reference_base64 {
+                Some(ref b64) => Some(
+                    base64_decode(b64, VERIFY_FDM_MAX_INPUT)
+                        .map_err(|e| ServiceError::new(400, e, "invalid referenceBase64", false))?,
+                ),
+                None => None,
+            };
+            let labels = Labels { tags: r.tags, metadata: r.metadata };
+            service.submit_fdm_verify_v2(
+                &principal,
+                key,
+                gcode,
+                pkg,
+                bgcode,
+                r.cad_spec,
+                reference,
+                r.policy,
+                r.dialect.as_deref(),
+                r.machine_profile.as_deref(),
+                r.strict_flow,
+                r.treat_thermal_warnings_as_fail,
+                r.slice_receipt_sha256.as_deref(),
+                r.expected_gcode_sha256.as_deref(),
+                r.expected_effective_settings_sha256.as_deref(),
                 r.pins,
                 labels,
             )

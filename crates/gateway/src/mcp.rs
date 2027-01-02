@@ -145,6 +145,7 @@ impl McpServer {
                 "cam.verify" if op.ready => Some("hiram_cam_verify"),
                 "fdm.slice" if op.ready => Some("hiram_fdm_slice"),
                 "fdm.verify" if op.ready => Some("hiram_fdm_verify"),
+                "fdm.verify.v2" if op.ready => Some("hiram_fdm_verify_v2"),
                 "operations.lookup" => Some("hiram_operation_lookup"),
                 "operations.receipt" => Some("hiram_operation_receipt"),
                 "operations.cancel" => Some("hiram_operation_cancel"),
@@ -313,6 +314,39 @@ impl McpServer {
                         "referenceBase64": { "type": "string" },
                         "policy": { "type": "object" },
                         "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                        "sliceReceiptSha256": { "type": "string" },
+                        "expectedGcodeSha256": { "type": "string" },
+                        "expectedEffectiveSettingsSha256": { "type": "string" },
+                        "wait": { "type": "boolean", "default": true }
+                    }
+                }),
+            ),
+            (
+                "hiram_fdm_verify_v2",
+                "Independently verify FDM G-code, .gcode.3mf, or .bgcode with deterministic physics and GPU Split-Trust nozzle-cone screening. Never authorizes unattended production.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key"],
+                    "properties": {
+                        "key": { "type": "string" },
+                        "gcodeHandle": { "type": "string" },
+                        "gcodeBase64": { "type": "string" },
+                        "packageHandle": { "type": "string" },
+                        "packageBase64": { "type": "string" },
+                        "bgcodeHandle": { "type": "string" },
+                        "bgcodeBase64": { "type": "string" },
+                        "cadSpec": { "type": "object" },
+                        "referenceHandle": { "type": "string" },
+                        "referenceBase64": { "type": "string" },
+                        "policy": { "type": "object" },
+                        "dialect": { "type": "string", "enum": ["marlin", "klipper"] },
+                        "machineProfile": {
+                            "type": "string",
+                            "enum": ["bambu_a1_mini", "bambu_p1s", "voron_24_klipper", "prusa_mk4", "elegoo_cc2_cosmos"]
+                        },
+                        "strictFlow": { "type": "boolean" },
+                        "treatThermalWarningsAsFail": { "type": "boolean" },
                         "sliceReceiptSha256": { "type": "string" },
                         "expectedGcodeSha256": { "type": "string" },
                         "expectedEffectiveSettingsSha256": { "type": "string" },
@@ -632,6 +666,80 @@ impl McpServer {
                     reference.as_deref(),
                     policy,
                     dialect,
+                    slice_rcpt,
+                    exp_gcode,
+                    exp_settings,
+                )?)
+            }
+            "hiram_fdm_verify_v2" => {
+                let key = args["key"].as_str().ok_or("missing `key`")?;
+                let gcode = if args.get("gcodeHandle").is_some() || args.get("gcodeBase64").is_some() {
+                    Some(self.resolve_bytes(
+                        args,
+                        "gcodeHandle",
+                        "gcodeBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let package = if args.get("packageHandle").is_some() || args.get("packageBase64").is_some() {
+                    Some(self.resolve_bytes(
+                        args,
+                        "packageHandle",
+                        "packageBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let bgcode = if args.get("bgcodeHandle").is_some() || args.get("bgcodeBase64").is_some() {
+                    Some(self.resolve_bytes(
+                        args,
+                        "bgcodeHandle",
+                        "bgcodeBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let reference = if args.get("referenceHandle").is_some()
+                    || args.get("referenceBase64").is_some()
+                {
+                    Some(self.resolve_bytes(
+                        args,
+                        "referenceHandle",
+                        "referenceBase64",
+                        hiram_wire::VERIFY_FDM_MAX_INPUT,
+                    )?)
+                } else {
+                    None
+                };
+                let cad_spec = args.get("cadSpec");
+                let policy = args.get("policy");
+                let dialect = args.get("dialect").and_then(Value::as_str);
+                let machine_profile = args.get("machineProfile").and_then(Value::as_str);
+                let strict_flow = args.get("strictFlow").and_then(Value::as_bool);
+                let treat_thermal = args
+                    .get("treatThermalWarningsAsFail")
+                    .and_then(Value::as_bool);
+                let slice_rcpt = args.get("sliceReceiptSha256").and_then(Value::as_str);
+                let exp_gcode = args.get("expectedGcodeSha256").and_then(Value::as_str);
+                let exp_settings = args
+                    .get("expectedEffectiveSettingsSha256")
+                    .and_then(Value::as_str);
+                finish(self.client.fdm_verify_v2(
+                    key,
+                    gcode.as_deref(),
+                    package.as_deref(),
+                    bgcode.as_deref(),
+                    cad_spec,
+                    reference.as_deref(),
+                    policy,
+                    dialect,
+                    machine_profile,
+                    strict_flow,
+                    treat_thermal,
                     slice_rcpt,
                     exp_gcode,
                     exp_settings,

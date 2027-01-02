@@ -23,7 +23,7 @@ func TestCatalogAndByteVerification(t *testing.T) {
 			t.Fatal("operations.events must be SSEOnly")
 		}
 	}
-	for _, req := range []string{"file.volume", "file.mass", "file.center_of_mass", "file.convert", "cam.verify", "cam.verify.v2", "fdm.slice", "fdm.verify", "operations.events"} {
+	for _, req := range []string{"file.volume", "file.mass", "file.center_of_mass", "file.convert", "cam.verify", "cam.verify.v2", "fdm.slice", "fdm.verify", "fdm.verify.v2", "operations.events"} {
 		if !found[req] {
 			t.Fatalf("missing expected catalog operation %s", req)
 		}

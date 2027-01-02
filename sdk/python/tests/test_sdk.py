@@ -30,6 +30,7 @@ class HiramPythonSdkTest(unittest.TestCase):
             "cam.verify.v2",
             "fdm.slice",
             "fdm.verify",
+            "fdm.verify.v2",
             "operations.events",
         ):
             self.assertIn(op_id, ids)

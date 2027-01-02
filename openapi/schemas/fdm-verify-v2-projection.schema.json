@@ -1,0 +1,124 @@
+{
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/fdm-verify-v2-projection.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "authorizesProduction": {
+      "const": false,
+      "type": "boolean"
+    },
+    "canonicalRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "checks": {
+      "type": "object"
+    },
+    "dialect": {
+      "enum": [
+        "marlin",
+        "klipper"
+      ],
+      "type": "string"
+    },
+    "exclusionZoneViolations": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "findingsRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "gcodeSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "inputKind": {
+      "enum": [
+        "gcode",
+        "package",
+        "bgcode"
+      ],
+      "type": "string"
+    },
+    "inputSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "kernelAbi": {
+      "type": "string"
+    },
+    "kind": {
+      "const": "fdm_verify_v2",
+      "type": "string"
+    },
+    "kinematicsSummary": {
+      "type": "object"
+    },
+    "measuredTemperatureKnown": {
+      "const": false,
+      "type": "boolean"
+    },
+    "physicalDepositionKnown": {
+      "const": false,
+      "type": "boolean"
+    },
+    "receiptSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "stabilitySummary": {
+      "type": "object"
+    },
+    "telemetryRoleSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "thermalSummary": {
+      "type": "object"
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "verificationContentSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "warningsCount": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "witnessesCount": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "kind",
+    "verdict",
+    "dialect",
+    "kernelAbi",
+    "inputKind",
+    "inputSha256",
+    "gcodeSha256",
+    "verificationContentSha256",
+    "checks",
+    "witnessesCount",
+    "warningsCount",
+    "exclusionZoneViolations",
+    "measuredTemperatureKnown",
+    "physicalDepositionKnown",
+    "authorizesProduction",
+    "findingsRoleSha256",
+    "canonicalRoleSha256",
+    "telemetryRoleSha256",
+    "receiptSha256"
+  ],
+  "title": "FdmVerifyV2Projection",
+  "type": "object"
+}

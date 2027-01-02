@@ -1149,6 +1149,22 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn fdm_verify_v2(&self, key: &str, gcode: Option<&[u8]>, package: Option<&[u8]>, bgcode: Option<&[u8]>, options: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = options.and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some(g) = gcode {
+            obj.insert("gcodeBase64".into(), json!(base64_encode(g)));
+        }
+        if let Some(p) = package {
+            obj.insert("packageBase64".into(), json!(base64_encode(p)));
+        }
+        if let Some(b) = bgcode {
+            obj.insert("bgcodeBase64".into(), json!(base64_encode(b)));
+        }
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v2/fdm/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn lookup_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}"), &[], None, &[])?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
@@ -1346,6 +1362,7 @@ fn sdk_metadata_and_byte_verification() {
         "cam.verify.v2",
         "fdm.slice",
         "fdm.verify",
+        "fdm.verify.v2",
     ] {
         assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == required), "missing {required}");
     }
@@ -2171,6 +2188,29 @@ class HiramClient:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def fdm_verify_v2(
+        self,
+        key: str,
+        gcode_bytes: Optional[bytes] = None,
+        package_bytes: Optional[bytes] = None,
+        bgcode_bytes: Optional[bytes] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = dict(options or {})
+        if gcode_bytes is not None:
+            payload["gcodeBase64"] = base64.b64encode(gcode_bytes).decode("ascii")
+        if package_bytes is not None:
+            payload["packageBase64"] = base64.b64encode(package_bytes).decode("ascii")
+        if bgcode_bytes is not None:
+            payload["bgcodeBase64"] = base64.b64encode(bgcode_bytes).decode("ascii")
+        _, _, raw = self._http.request(
+            "POST",
+            "/v2/fdm/verify",
+            headers={"Content-Type": "application/json", "Idempotency-Key": key},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        return json.loads(raw.decode("utf-8"))
+
     def lookup_operation(self, key: str) -> Dict[str, Any]:
         _, _, raw = self._http.request("GET", f"/v1/async/operations/{key}")
         return json.loads(raw.decode("utf-8"))
@@ -2287,6 +2327,7 @@ class HiramPythonSdkTest(unittest.TestCase):
             "cam.verify.v2",
             "fdm.slice",
             "fdm.verify",
+            "fdm.verify.v2",
             "operations.events",
         ):
             self.assertIn(op_id, ids)
@@ -3219,6 +3260,23 @@ func (c *Client) FdmVerify(key string, gcode, pkg []byte, policy map[string]any)
 	return c.postOp("/v1/fdm/verify", key, payload)
 }
 
+func (c *Client) FdmVerifyV2(key string, gcode, pkg, bgcode []byte, options map[string]any) (*AsyncOperationResponse, error) {
+	payload := map[string]any{}
+	for k, v := range options {
+		payload[k] = v
+	}
+	if len(gcode) > 0 {
+		payload["gcodeBase64"] = base64.StdEncoding.EncodeToString(gcode)
+	}
+	if len(pkg) > 0 {
+		payload["packageBase64"] = base64.StdEncoding.EncodeToString(pkg)
+	}
+	if len(bgcode) > 0 {
+		payload["bgcodeBase64"] = base64.StdEncoding.EncodeToString(bgcode)
+	}
+	return c.postOp("/v2/fdm/verify", key, payload)
+}
+
 func (c *Client) LookupOperation(key string) (*AsyncOperationResponse, error) {
 	_, _, raw, err := c.tx.do("GET", "/v1/async/operations/"+key, nil, nil)
 	if err != nil {
@@ -3367,7 +3425,7 @@ func TestCatalogAndByteVerification(t *testing.T) {
 			t.Fatal("operations.events must be SSEOnly")
 		}
 	}
-	for _, req := range []string{"file.volume", "file.mass", "file.center_of_mass", "file.convert", "cam.verify", "cam.verify.v2", "fdm.slice", "fdm.verify", "operations.events"} {
+	for _, req := range []string{"file.volume", "file.mass", "file.center_of_mass", "file.convert", "cam.verify", "cam.verify.v2", "fdm.slice", "fdm.verify", "fdm.verify.v2", "operations.events"} {
 		if !found[req] {
 			t.Fatalf("missing expected catalog operation %s", req)
 		}
@@ -4280,6 +4338,35 @@ export class HiramClient {
     return this.postOp("/v1/fdm/verify", key, payload);
   }
 
+  fdmVerifyV2(
+    key: string,
+    options: {
+      gcodeBytes?: Uint8Array;
+      packageBytes?: Uint8Array;
+      bgcodeBytes?: Uint8Array;
+      cadSpec?: Record<string, unknown>;
+      policy?: Record<string, unknown>;
+      dialect?: string;
+      machineProfile?: string;
+      strictFlow?: boolean;
+      treatThermalWarningsAsFail?: boolean;
+    },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {};
+    if (options.gcodeBytes) payload["gcodeBase64"] = toBase64(options.gcodeBytes);
+    if (options.packageBytes) payload["packageBase64"] = toBase64(options.packageBytes);
+    if (options.bgcodeBytes) payload["bgcodeBase64"] = toBase64(options.bgcodeBytes);
+    if (options.cadSpec) payload["cadSpec"] = options.cadSpec;
+    if (options.policy) payload["policy"] = options.policy;
+    if (options.dialect) payload["dialect"] = options.dialect;
+    if (options.machineProfile) payload["machineProfile"] = options.machineProfile;
+    if (options.strictFlow !== undefined) payload["strictFlow"] = options.strictFlow;
+    if (options.treatThermalWarningsAsFail !== undefined) {
+      payload["treatThermalWarningsAsFail"] = options.treatThermalWarningsAsFail;
+    }
+    return this.postOp("/v2/fdm/verify", key, payload);
+  }
+
   async lookupOperation(key: string): Promise<AsyncOperationResponse> {
     const res = await this.tx.request("GET", `/v1/async/operations/${key}`);
     return decodeJson<AsyncOperationResponse>(res.bytes);
@@ -4401,6 +4488,7 @@ test("catalog metadata and byte verification", () => {
     "cam.verify.v2",
     "fdm.slice",
     "fdm.verify",
+    "fdm.verify.v2",
     "operations.events",
   ]) {
     assert.ok(ids.has(required), `missing ${required}`);

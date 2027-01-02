@@ -25,6 +25,7 @@ test("catalog metadata and byte verification", () => {
     "cam.verify.v2",
     "fdm.slice",
     "fdm.verify",
+    "fdm.verify.v2",
     "operations.events",
   ]) {
     assert.ok(ids.has(required), `missing ${required}`);

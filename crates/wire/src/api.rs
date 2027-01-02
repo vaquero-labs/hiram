@@ -1,7 +1,7 @@
 //! Unified Hiram HTTP/REST API DTOs shared across gateway, CLI, MCP, and generated SDKs.
 use crate::contracts::{
-    AnalysisPins, AnalysisV2Pins, DensitySpecDto, SlicePins, VerifyFdmPins, VerifyPins,
-    VerifyV2Pins,
+    AnalysisPins, AnalysisV2Pins, DensitySpecDto, SlicePins, VerifyFdmPins, VerifyFdmV2Pins,
+    VerifyPins, VerifyV2Pins,
 };
 use crate::envelope::{Artifact, Metadata};
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,43 @@ pub struct FdmVerifyRequest {
     pub metadata: Metadata,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FdmVerifyV2Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcode_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgcode_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_spec: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_flow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treat_thermal_warnings_as_fail: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_gcode_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_effective_settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<VerifyFdmV2Pins>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Metadata::is_empty")]
+    pub metadata: Metadata,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AckOperationRequest {
@@ -385,6 +422,36 @@ pub struct FdmVerifyProjection {
     pub authorizes_production: bool,
     pub findings_role_sha256: String,
     pub report_role_sha256: String,
+    pub receipt_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FdmVerifyV2Projection {
+    pub kind: String,
+    pub verdict: String,
+    pub dialect: String,
+    pub kernel_abi: String,
+    pub input_kind: String,
+    pub input_sha256: String,
+    pub gcode_sha256: String,
+    pub verification_content_sha256: String,
+    pub checks: Value,
+    pub witnesses_count: usize,
+    pub warnings_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_summary: Option<Value>,
+    pub exclusion_zone_violations: u32,
+    pub measured_temperature_known: bool,
+    pub physical_deposition_known: bool,
+    pub authorizes_production: bool,
+    pub findings_role_sha256: String,
+    pub canonical_role_sha256: String,
+    pub telemetry_role_sha256: String,
     pub receipt_sha256: String,
 }
 

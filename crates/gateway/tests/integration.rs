@@ -2095,3 +2095,314 @@ fn projected_measurements_round_trip_to_the_worker_value() {
         assert_eq!(projection.parse::<f64>().unwrap().to_bits(), value.to_bits());
     }
 }
+
+fn make_fdm_verify_v2_mock(authority: &str, verdict: &'static str) -> Arc<Mutex<MockWorkerState>> {
+    let pins = json!({
+        "workerSha256": "1".repeat(64),
+        "interpreterSha256": "2".repeat(64),
+        "rulesSha256": "3".repeat(64),
+        "kernelAbiSha256": "4".repeat(64)
+    });
+    let pins_clone = pins.clone();
+    Arc::new(Mutex::new(MockWorkerState::new(
+        authority,
+        "verify-fdm.v2",
+        pins,
+        move |_key, manifest_bytes, _uploads| {
+            let m: Value = serde_json::from_slice(manifest_bytes).unwrap();
+            let (input_kind, input_sha) = if let Some(g) = m.get("gcode") {
+                ("gcode", g["sha256"].as_str().unwrap().to_string())
+            } else if let Some(p) = m.get("package") {
+                ("package", p["sha256"].as_str().unwrap().to_string())
+            } else {
+                ("bgcode", m["bgcode"]["sha256"].as_str().unwrap().to_string())
+            };
+            let pol_sha = m["policy"]["sha256"].as_str().unwrap().to_string();
+            let canonical_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify-fdm.canonical.v2",
+                "kernelAbi": "hiram-verify-kernel-v1",
+                "dialect": "marlin",
+                "gcodeSha256": input_sha,
+                "policySha256": pol_sha,
+                "cadSpecSha256": "0".repeat(64),
+                "verdict": verdict,
+                "checks": {
+                    "baseline_modal": verdict,
+                    "kinematics_and_flow_slew": "pass",
+                    "thermal_weld_and_slump": "pass",
+                    "mechanical_stability": "pass",
+                    "exclusion_zones": "pass",
+                    "nozzle_collision": "pass",
+                    "support_and_overhang": "pass",
+                    "cad_sdf_conformance": "pass"
+                },
+                "witnesses": [],
+                "warnings": [],
+                "kinematicsSummary": {
+                    "segmentCount": 4,
+                    "totalTimeS": 2.5,
+                    "peakVolumetricFlowMm3S": 9.4,
+                    "peakFlowSlewMm3S2": 18.0,
+                    "stutterClusterCount": 0
+                },
+                "thermalSummary": {
+                    "minLayerTimeS": 12.0,
+                    "maxOverheatTempC": 52.0,
+                    "minInterfaceTempC": 122.0,
+                    "coldWeldRatio": 0.0,
+                    "thermalSlumpCount": 0
+                },
+                "stabilitySummary": {
+                    "comMm": [0.0, 0.0, 0.2],
+                    "footprintMarginMm": 10.0,
+                    "maxSafeBedAccelMmS2": 5000.0
+                },
+                "exclusionZoneViolations": 0,
+                "measuredTemperatureKnown": false,
+                "physicalDepositionKnown": false,
+                "authorizesProduction": false
+            }))
+            .unwrap();
+            let content_sha = sha256_hex(&canonical_bytes);
+            let findings_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify-fdm.findings.v2",
+                "kernelAbi": "hiram-verify-kernel-v1",
+                "dialect": "marlin",
+                "inputKind": input_kind,
+                "inputSha256": input_sha,
+                "gcodeSha256": input_sha,
+                "policySha256": pol_sha,
+                "cadSpecSha256": "0".repeat(64),
+                "pins": pins_clone,
+                "verdict": verdict,
+                "verificationContentSha256": content_sha,
+                "checks": {
+                    "baseline_modal": verdict,
+                    "kinematics_and_flow_slew": "pass",
+                    "thermal_weld_and_slump": "pass",
+                    "mechanical_stability": "pass",
+                    "exclusion_zones": "pass",
+                    "nozzle_collision": "pass",
+                    "support_and_overhang": "pass",
+                    "cad_sdf_conformance": "pass"
+                },
+                "witnesses": [],
+                "warnings": [],
+                "exclusionZoneViolations": 0,
+                "measuredTemperatureKnown": false,
+                "physicalDepositionKnown": false,
+                "authorizesProduction": false
+            }))
+            .unwrap();
+            let telemetry_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "kind": "verify-fdm.telemetry.v2",
+                "verificationContentSha256": content_sha,
+                "backend": "cpu_fallback",
+                "gpuVendor": null,
+                "gpuAdapter": null,
+                "elapsedMs": 1.2,
+                "gpuCandidateCount": 0,
+                "cpuConfirmedCount": 0,
+                "cpuDiscardedFalsePositives": 0,
+                "kernelFuelConsumed": 512,
+                "kernelPeakMemoryBytes": 4096
+            }))
+            .unwrap();
+            BTreeMap::from([
+                ("findings".into(), findings_bytes),
+                ("canonical".into(), canonical_bytes),
+                ("telemetry".into(), telemetry_bytes),
+            ])
+        },
+    )))
+}
+
+#[test]
+fn fdm_verify_v2_route_bgcode_independence_and_mcp_end_to_end() {
+    let dir = temp_dir("fdm-verify-v2-e2e");
+    let mock = Arc::new(MockTransport::default());
+    let orca = make_orca_mock("orca-v2-test-auth");
+    let orca_v2 = make_fdm_verify_v2_mock("orca-verify-v2-auth", "pass");
+    mock.register("mock://orca", orca);
+    // Keep orca-verify-v2 offline initially to confirm independence from orca.
+
+    let alice = PrincipalPolicy {
+        name: "alice".into(),
+        token: "alice-fdm-v2-token-1234567890".into(),
+        allowed_profiles: ["orca", "orca-verify-v2"].into_iter().map(String::from).collect(),
+    };
+    let bob = PrincipalPolicy {
+        name: "bob".into(),
+        token: "bob-fdm-v2-token-0987654321".into(),
+        allowed_profiles: ["orca"].into_iter().map(String::from).collect(),
+    };
+    let svc = Arc::new(GatewayService::new(
+        RouteStore::open(&dir.join("router.db")).unwrap(),
+        mock.clone(),
+        GatewayConfig {
+            principals: vec![alice.clone(), bob.clone()],
+            profile_endpoints: BTreeMap::from([
+                ("orca".into(), "mock://orca".into()),
+                ("orca-verify-v2".into(), "mock://orca-verify-v2".into()),
+            ]),
+            recovery_endpoints: BTreeMap::new(),
+        },
+    ));
+    let mut server = start_server(
+        svc,
+        HttpServerOptions {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let alice_client = GatewayClient::new(server.base_url(), &alice.token).unwrap();
+    let bob_client = GatewayClient::new(server.base_url(), &bob.token).unwrap();
+
+    // Offline orca-verify-v2 returns 503 while fdm.slice remains healthy
+    let offline_err = alice_client
+        .fdm_verify_v2(
+            "v2-offline-1",
+            Some(b"G21\nG90\n"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("marlin"),
+            Some("bambu_a1_mini"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(offline_err.contains("HTTP 503"), "expected 503, got: {offline_err}");
+
+    // Bring orca-verify-v2 online
+    mock.register("mock://orca-verify-v2", orca_v2);
+
+    // Unscoped principal bob gets 403 Forbidden
+    let bob_err = bob_client
+        .fdm_verify_v2(
+            "v2-bob-403",
+            Some(b"G21\nG90\n"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(bob_err.contains("HTTP 403"), "expected 403, got: {bob_err}");
+
+    // Multiple primary inputs rejected with 400
+    let xor_err = alice_client
+        .fdm_verify_v2(
+            "v2-xor-400",
+            Some(b"G21\n"),
+            None,
+            Some(b"GCDE\x01\x00\x00\x00\x01\x00"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(xor_err.contains("HTTP 400"), "expected 400, got: {xor_err}");
+
+    // Valid bgcode submission succeeds and projects verify-fdm.canonical.v2 invariants
+    let bg_op = alice_client
+        .fdm_verify_v2(
+            "v2-bg-ok-1",
+            None,
+            None,
+            Some(b"GCDE\x01\x00\x00\x00\x01\x00payload"),
+            None,
+            None,
+            None,
+            Some("marlin"),
+            Some("bambu_a1_mini"),
+            Some(true),
+            Some(false),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(bg_op.status, "succeeded");
+    let proj = bg_op.projection.as_ref().unwrap();
+    assert_eq!(proj["kind"], "fdm_verify_v2");
+    assert_eq!(proj["verdict"], "pass");
+    assert_eq!(proj["inputKind"], "bgcode");
+    assert_eq!(proj["kernelAbi"], "hiram-verify-kernel-v1");
+    assert_eq!(proj["authorizesProduction"], false);
+    assert_eq!(proj["measuredTemperatureKnown"], false);
+    assert_eq!(proj["physicalDepositionKnown"], false);
+    assert_eq!(proj["exclusionZoneViolations"], 0);
+
+    // Fetch canonical + telemetry artifacts and confirm content hash alignment
+    let (canon_bytes, _) = alice_client.get_artifact("v2-bg-ok-1", "canonical").unwrap();
+    assert_eq!(sha256_hex(&canon_bytes), proj["verificationContentSha256"].as_str().unwrap());
+
+    // MCP exposes `hiram_fdm_verify_v2` and executes it cleanly
+    let allow_root = dir.join("mcp-v2");
+    fs::create_dir_all(&allow_root).unwrap();
+    fs::write(allow_root.join("plate.bgcode"), b"GCDE\x01\x00\x00\x00\x01\x00payload").unwrap();
+    let mcp = McpServer::new(alice_client, Some(allow_root)).unwrap();
+    let list = mcp
+        .handle_raw_line(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string())
+        .unwrap();
+    let names: BTreeSet<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains("hiram_fdm_verify_v2"), "missing hiram_fdm_verify_v2 in MCP tools");
+
+    let mcp_call = mcp
+        .handle_raw_line(
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{
+                    "name":"hiram_fdm_verify_v2",
+                    "arguments":{
+                        "key":"mcp-fdm-v2-1",
+                        "bgcodeHandle":"plate.bgcode",
+                        "dialect":"marlin",
+                        "machineProfile":"bambu_a1_mini"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(mcp_call["result"]["isError"], false);
+    assert_eq!(mcp_call["result"]["structuredContent"]["projection"]["kind"], "fdm_verify_v2");
+    assert_eq!(
+        mcp_call["result"]["structuredContent"]["projection"]["authorizesProduction"],
+        false
+    );
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(dir);
+}

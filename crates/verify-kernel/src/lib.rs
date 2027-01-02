@@ -45,7 +45,8 @@ pub use fdm_physics::{
 };
 pub use math::{
     CANONICAL_QNAN_F32_BITS, CANONICAL_QNAN_F64_BITS, canonicalize_nan_f32, canonicalize_nan_f64,
-    cr_acos, cr_asin, cr_atan2, cr_ceil, cr_cos, cr_floor, cr_hypot, cr_rem_euclid, cr_sin, cr_sqrt,
+    cr_acos, cr_asin, cr_atan2, cr_ceil, cr_cos, cr_exp, cr_floor, cr_hypot, cr_ln, cr_powf_pos,
+    cr_rem_euclid, cr_sin, cr_sqrt,
 };
 pub use nc::{
     ArcAxisExtrema, ArcGeometry, BoundVerdict, BoundsMm, CertifiedInterval, FixtureBox,

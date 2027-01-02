@@ -970,6 +970,198 @@
         },
         "type": "object"
       },
+      "FdmVerifyV2Projection": {
+        "additionalProperties": false,
+        "properties": {
+          "authorizesProduction": {
+            "const": false,
+            "type": "boolean"
+          },
+          "canonicalRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "checks": {
+            "type": "object"
+          },
+          "dialect": {
+            "enum": [
+              "marlin",
+              "klipper"
+            ],
+            "type": "string"
+          },
+          "exclusionZoneViolations": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findingsRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "gcodeSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "inputKind": {
+            "enum": [
+              "gcode",
+              "package",
+              "bgcode"
+            ],
+            "type": "string"
+          },
+          "inputSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "kernelAbi": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "fdm_verify_v2",
+            "type": "string"
+          },
+          "kinematicsSummary": {
+            "type": "object"
+          },
+          "measuredTemperatureKnown": {
+            "const": false,
+            "type": "boolean"
+          },
+          "physicalDepositionKnown": {
+            "const": false,
+            "type": "boolean"
+          },
+          "receiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "stabilitySummary": {
+            "type": "object"
+          },
+          "telemetryRoleSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "thermalSummary": {
+            "type": "object"
+          },
+          "verdict": {
+            "enum": [
+              "pass",
+              "fail",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "verificationContentSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "warningsCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "witnessesCount": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "verdict",
+          "dialect",
+          "kernelAbi",
+          "inputKind",
+          "inputSha256",
+          "gcodeSha256",
+          "verificationContentSha256",
+          "checks",
+          "witnessesCount",
+          "warningsCount",
+          "exclusionZoneViolations",
+          "measuredTemperatureKnown",
+          "physicalDepositionKnown",
+          "authorizesProduction",
+          "findingsRoleSha256",
+          "canonicalRoleSha256",
+          "telemetryRoleSha256",
+          "receiptSha256"
+        ],
+        "type": "object"
+      },
+      "FdmVerifyV2Request": {
+        "additionalProperties": false,
+        "properties": {
+          "bgcodeBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "cadSpec": {
+            "type": "object"
+          },
+          "dialect": {
+            "enum": [
+              "marlin",
+              "klipper"
+            ],
+            "type": "string"
+          },
+          "expectedEffectiveSettingsSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "expectedGcodeSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "gcodeBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "machineProfile": {
+            "enum": [
+              "bambu_a1_mini",
+              "bambu_p1s",
+              "voron_24_klipper",
+              "prusa_mk4",
+              "elegoo_cc2_cosmos"
+            ],
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "packageBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "pins": {
+            "$ref": "#/components/schemas/VerifyFdmV2Pins"
+          },
+          "policy": {
+            "type": "object"
+          },
+          "referenceBase64": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "sliceReceiptSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "strictFlow": {
+            "type": "boolean"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/Identifier"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "treatThermalWarningsAsFail": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "FileAnalyzeRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1662,6 +1854,30 @@
           "workerSha256",
           "interpreterSha256",
           "rulesSha256"
+        ],
+        "type": "object"
+      },
+      "VerifyFdmV2Pins": {
+        "additionalProperties": false,
+        "properties": {
+          "interpreterSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "kernelAbiSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "rulesSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          },
+          "workerSha256": {
+            "$ref": "#/components/schemas/Sha256Hex"
+          }
+        },
+        "required": [
+          "workerSha256",
+          "interpreterSha256",
+          "rulesSha256",
+          "kernelAbiSha256"
         ],
         "type": "object"
       },
@@ -4316,6 +4532,161 @@
             "coverage",
             "motion",
             "report"
+          ],
+          "units": "mm"
+        }
+      }
+    },
+    "/v2/fdm/verify": {
+      "post": {
+        "description": "Submits verify-fdm.v2 to the isolated orca-verify-v2 profile (independent of OrcaSlicer / fdm.slice) and returns findings, deterministic canonical (verify-fdm.canonical.v2), and execution telemetry artifacts. Never authorizes unattended production.",
+        "operationId": "fdm.verify.v2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FdmVerifyV2Request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Completed idempotent replay or synchronous wait result."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncOperationResponse"
+                }
+              }
+            },
+            "description": "Operation reserved and admitted or reconciled on original authority.",
+            "headers": {
+              "Location": {
+                "description": "Authoritative async operation lookup path.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request syntax, headers, or payload bounds."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Principal lacks capability scope or attempted cross-principal key read."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Operation key not found for principal."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Idempotency key conflict, receipt mismatch, or integrity hold."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Semantic domain or format-pair validation error (e.g. invalid_geometry, preview_only_model, digest_mismatch)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Worker profile unavailable or transient storage pressure."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Independently verify FDM G-code, .gcode.3mf, or .bgcode with deterministic physics and GPU Split-Trust nozzle-cone screening",
+        "tags": [
+          "fdm_printing"
+        ],
+        "x-hiram": {
+          "errorCodes": [
+            "bad_request",
+            "bad_policy",
+            "digest_mismatch",
+            "invalid_archive",
+            "unauthorized",
+            "forbidden",
+            "key_conflict",
+            "profile_unavailable",
+            "storage_pressure",
+            "busy"
+          ],
+          "fidelityClass": "independent_verification",
+          "jobKind": "verify-fdm.v2",
+          "maxInputBytes": 33554432,
+          "maxOutputBytes": 33554432,
+          "profile": "orca-verify-v2",
+          "requiredRoles": [
+            "findings",
+            "canonical",
+            "telemetry"
           ],
           "units": "mm"
         }

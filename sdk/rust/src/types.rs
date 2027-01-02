@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const API_VERSION: &str = "0.0.3-beta";
-pub const OPENAPI_31_SHA256: &str = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e";
-pub const OPENAPI_32_SHA256: &str = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba";
-pub const CATALOG_SHA256: &str = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3";
+pub const OPENAPI_31_SHA256: &str = "4d3bb43d047b8d85594a026088ecc2bb6851eade46d66f24f6a897a6cd4bfe6c";
+pub const OPENAPI_32_SHA256: &str = "bfd9a28e9c22a2f62d7b172c238a487980a78a3ae46a0ec5550950e905a2ad7e";
+pub const CATALOG_SHA256: &str = "9173d6b372b5726c742ab9c2364fa9ab3932509141d6df23738571116dd9fe00";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogOp {
@@ -30,6 +30,7 @@ pub const CATALOG_OPERATIONS: &[CatalogOp] = &[
     CatalogOp { id: "cam.verify.v2", method: "POST", path: "/v2/cam/verify", sse_only: false },
     CatalogOp { id: "fdm.slice", method: "POST", path: "/v1/fdm/slice", sse_only: false },
     CatalogOp { id: "fdm.verify", method: "POST", path: "/v1/fdm/verify", sse_only: false },
+    CatalogOp { id: "fdm.verify.v2", method: "POST", path: "/v2/fdm/verify", sse_only: false },
     CatalogOp { id: "operations.lookup", method: "GET", path: "/v1/async/operations/{key}", sse_only: false },
     CatalogOp { id: "operations.cancel", method: "POST", path: "/v1/async/operations/{key}/cancel", sse_only: false },
     CatalogOp { id: "operations.receipt", method: "GET", path: "/v1/async/operations/{key}/receipt", sse_only: false },

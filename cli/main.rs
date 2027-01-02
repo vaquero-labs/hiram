@@ -20,7 +20,7 @@ const HELP: &str = "Hiram · local manufacturing toolchain
   hiram file <command>        Analyze, measure (volume/area/mass/center-of-mass), or convert CAD files
   hiram fdm <command>         Slice 3MF plates or independently verify FDM G-code/packages via API
   hiram mcp serve             Run scoped stdio JSON-RPC MCP tool server
-  hiram orca <command>        Direct Orca worker (demo, slice, doctor, serve, verify)
+  hiram orca <command>        Direct Orca worker (demo, slice, doctor, serve, verify, verify-v2)
   hiram cam <command>         Direct CAM worker (demo, doctor, serve, analyze-v2, verify, verify-v2, notices, inventory)
   hiram cam verify <cmd>      Verify NC v1 programs (worker serve/doctor or API --program)
   hiram cam verify-v2 <cmd>   Verify NC v2 programs (worker serve/doctor or API --program)

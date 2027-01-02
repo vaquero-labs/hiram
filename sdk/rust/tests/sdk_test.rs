@@ -64,6 +64,7 @@ fn sdk_metadata_and_byte_verification() {
         "cam.verify.v2",
         "fdm.slice",
         "fdm.verify",
+        "fdm.verify.v2",
     ] {
         assert!(CATALOG_OPERATIONS.iter().any(|op| op.id == required), "missing {required}");
     }

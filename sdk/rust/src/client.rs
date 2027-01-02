@@ -153,6 +153,22 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
     }
 
+    pub fn fdm_verify_v2(&self, key: &str, gcode: Option<&[u8]>, package: Option<&[u8]>, bgcode: Option<&[u8]>, options: Option<&Value>) -> Result<AsyncOperationResponse, ClientError> {
+        let mut obj = options.and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some(g) = gcode {
+            obj.insert("gcodeBase64".into(), json!(base64_encode(g)));
+        }
+        if let Some(p) = package {
+            obj.insert("packageBase64".into(), json!(base64_encode(p)));
+        }
+        if let Some(b) = bgcode {
+            obj.insert("bgcodeBase64".into(), json!(base64_encode(b)));
+        }
+        let body = serde_json::to_vec(&Value::Object(obj)).unwrap();
+        let resp = self.transport.send("POST", "/v2/fdm/verify", &[("Idempotency-Key", key)], Some("application/json"), &body)?;
+        serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))
+    }
+
     pub fn lookup_operation(&self, key: &str) -> Result<AsyncOperationResponse, ClientError> {
         let resp = self.transport.send("GET", &format!("/v1/async/operations/{key}"), &[], None, &[])?;
         serde_json::from_slice(&resp.body).map_err(|e| decode_err(resp.status, e))

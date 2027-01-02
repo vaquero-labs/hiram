@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 API_VERSION = "0.0.3-beta"
-OPENAPI_31_SHA256 = "1ae091df01f6d795f509733713737a571498424702e8b44ba9b1f54bbc7ac50e"
-OPENAPI_32_SHA256 = "6d563b8394c7f20f3a8461d1daad7f0ba84bb0e9c7ae780e2915b279bccf12ba"
-CATALOG_SHA256 = "3a7b5fabef43156cac23cb2d3599321be82d8aa63c3d084cda1fa1bd660778b3"
+OPENAPI_31_SHA256 = "4d3bb43d047b8d85594a026088ecc2bb6851eade46d66f24f6a897a6cd4bfe6c"
+OPENAPI_32_SHA256 = "bfd9a28e9c22a2f62d7b172c238a487980a78a3ae46a0ec5550950e905a2ad7e"
+CATALOG_SHA256 = "9173d6b372b5726c742ab9c2364fa9ab3932509141d6df23738571116dd9fe00"
 
 CATALOG_OPERATIONS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("capabilities.get", "GET", "/v1/capabilities", False),
@@ -20,6 +20,7 @@ CATALOG_OPERATIONS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("cam.verify.v2", "POST", "/v2/cam/verify", False),
     ("fdm.slice", "POST", "/v1/fdm/slice", False),
     ("fdm.verify", "POST", "/v1/fdm/verify", False),
+    ("fdm.verify.v2", "POST", "/v2/fdm/verify", False),
     ("operations.lookup", "GET", "/v1/async/operations/{key}", False),
     ("operations.cancel", "POST", "/v1/async/operations/{key}/cancel", False),
     ("operations.receipt", "GET", "/v1/async/operations/{key}/receipt", False),

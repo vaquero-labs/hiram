@@ -255,6 +255,24 @@ interface types {
         labels: labels,
     }
 
+    record fdm-verify-v2-request {
+        key: identifier,
+        gcode-bytes: option<list<u8>>,
+        package-bytes: option<list<u8>>,
+        bgcode-bytes: option<list<u8>>,
+        cad-spec-json: option<string>,
+        reference-bytes: option<list<u8>>,
+        policy-json: option<string>,
+        dialect: option<string>,
+        machine-profile: option<string>,
+        strict-flow: option<bool>,
+        treat-thermal-warnings-as-fail: option<bool>,
+        slice-receipt-sha256: option<sha256-hex>,
+        expected-gcode-sha256: option<sha256-hex>,
+        expected-effective-settings-sha256: option<sha256-hex>,
+        labels: labels,
+    }
+
     record operation-snapshot {
         key: identifier,
         operation: string,
@@ -314,6 +332,7 @@ interface jobs {
         capabilities,
         fdm-slice-request,
         fdm-verify-request,
+        fdm-verify-v2-request,
         file-analyze-request,
         file-center-of-mass-request,
         file-convert-request,
@@ -396,6 +415,9 @@ interface jobs {
 
         /// `fdm.verify` (`POST /v1/fdm/verify`)
         fdm-verify: func(req: fdm-verify-request) -> result<operation, api-error>;
+
+        /// `fdm.verify.v2` (`POST /v2/fdm/verify`)
+        fdm-verify-v2: func(req: fdm-verify-v2-request) -> result<operation, api-error>;
 
         /// Re-attach to an existing caller-scoped durable binding by external key.
         open-operation: func(key: identifier) -> result<operation, api-error>;

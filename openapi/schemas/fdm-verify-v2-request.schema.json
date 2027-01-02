@@ -1,0 +1,119 @@
+{
+  "$defs": {
+    "Identifier": {
+      "description": "Opaque Hiram identifier or caller-supplied external operation key.",
+      "maxLength": 96,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]{1,96}$",
+      "type": "string"
+    },
+    "Sha256Hex": {
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "VerifyFdmV2Pins": {
+      "additionalProperties": false,
+      "properties": {
+        "interpreterSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "kernelAbiSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "rulesSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "workerSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      },
+      "required": [
+        "workerSha256",
+        "interpreterSha256",
+        "rulesSha256",
+        "kernelAbiSha256"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://hiram.local/schemas/v1/fdm-verify-v2-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bgcodeBase64": {
+      "contentEncoding": "base64",
+      "type": "string"
+    },
+    "cadSpec": {
+      "type": "object"
+    },
+    "dialect": {
+      "enum": [
+        "marlin",
+        "klipper"
+      ],
+      "type": "string"
+    },
+    "expectedEffectiveSettingsSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "expectedGcodeSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "gcodeBase64": {
+      "contentEncoding": "base64",
+      "type": "string"
+    },
+    "machineProfile": {
+      "enum": [
+        "bambu_a1_mini",
+        "bambu_p1s",
+        "voron_24_klipper",
+        "prusa_mk4",
+        "elegoo_cc2_cosmos"
+      ],
+      "type": "string"
+    },
+    "metadata": {
+      "additionalProperties": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "packageBase64": {
+      "contentEncoding": "base64",
+      "type": "string"
+    },
+    "pins": {
+      "$ref": "#/$defs/VerifyFdmV2Pins"
+    },
+    "policy": {
+      "type": "object"
+    },
+    "referenceBase64": {
+      "contentEncoding": "base64",
+      "type": "string"
+    },
+    "sliceReceiptSha256": {
+      "$ref": "#/$defs/Sha256Hex"
+    },
+    "strictFlow": {
+      "type": "boolean"
+    },
+    "tags": {
+      "items": {
+        "$ref": "#/$defs/Identifier"
+      },
+      "maxItems": 16,
+      "type": "array"
+    },
+    "treatThermalWarningsAsFail": {
+      "type": "boolean"
+    }
+  },
+  "title": "FdmVerifyV2Request",
+  "type": "object"
+}

@@ -161,6 +161,7 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         ("cam.verify.v2", "cam-verify-v2: func("),
         ("fdm.slice", "fdm-slice: func("),
         ("fdm.verify", "fdm-verify: func("),
+        ("fdm.verify.v2", "fdm-verify-v2: func("),
         ("operations.lookup", "lookup: func("),
         ("operations.cancel", "cancel: func("),
         ("operations.receipt", "get-receipt: func("),
@@ -174,10 +175,10 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         assert!(wit.contains(wit_sig), "missing WIT method `{wit_sig}` for `{op_id}`");
     }
 
-    // Verify C99 header `sdk/c/hiram.h` exposes matching C ABI v1.1 symbols for all core operations
+    // Verify C99 header `sdk/c/hiram.h` exposes matching C ABI v1.3 symbols for all core operations
     let header = fs::read_to_string(root.join("sdk/c/hiram.h")).unwrap();
     assert!(header.contains("SPDX-License-Identifier: AGPL-3.0-only"));
-    assert!(header.contains("#define HIRAM_ABI_VERSION_MINOR 2u"));
+    assert!(header.contains("#define HIRAM_ABI_VERSION_MINOR 3u"));
     for sym in [
         "hiram_abi_version_major",
         "hiram_abi_version_minor",
@@ -204,6 +205,7 @@ fn wit_interface_matches_wire_catalog_operations_errors_and_drop_invariants() {
         "hiram_submit_cam_verify_v2",
         "hiram_submit_fdm_slice",
         "hiram_submit_fdm_verify",
+        "hiram_submit_fdm_verify_v2",
         "hiram_lookup",
         "hiram_cancel",
         "hiram_read_receipt",
@@ -289,6 +291,7 @@ fn native_abi_link_map_excludes_engines_and_exports_versioned_symbols() {
         "hiram_submit_file_mass",
         "hiram_submit_file_center_of_mass",
         "hiram_submit_fdm_verify",
+        "hiram_submit_fdm_verify_v2",
         "hiram_submit_cam_verify_v2",
         "hiram_lookup",
         "hiram_read_receipt",

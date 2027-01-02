@@ -25,13 +25,19 @@
 
 use crate::nest::GantryEnvelopeUm;
 use crate::verify::{
-    BuildVolume, Dialect, KeepOutBore, Verdict, VerifyPolicy, VerifyReport, consume_retraction,
-    verify_gcode,
+    BuildVolume, Dialect, KeepOutBore, PlannerOverrides, ReferenceField, Verdict, VerifyPolicy,
+    VerifyReport, consume_retraction, decode_bgcode_checked, extract_package_gcode,
+    extract_physics_motion_stream, verify_gcode,
 };
 use hiram_runtime::platform::{
     MonitorOptions, OutputCapture, ProcessLimits, run_monitored_with_options,
 };
 use hiram_runtime::{Result, sha256};
+use hiram_verify_kernel::{
+    FdmPhysicsOptions, FdmPhysicsReport, KERNEL_ABI_ID, KernelBudget, MachineProfile,
+    PhysicsFinding, PrintheadEnvelope as KernelPrintheadEnvelope, Severity as KernelSeverity,
+    Verdict as KernelVerdict, verify_fdm_physics,
+};
 use hiram_verify_math::{cr_atan2, cr_cos, cr_hypot, cr_sin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,6 +98,8 @@ const FORBIDDEN_CANONICAL_KEYS: &[&str] = &[
     "finishedAt",
     "gpuTotalVolume01Pl",
     "jobId",
+    "kernelFuelConsumed",
+    "kernelPeakMemoryBytes",
     "key",
     "maxCommandBufferMs",
     "nozzleCpuFallbackUsed",
@@ -439,6 +447,10 @@ pub struct VerifyFdmV2Config {
     pub nozzle_grid_pitch_xy_mm: f64,
     pub nozzle_shroud_margin_mm: f64,
     pub nozzle_cpu_max_intervals: usize,
+    pub machine_profile: Option<MachineProfile>,
+    pub physics_options: FdmPhysicsOptions,
+    pub kernel_fuel_limit: u64,
+    pub kernel_memory_limit_bytes: usize,
 }
 
 impl Default for VerifyFdmV2Config {
@@ -454,6 +466,10 @@ impl Default for VerifyFdmV2Config {
             nozzle_grid_pitch_xy_mm: DEFAULT_NOZZLE_GRID_PITCH_MM,
             nozzle_shroud_margin_mm: DEFAULT_NOZZLE_SHROUD_MARGIN_MM,
             nozzle_cpu_max_intervals: DEFAULT_NOZZLE_CPU_MAX_INTERVALS,
+            machine_profile: None,
+            physics_options: FdmPhysicsOptions::default(),
+            kernel_fuel_limit: 50_000_000,
+            kernel_memory_limit_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -469,6 +485,47 @@ pub enum FdmV2CheckId {
     UnsupportedIslands,
     BoundingEnvelope,
     NozzleClearance,
+    KinematicsAndFlowSlew,
+    ThermalWeldAndSlump,
+    MechanicalStability,
+    ExclusionZones,
+}
+
+/// Canonical kinematics summary emitted by `hiram_verify_kernel::fdm_physics`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FdmV2KinematicsSummary {
+    pub total_time_s: f64,
+    pub extrude_time_s: f64,
+    pub travel_time_s: f64,
+    pub peak_flow_mm3_s: f64,
+    pub max_flow_slew_mm3_s2: f64,
+    pub stutter_ratio: f64,
+}
+
+/// Canonical Bellehumeur/Costa/Compton-Post thermal & 3D collision summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FdmV2ThermalSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_weld_strength: Option<f64>,
+    pub thermal_slump_ratio: f64,
+    pub unthrottled_slump_ratio: f64,
+    pub cold_weld_ratio: f64,
+    pub tip_collisions: u32,
+    pub shroud_collisions: u32,
+    pub lateral_collisions: u32,
+}
+
+/// Canonical mechanical stability summary (3D CoM vs Layer-1 convex hull + bed-slinger).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FdmV2StabilitySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub com_xyz: Option<[f64; 3]>,
+    pub com_outside_hull_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_slenderness: Option<f64>,
 }
 
 /// CPU-certified deterministic witness for any `verify-fdm.v2` defect.
@@ -498,6 +555,7 @@ pub struct FdmV2Witness {
 pub struct VerifyFdmCanonicalV2 {
     pub schema_version: u32,
     pub kind: String,
+    pub kernel_abi: String,
     pub dialect: Dialect,
     pub gcode_sha256: String,
     pub policy_sha256: String,
@@ -505,10 +563,22 @@ pub struct VerifyFdmCanonicalV2 {
     pub verdict: Verdict,
     pub checks: BTreeMap<FdmV2CheckId, Verdict>,
     pub witnesses: Vec<FdmV2Witness>,
+    #[serde(default)]
+    pub warnings: Vec<FdmV2Witness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics_summary: Option<FdmV2KinematicsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_summary: Option<FdmV2ThermalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_summary: Option<FdmV2StabilitySummary>,
+    #[serde(default)]
+    pub exclusion_zone_violations: u32,
     pub layer_count: u32,
     pub depositing_segments: u32,
     pub total_commanded_volume_0_1_pl: u64,
     pub total_deposited_volume_0_1_pl: u64,
+    pub measured_temperature_known: bool,
+    pub physical_deposition_known: bool,
     pub authorizes_production: bool,
 }
 
@@ -559,6 +629,10 @@ pub struct VerifyFdmTelemetryV2 {
     pub nozzle_slab_overflow_cells: u32,
     #[serde(default)]
     pub nozzle_cpu_fallback_used: bool,
+    #[serde(default)]
+    pub kernel_fuel_consumed: u64,
+    #[serde(default)]
+    pub kernel_peak_memory_bytes: usize,
     pub verification_content_sha256: String,
 }
 
@@ -566,11 +640,13 @@ pub struct VerifyFdmTelemetryV2 {
 #[derive(Clone, Debug)]
 pub struct VerifyFdmV2Bundle {
     pub baseline: VerifyReport,
+    pub physics: FdmPhysicsReport,
     pub segments: Vec<DepositionSegment>,
     pub canonical: VerifyFdmCanonicalV2,
     pub canonical_bytes: Vec<u8>,
     pub verification_content_sha256: String,
     pub telemetry: VerifyFdmTelemetryV2,
+    pub effective_settings_sha256: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +703,9 @@ fn extract_toolpath_motions(
     let mut z = 0.0f64;
     let mut e = 0.0f64;
     let mut debt = 0.0f64;
+    let mut volumetric_e_diameter_mm: Option<f64> = None;
+    let mut in_ams = false;
+    let mut ams_pre_debt = 0.0f64;
     let mut seg_id = 0u32;
     let mut motion_id = 0u32;
     let mut layer_z_um_map: BTreeMap<i64, u32> = BTreeMap::new();
@@ -687,9 +766,89 @@ fn extract_toolpath_motions(
                 }
             }
             "G28" => {
-                x = 0.0;
-                y = 0.0;
-                z = 0.0;
+                let mut any = false;
+                let mut sx = false;
+                let mut sy = false;
+                let mut sz = false;
+                for w in words {
+                    if let Some(&b) = w.as_bytes().first() {
+                        match b.to_ascii_uppercase() {
+                            b'X' => { any = true; sx = true; }
+                            b'Y' => { any = true; sy = true; }
+                            b'Z' => { any = true; sz = true; }
+                            _ => {}
+                        }
+                    }
+                }
+                if !any || sx { x = 0.0; }
+                if !any || sy { y = 0.0; }
+                if !any || sz { z = 0.0; }
+            }
+            "G10" => {
+                let mut is_rrf = false;
+                for w in words {
+                    if let Some(&b) = w.as_bytes().first()
+                        && matches!(b.to_ascii_uppercase(), b'P' | b'R' | b'L')
+                    {
+                        is_rrf = true;
+                    }
+                }
+                if !is_rrf
+                    && let Some(retract_mm) = policy.firmware_retract_mm
+                    && let Ok((new_debt, _)) = consume_retraction(debt, -retract_mm)
+                {
+                    debt = new_debt;
+                }
+            }
+            "G11" => {
+                if let Some(retract_mm) = policy.firmware_retract_mm
+                    && let Ok((new_debt, _)) = consume_retraction(debt, retract_mm)
+                {
+                    debt = new_debt;
+                }
+            }
+            "M200" => {
+                let mut d_arg: Option<f64> = None;
+                let mut s_arg: Option<f64> = None;
+                for w in words {
+                    if w.len() >= 2
+                        && let Ok(v) = w[1..].parse::<f64>()
+                        && v.is_finite()
+                    {
+                        match w.as_bytes()[0].to_ascii_uppercase() {
+                            b'D' => d_arg = Some(v),
+                            b'S' => s_arg = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                if d_arg == Some(0.0) || s_arg == Some(0.0) {
+                    if let Some(old_d) = volumetric_e_diameter_mm.take()
+                        && e_mode == Some(AxisMode::Absolute)
+                    {
+                        e /= PI * (0.5 * old_d) * (0.5 * old_d);
+                    }
+                } else if let Some(d) = d_arg
+                    && d > 0.0
+                    && d <= 10.0
+                {
+                    if volumetric_e_diameter_mm.is_none() && e_mode == Some(AxisMode::Absolute) {
+                        e *= PI * (0.5 * d) * (0.5 * d);
+                    }
+                    volumetric_e_diameter_mm = Some(d);
+                }
+            }
+            "M620" => {
+                if !in_ams {
+                    ams_pre_debt = debt;
+                }
+                in_ams = true;
+            }
+            "M621" => {
+                if in_ams {
+                    in_ams = false;
+                    debt = debt.min(ams_pre_debt);
+                }
             }
             "G0" | "G00" | "G1" | "G01" | "G2" | "G02" | "G3" | "G03" => {
                 let is_arc = matches!(cmd_up.as_str(), "G2" | "G02" | "G3" | "G03");
@@ -699,6 +858,8 @@ fn extract_toolpath_motions(
                 let mut tz = z;
                 let mut i_off = 0.0f64;
                 let mut j_off = 0.0f64;
+                let mut has_ij = false;
+                let mut r_word: Option<f64> = None;
                 let mut e_word: Option<f64> = None;
 
                 for w in words {
@@ -715,8 +876,9 @@ fn extract_toolpath_motions(
                         b'X' => tx = if xyz_mode == AxisMode::Absolute { v } else { x + v },
                         b'Y' => ty = if xyz_mode == AxisMode::Absolute { v } else { y + v },
                         b'Z' => tz = if xyz_mode == AxisMode::Absolute { v } else { z + v },
-                        b'I' => i_off = v,
-                        b'J' => j_off = v,
+                        b'I' => { i_off = v; has_ij = true; }
+                        b'J' => { j_off = v; has_ij = true; }
+                        b'R' => r_word = Some(v),
                         b'E' => e_word = Some(v),
                         _ => {}
                     }
@@ -724,7 +886,7 @@ fn extract_toolpath_motions(
 
                 let mut deposited_e = 0.0f64;
                 if let Some(ev) = e_word {
-                    let delta_e = match e_mode.unwrap_or(AxisMode::Absolute) {
+                    let raw_delta_e = match e_mode.unwrap_or(AxisMode::Absolute) {
                         AxisMode::Absolute => {
                             let d = ev - e;
                             e = ev;
@@ -735,6 +897,12 @@ fn extract_toolpath_motions(
                             ev
                         }
                     };
+                    let delta_e = if let Some(d_vol) = volumetric_e_diameter_mm {
+                        let rv = 0.5 * d_vol;
+                        raw_delta_e / (PI * rv * rv)
+                    } else {
+                        raw_delta_e
+                    };
                     if let Ok((new_debt, eff)) = consume_retraction(debt, delta_e) {
                         debt = new_debt;
                         deposited_e = eff;
@@ -743,6 +911,29 @@ fn extract_toolpath_motions(
 
                 let xy_len = cr_hypot(tx - x, ty - y);
                 let dz_abs = (tz - z).abs();
+                let arc_center = if is_arc {
+                    if let Some(r_signed) = r_word {
+                        let r_abs = r_signed.abs();
+                        let dx = tx - x;
+                        let dy = ty - y;
+                        let chord = cr_hypot(dx, dy);
+                        if r_abs > 1e-6 && chord > 1e-6 && 2.0 * r_abs >= chord - 1e-4 {
+                            let h = (r_abs * r_abs - 0.25 * chord * chord).max(0.0).sqrt();
+                            let mx = 0.5 * (x + tx);
+                            let my = 0.5 * (y + ty);
+                            let side = if ccw == (r_signed > 0.0) { 1.0 } else { -1.0 };
+                            Some((mx + side * h * (-dy / chord), my + side * h * (dx / chord)))
+                        } else {
+                            None
+                        }
+                    } else if has_ij {
+                        Some((x + i_off, y + j_off))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if deposited_e > 1e-12 && (xy_len > 1e-9 || is_arc) {
                     let z_mid = 0.5 * (z + tz);
                     let z_um = (z_mid * 1000.0).round() as i64;
@@ -778,68 +969,68 @@ fn extract_toolpath_motions(
 
                     let total_vol = deposited_e * filament_area;
                     if is_arc {
-                        let cx = x + i_off;
-                        let cy = y + j_off;
-                        let r = cr_hypot(i_off, j_off);
-                        if r > 1e-6 {
-                            let a0 = cr_atan2(y - cy, x - cx);
-                            let a1 = cr_atan2(ty - cy, tx - cx);
-                            let mut sweep = if ccw { a1 - a0 } else { a0 - a1 };
-                            if sweep <= 1e-9 {
-                                sweep += TAU;
-                            }
-                            let arc_len = r * sweep;
-                            let width = infer_bead_width_mm(total_vol, arc_len, layer_h, policy.nozzle_diameter_mm);
-                            let steps = ((sweep / (PI / 16.0)).ceil() as usize).clamp(4, 128);
-                            let dir = if ccw { 1.0 } else { -1.0 };
-                            let sub_vol = total_vol / (steps as f64);
-                            let mut px = x;
-                            let mut py = y;
-                            let mut pz = z;
-                            for k in 1..=steps {
-                                let frac = (k as f64) / (steps as f64);
-                                let (nx, ny) = if k == steps {
-                                    (tx, ty)
-                                } else {
-                                    let ang = a0 + dir * sweep * frac;
-                                    (cx + r * cr_cos(ang), cy + r * cr_sin(ang))
-                                };
-                                let nz = z + frac * (tz - z);
-                                let cur_seg = seg_id;
-                                out.push(DepositionSegment {
-                                    seg_id: cur_seg,
-                                    line: line_no,
-                                    layer_idx,
-                                    x0: norm_zero(px),
-                                    y0: norm_zero(py),
-                                    z0: norm_zero(pz),
-                                    x1: norm_zero(nx),
-                                    y1: norm_zero(ny),
-                                    z1: norm_zero(nz),
-                                    width_mm: width,
-                                    height_mm: layer_h,
-                                    extrusion_vol_mm3: sub_vol,
-                                });
-                                motions.push(NozzleMotionSegment {
-                                    motion_id,
-                                    dep_seg_id: Some(cur_seg),
-                                    line: line_no,
-                                    layer_idx,
-                                    is_extrude: true,
-                                    x0: norm_zero(px),
-                                    y0: norm_zero(py),
-                                    z0: norm_zero(pz),
-                                    x1: norm_zero(nx),
-                                    y1: norm_zero(ny),
-                                    z1: norm_zero(nz),
-                                    width_mm: width,
-                                    height_mm: layer_h,
-                                });
-                                seg_id = seg_id.saturating_add(1);
-                                motion_id = motion_id.saturating_add(1);
-                                px = nx;
-                                py = ny;
-                                pz = nz;
+                        if let Some((cx, cy)) = arc_center {
+                            let r = cr_hypot(x - cx, y - cy);
+                            if r > 1e-6 {
+                                let a0 = cr_atan2(y - cy, x - cx);
+                                let a1 = cr_atan2(ty - cy, tx - cx);
+                                let mut sweep = if ccw { a1 - a0 } else { a0 - a1 };
+                                if sweep <= 1e-9 {
+                                    sweep += TAU;
+                                }
+                                let arc_len = r * sweep;
+                                let width = infer_bead_width_mm(total_vol, arc_len, layer_h, policy.nozzle_diameter_mm);
+                                let steps = ((sweep / (PI / 16.0)).ceil() as usize).clamp(4, 128);
+                                let dir = if ccw { 1.0 } else { -1.0 };
+                                let sub_vol = total_vol / (steps as f64);
+                                let mut px = x;
+                                let mut py = y;
+                                let mut pz = z;
+                                for k in 1..=steps {
+                                    let frac = (k as f64) / (steps as f64);
+                                    let (nx, ny) = if k == steps {
+                                        (tx, ty)
+                                    } else {
+                                        let ang = a0 + dir * sweep * frac;
+                                        (cx + r * cr_cos(ang), cy + r * cr_sin(ang))
+                                    };
+                                    let nz = z + frac * (tz - z);
+                                    let cur_seg = seg_id;
+                                    out.push(DepositionSegment {
+                                        seg_id: cur_seg,
+                                        line: line_no,
+                                        layer_idx,
+                                        x0: norm_zero(px),
+                                        y0: norm_zero(py),
+                                        z0: norm_zero(pz),
+                                        x1: norm_zero(nx),
+                                        y1: norm_zero(ny),
+                                        z1: norm_zero(nz),
+                                        width_mm: width,
+                                        height_mm: layer_h,
+                                        extrusion_vol_mm3: sub_vol,
+                                    });
+                                    motions.push(NozzleMotionSegment {
+                                        motion_id,
+                                        dep_seg_id: Some(cur_seg),
+                                        line: line_no,
+                                        layer_idx,
+                                        is_extrude: true,
+                                        x0: norm_zero(px),
+                                        y0: norm_zero(py),
+                                        z0: norm_zero(pz),
+                                        x1: norm_zero(nx),
+                                        y1: norm_zero(ny),
+                                        z1: norm_zero(nz),
+                                        width_mm: width,
+                                        height_mm: layer_h,
+                                    });
+                                    seg_id = seg_id.saturating_add(1);
+                                    motion_id = motion_id.saturating_add(1);
+                                    px = nx;
+                                    py = ny;
+                                    pz = nz;
+                                }
                             }
                         }
                     } else {
@@ -3223,16 +3414,137 @@ fn verify_nozzle_chronological_cpu(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Public Entry Point: `verify_fdm_v2`
+// 5. Public Entry Point: `verify_fdm_v2` (Unified Modal + Physics + GPU Split-Trust)
 // ---------------------------------------------------------------------------
 
-/// Execute full `verify-fdm.v2` GPU swept-bead + CAD SDF + Split-Trust nozzle-cone
-/// verification with CPU-authored canonical `verificationContentSha256` and separate
-/// `verify-fdm.telemetry.v2` sidecar.
+/// Build an effective `hiram_verify_kernel::MachineProfile` from `VerifyPolicy`,
+/// `PrintheadEnvelope`, optional explicit preset override, and captured G-code
+/// planner parameters (`M201/M203/M205/M900`, `SET_VELOCITY_LIMIT`, `SET_PRESSURE_ADVANCE`).
+pub fn resolve_machine_profile(
+    policy: &VerifyPolicy,
+    printhead: &PrintheadEnvelope,
+    explicit: Option<&MachineProfile>,
+    overrides: &PlannerOverrides,
+) -> MachineProfile {
+    let mut machine = if let Some(m) = explicit {
+        m.clone()
+    } else {
+        let bv = &policy.build_volume;
+        let sx = (bv.x_max_mm - bv.x_min_mm).abs();
+        let sy = (bv.y_max_mm - bv.y_min_mm).abs();
+        let sz = (bv.z_max_mm - bv.z_min_mm).abs();
+        let mut base = if policy.dialect == Dialect::Klipper && sx >= 280.0 {
+            MachineProfile::voron_24_klipper()
+        } else if (sx - 256.0).abs() <= 2.0 && (sy - 256.0).abs() <= 2.0 {
+            MachineProfile::bambu_p1s()
+        } else if (sx - 250.0).abs() <= 2.0 && (sy - 210.0).abs() <= 2.0 {
+            MachineProfile::prusa_mk4()
+        } else if sx >= 280.0 {
+            MachineProfile::voron_24_klipper()
+        } else {
+            MachineProfile::bambu_a1_mini()
+        };
+        base.bed_size = [sx, sy];
+        base.printable_height = sz;
+        base.origin = [
+            0.5 * (bv.x_min_mm + bv.x_max_mm),
+            0.5 * (bv.y_min_mm + bv.y_max_mm),
+        ];
+        base.nozzle_diameter = policy.nozzle_diameter_mm;
+        base.filament_diameter = policy.filament_diameter_mm;
+        base.max_volumetric_flow = policy.max_volumetric_flow_mm3_s;
+        base.printhead = KernelPrintheadEnvelope {
+            tip_radius: printhead.tip_radius_mm,
+            cone_angle_deg: printhead.cone_angle_deg,
+            shroud_clearance_z: printhead.shroud_clearance_z_mm,
+            shroud_radius: printhead.shroud_radius_mm,
+            gantry_clearance_z: printhead.gantry_clearance_z_mm,
+        };
+        base
+    };
+
+    if let Some(v) = overrides.max_velocity_mm_s {
+        machine.max_velocity = v;
+    }
+    if let Some(vz) = overrides.max_z_velocity_mm_s {
+        machine.max_z_velocity = vz;
+    }
+    if let Some(a) = overrides.max_accel_mm_s2 {
+        machine.max_accel = a;
+    }
+    if let Some(az) = overrides.max_z_accel_mm_s2 {
+        machine.max_z_accel = az;
+    }
+    if let Some(scv) = overrides.square_corner_velocity_mm_s {
+        machine.square_corner_velocity = scv;
+    }
+    if let Some(pa) = overrides.pressure_advance_s {
+        machine.pressure_advance = pa;
+    }
+    machine
+}
+
+fn classify_physics_check(code: &str) -> FdmV2CheckId {
+    match code {
+        "volumetric_flow_exceeded"
+        | "extruder_flow_slew_exceeded"
+        | "kinematic_stutter" => FdmV2CheckId::KinematicsAndFlowSlew,
+        "thermal_slump_risk"
+        | "cold_weld_delamination_risk"
+        | "lateral_bead_collision" => FdmV2CheckId::ThermalWeldAndSlump,
+        "nozzle_tip_collision"
+        | "printhead_shroud_collision"
+        | "travel_collision"
+        | "travel_shroud_collision" => FdmV2CheckId::NozzleClearance,
+        "stability_tip_risk" | "bed_slinger_shaking" => FdmV2CheckId::MechanicalStability,
+        "exclusion_zone_violation" => FdmV2CheckId::ExclusionZones,
+        _ => FdmV2CheckId::KinematicsAndFlowSlew,
+    }
+}
+
+fn physics_finding_to_witness(
+    f: &PhysicsFinding,
+    origin_xy: [f64; 2],
+) -> FdmV2Witness {
+    let check = classify_physics_check(&f.code);
+    let pos = f.location_xyz.map(|p| {
+        [
+            norm_zero(p[0] + origin_xy[0]),
+            norm_zero(p[1] + origin_xy[1]),
+            norm_zero(p[2]),
+        ]
+    });
+    FdmV2Witness {
+        check,
+        code: f.code.clone(),
+        layer_idx: 0,
+        seg_id: None,
+        line: f.node_index,
+        position_xyz_mm: pos,
+        measured: f.metric.map(norm_zero),
+        limit: None,
+        message: f.message.clone(),
+    }
+}
+
+/// Execute full `verify-fdm.v2` (modal + `hiram_verify_kernel::fdm_physics` + GPU
+/// swept-bead + CAD SDF + Split-Trust nozzle-cone) verification with CPU-authored
+/// canonical `verificationContentSha256` and separate `verify-fdm.telemetry.v2` sidecar.
 pub fn verify_fdm_v2(
     gcode: &str,
     policy: &VerifyPolicy,
     cad_spec: Option<&CadSdfSpec>,
+    config: &VerifyFdmV2Config,
+) -> Result<VerifyFdmV2Bundle> {
+    verify_fdm_v2_with_reference(gcode, policy, cad_spec, None, config)
+}
+
+/// Execute full `verify-fdm.v2` with an optional baseline `ReferenceField`.
+pub fn verify_fdm_v2_with_reference(
+    gcode: &str,
+    policy: &VerifyPolicy,
+    cad_spec: Option<&CadSdfSpec>,
+    reference: Option<&ReferenceField>,
     config: &VerifyFdmV2Config,
 ) -> Result<VerifyFdmV2Bundle> {
     let t0 = Instant::now();
@@ -3250,8 +3562,43 @@ pub fn verify_fdm_v2(
 
     let default_cad = CadSdfSpec::default();
     let cad = cad_spec.unwrap_or(&default_cad);
-    let baseline = verify_gcode(gcode, policy, None);
-    let (segments, motions) = extract_toolpath_motions(gcode, policy)?;
+
+    // Enable Klipper planner macros (`SET_VELOCITY_LIMIT` / `SET_PRESSURE_ADVANCE`)
+    // natively in `verify-fdm.v2` while keeping `policy_sha256` bound to caller `policy`.
+    let mut effective_policy = policy.clone();
+    effective_policy.allow_klipper_planner_macros = true;
+
+    let baseline = verify_gcode(gcode, &effective_policy, reference);
+    let (segments, motions) = extract_toolpath_motions(gcode, &effective_policy)?;
+
+    // Center coordinates around bed origin (or explicit machine profile origin) so
+    // `MachineProfile::exclusion_zones` align cleanly with `[0..bed_size]` G-code.
+    let origin_xy = if let Some(ref mp) = config.machine_profile {
+        mp.origin
+    } else {
+        [
+            0.5 * (policy.build_volume.x_min_mm + policy.build_volume.x_max_mm),
+            0.5 * (policy.build_volume.y_min_mm + policy.build_volume.y_max_mm),
+        ]
+    };
+    let extracted_physics = extract_physics_motion_stream(gcode, &effective_policy, origin_xy)?;
+    let machine = resolve_machine_profile(
+        &effective_policy,
+        &config.printhead,
+        config.machine_profile.as_ref(),
+        &extracted_physics.overrides,
+    );
+    let mut kernel_budget = KernelBudget::new(
+        config.kernel_fuel_limit.max(1_000_000),
+        config.kernel_memory_limit_bytes.max(1024 * 1024),
+    );
+    let physics = verify_fdm_physics(
+        &extracted_physics.segments,
+        Some(&machine),
+        None,
+        &mut kernel_budget,
+        config.physics_options,
+    );
 
     let mut all_bores = policy.keep_out_bores.clone();
     all_bores.extend(cad.keep_out_bores.iter().cloned());
@@ -3326,7 +3673,7 @@ pub fn verify_fdm_v2(
         )?,
     };
 
-    // CPU proof audit across all 7 checks.
+    // CPU proof audit across all 11 checks.
     let audit = compute_cpu_field_audit(&grid, &segments);
     let gpu_vol_mm3 = (gpu_reply.total_volume_0_1_pl as f64) * 1e-7;
     let gpu_field_volume_error_ppm = if audit.stadium_field_f64_mm3 > 0.0 {
@@ -3340,9 +3687,27 @@ pub fn verify_fdm_v2(
 
     let mut checks = BTreeMap::new();
     let mut witnesses = Vec::new();
+    let mut warnings = Vec::new();
 
     // Check 1: Baseline modal verifier (from `verify.rs`).
     checks.insert(FdmV2CheckId::BaselineModal, baseline.verdict);
+    if baseline.verdict != Verdict::Pass {
+        for bf in &baseline.findings {
+            if bf.severity != Verdict::Pass {
+                witnesses.push(FdmV2Witness {
+                    check: FdmV2CheckId::BaselineModal,
+                    code: bf.code.clone(),
+                    layer_idx: 0,
+                    seg_id: None,
+                    line: Some(bf.line),
+                    position_xyz_mm: bf.position_xyz_mm,
+                    measured: bf.observed.map(norm_zero),
+                    limit: bf.limit.map(norm_zero),
+                    message: bf.message.clone(),
+                });
+            }
+        }
+    }
 
     // Check 2: Volume conservation (<1 ppm relative error on both commanded extrusion
     // conservation and GPU-vs-CPU stadium-capsule field parity).
@@ -3467,7 +3832,7 @@ pub fn verify_fdm_v2(
         || nozzle_plan.has_z_decrease
         || nozzle_reply.collision_samples > 0
         || !nozzle_reply.candidates.is_empty();
-    let nozzle_verdict = if !nozzle_needs_cpu {
+    let mut nozzle_verdict = if !nozzle_needs_cpu {
         Verdict::Pass
     } else {
         match verify_nozzle_chronological_cpu(&nozzle_plan, &motions, config.nozzle_cpu_max_intervals) {
@@ -3482,18 +3847,126 @@ pub fn verify_fdm_v2(
             }
         }
     };
-    checks.insert(FdmV2CheckId::NozzleClearance, nozzle_verdict);
 
-    // Deterministically sort witnesses so canonical output is 100% backend-invariant.
-    witnesses.sort_by(|a, b| {
-        a.check
-            .cmp(&b.check)
-            .then_with(|| a.layer_idx.cmp(&b.layer_idx))
-            .then_with(|| a.seg_id.cmp(&b.seg_id))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.message.cmp(&b.message))
-    });
+    // Checks 8-11: Deterministic `#![no_std]` `hiram_verify_kernel::fdm_physics`
+    // (kinematics SCV+S-curve+PA slew, Bellehumeur/Costa thermal weld/slump,
+    // CoM tipping + bed-slinger stability, and machine exclusion zones).
+    let mut kin_verdict = Verdict::Pass;
+    let mut thermal_verdict = Verdict::Pass;
+    let mut stability_verdict = Verdict::Pass;
+    let mut exclusion_verdict = Verdict::Pass;
+
+    let upgrade_verdict = |slot: &mut Verdict, incoming: Verdict| {
+        if *slot == Verdict::Fail || incoming == Verdict::Fail {
+            *slot = Verdict::Fail;
+        } else if *slot == Verdict::Unknown || incoming == Verdict::Unknown {
+            *slot = Verdict::Unknown;
+        }
+    };
+
+    if let Some(ref fault) = physics.fault {
+        let fault_witness = FdmV2Witness {
+            check: FdmV2CheckId::KinematicsAndFlowSlew,
+            code: format!("kernel_fault_{}", fault.code()),
+            layer_idx: 0,
+            seg_id: None,
+            line: None,
+            position_xyz_mm: None,
+            measured: None,
+            limit: None,
+            message: format!("Physics verification kernel failed closed: {}", fault.code()),
+        };
+        witnesses.push(fault_witness);
+        upgrade_verdict(&mut kin_verdict, Verdict::Unknown);
+        if physics.thermal_collision.is_none() {
+            upgrade_verdict(&mut thermal_verdict, Verdict::Unknown);
+        }
+        if physics.stability.is_none() {
+            upgrade_verdict(&mut stability_verdict, Verdict::Unknown);
+        }
+        upgrade_verdict(&mut exclusion_verdict, Verdict::Unknown);
+    } else if physics.verdict == KernelVerdict::Unknown {
+        for reason in &physics.unknown_reasons {
+            witnesses.push(FdmV2Witness {
+                check: FdmV2CheckId::KinematicsAndFlowSlew,
+                code: reason.clone(),
+                layer_idx: 0,
+                seg_id: None,
+                line: None,
+                position_xyz_mm: None,
+                measured: None,
+                limit: None,
+                message: format!("Physics kernel returned Unknown: {reason}"),
+            });
+        }
+        upgrade_verdict(&mut kin_verdict, Verdict::Unknown);
+    }
+
+    for ef in &physics.errors {
+        let w = physics_finding_to_witness(ef, origin_xy);
+        match w.check {
+            FdmV2CheckId::KinematicsAndFlowSlew => {
+                upgrade_verdict(&mut kin_verdict, Verdict::Fail);
+                witnesses.push(w);
+            }
+            FdmV2CheckId::ThermalWeldAndSlump => {
+                upgrade_verdict(&mut thermal_verdict, Verdict::Fail);
+                witnesses.push(w);
+            }
+            FdmV2CheckId::NozzleClearance => {
+                // Only add kernel nozzle collision witness if Split-Trust GPU/CPU did not
+                // already emit a failure witness for NozzleClearance (avoid duplicates while
+                // guaranteeing zero false negatives).
+                if nozzle_verdict != Verdict::Fail {
+                    upgrade_verdict(&mut nozzle_verdict, Verdict::Fail);
+                    witnesses.push(w);
+                }
+            }
+            FdmV2CheckId::MechanicalStability => {
+                upgrade_verdict(&mut stability_verdict, Verdict::Fail);
+                witnesses.push(w);
+            }
+            FdmV2CheckId::ExclusionZones => {
+                upgrade_verdict(&mut exclusion_verdict, Verdict::Fail);
+                witnesses.push(w);
+            }
+            _ => {
+                upgrade_verdict(&mut kin_verdict, Verdict::Fail);
+                witnesses.push(w);
+            }
+        }
+    }
+
+    for wf in &physics.warnings {
+        let w = physics_finding_to_witness(wf, origin_xy);
+        if wf.severity == KernelSeverity::Unknown {
+            upgrade_verdict(&mut kin_verdict, Verdict::Unknown);
+            witnesses.push(w);
+        } else {
+            warnings.push(w);
+        }
+    }
+
+    checks.insert(FdmV2CheckId::NozzleClearance, nozzle_verdict);
+    checks.insert(FdmV2CheckId::KinematicsAndFlowSlew, kin_verdict);
+    checks.insert(FdmV2CheckId::ThermalWeldAndSlump, thermal_verdict);
+    checks.insert(FdmV2CheckId::MechanicalStability, stability_verdict);
+    checks.insert(FdmV2CheckId::ExclusionZones, exclusion_verdict);
+
+    // Deterministically sort witnesses & warnings so canonical output is 100% backend-invariant.
+    let sort_witnesses = |list: &mut Vec<FdmV2Witness>| {
+        list.sort_by(|a, b| {
+            a.check
+                .cmp(&b.check)
+                .then_with(|| a.layer_idx.cmp(&b.layer_idx))
+                .then_with(|| a.seg_id.cmp(&b.seg_id))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+    };
+    sort_witnesses(&mut witnesses);
+    sort_witnesses(&mut warnings);
 
     let verdict = if checks.values().any(|&v| v == Verdict::Fail) {
         Verdict::Fail
@@ -3510,9 +3983,39 @@ pub fn verify_fdm_v2(
         &serde_json::to_value(cad).map_err(|_| "invalid_output")?,
     )?);
 
+    let kinematics_summary = physics.kinematics.as_ref().map(|k| FdmV2KinematicsSummary {
+        total_time_s: norm_zero(k.total_time_s),
+        extrude_time_s: norm_zero(k.extrude_time_s),
+        travel_time_s: norm_zero(k.travel_time_s),
+        peak_flow_mm3_s: norm_zero(k.peak_flow_mm3_s),
+        max_flow_slew_mm3_s2: norm_zero(k.max_flow_slew_mm3_s2),
+        stutter_ratio: norm_zero(k.stutter_ratio),
+    });
+    let thermal_summary = physics.thermal_collision.as_ref().map(|tc| FdmV2ThermalSummary {
+        mean_weld_strength: tc.mean_weld_strength.map(norm_zero),
+        thermal_slump_ratio: norm_zero(tc.thermal_slump_ratio),
+        unthrottled_slump_ratio: norm_zero(tc.unthrottled_slump_ratio),
+        cold_weld_ratio: norm_zero(tc.cold_weld_ratio),
+        tip_collisions: tc.tip_collisions as u32,
+        shroud_collisions: tc.shroud_collisions as u32,
+        lateral_collisions: tc.lateral_collisions as u32,
+    });
+    let stability_summary = physics.stability.as_ref().map(|st| FdmV2StabilitySummary {
+        com_xyz: st.com_xyz.map(|c| {
+            [
+                norm_zero(c[0] + origin_xy[0]),
+                norm_zero(c[1] + origin_xy[1]),
+                norm_zero(c[2]),
+            ]
+        }),
+        com_outside_hull_mm: norm_zero(st.com_outside_hull_mm),
+        y_slenderness: st.y_slenderness.map(norm_zero),
+    });
+
     let canonical = VerifyFdmCanonicalV2 {
         schema_version: VERIFY_FDM_V2_SCHEMA,
         kind: VERIFY_FDM_CANONICAL_V2_KIND.to_owned(),
+        kernel_abi: KERNEL_ABI_ID.to_owned(),
         dialect: policy.dialect,
         gcode_sha256: sha256(gcode.as_bytes()),
         policy_sha256,
@@ -3520,10 +4023,17 @@ pub fn verify_fdm_v2(
         verdict,
         checks,
         witnesses,
+        warnings,
+        kinematics_summary,
+        thermal_summary,
+        stability_summary,
+        exclusion_zone_violations: physics.exclusion_zone_violations as u32,
         layer_count,
         depositing_segments: segments.len() as u32,
         total_commanded_volume_0_1_pl: audit.total_commanded_0_1_pl,
         total_deposited_volume_0_1_pl: audit.total_deposited_0_1_pl,
+        measured_temperature_known: false,
+        physical_deposition_known: false,
         authorizes_production: false,
     };
     let canonical_bytes = canonical.to_canonical_json_bytes()?;
@@ -3556,17 +4066,49 @@ pub fn verify_fdm_v2(
         nozzle_slab_overflow,
         nozzle_slab_overflow_cells: nozzle_reply.slab_overflow_cells,
         nozzle_cpu_fallback_used: nozzle_needs_cpu,
+        kernel_fuel_consumed: physics.fuel_consumed,
+        kernel_peak_memory_bytes: physics.peak_memory_bytes,
         verification_content_sha256: content_sha.clone(),
     };
 
     Ok(VerifyFdmV2Bundle {
         baseline,
+        physics,
         segments,
         canonical,
         canonical_bytes,
         verification_content_sha256: content_sha,
         telemetry,
+        effective_settings_sha256: None,
     })
+}
+
+/// Decode a `.bgcode` v1 payload using pure-Rust `#![forbid(unsafe_code)]` `bgcode.rs`
+/// and run the full `verify-fdm.v2` pipeline.
+pub fn verify_fdm_v2_bgcode(
+    data: &[u8],
+    policy: &VerifyPolicy,
+    cad_spec: Option<&CadSdfSpec>,
+    reference: Option<&ReferenceField>,
+    config: &VerifyFdmV2Config,
+) -> Result<VerifyFdmV2Bundle> {
+    let text = decode_bgcode_checked(data, policy)?;
+    verify_fdm_v2_with_reference(&text, policy, cad_spec, reference, config)
+}
+
+/// Unpack a `.gcode.3mf` package via bounded zero-unsafe `archive.rs` (supporting both
+/// `Metadata/plate_1.gcode` and `Metadata/plate_1.bgcode`) and run the full `verify-fdm.v2` pipeline.
+pub fn verify_fdm_v2_package(
+    package: &[u8],
+    policy: &VerifyPolicy,
+    cad_spec: Option<&CadSdfSpec>,
+    reference: Option<&ReferenceField>,
+    config: &VerifyFdmV2Config,
+) -> Result<VerifyFdmV2Bundle> {
+    let (text, settings_sha) = extract_package_gcode(package, None, policy)?;
+    let mut bundle = verify_fdm_v2_with_reference(&text, policy, cad_spec, reference, config)?;
+    bundle.effective_settings_sha256 = settings_sha;
+    Ok(bundle)
 }
 
 // ---------------------------------------------------------------------------
@@ -3887,9 +4429,11 @@ mod tests {
         // leaving a 1.00 mm air cavity (0.20, 1.20) across X=[76..104], Y=90!
         let _ = writeln!(g, "G0 X70.000 Y90.000 Z1.400 F6000");
         let _ = writeln!(g, "G1 X110.000 Y90.000 E{:.5} F2400", 40.0 * epm);
-        // Travel pass through the air cavity at Z=1.05 (z_tip_tol=1.15 < 1.20; shroud clears 1.40!).
+        // Approach from outside the Y=90 arch roof (Y=85) at Z=1.05, then enter horizontally
+        // through the air cavity at Z=1.05 (z_tip_tol=1.15 < 1.20; shroud clears 1.40!).
         let _ = writeln!(g, "G0 Z2.000 F6000");
-        let _ = writeln!(g, "G0 X80.000 Y90.000 F6000");
+        let _ = writeln!(g, "G0 X80.000 Y85.000 F6000");
+        let _ = writeln!(g, "G0 X80.000 Y85.000 Z1.050 F6000");
         let _ = writeln!(g, "G0 X80.000 Y90.000 Z1.050 F6000");
         let _ = writeln!(g, "G0 X100.000 Y90.000 Z1.050 F6000");
         let _ = writeln!(g, "M104 S0\nM140 S0\nM84");

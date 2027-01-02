@@ -18,6 +18,7 @@ const HELP: &str = "Hiram Orca • headless slicing for manufacturing automation
   slice-v2 doctor | slice-v2 serve [--stdio]
   ornl doctor | ornl serve [--stdio]
   verify doctor | verify serve [--stdio]
+  verify-v2 doctor | verify-v2 serve [--stdio] | verify-v2 check (--gcode|--package|--bgcode) FILE
   manifest --project FILE
   run --project FILE --out NEW_DIR < MANIFEST
   submit --key KEY --project FILE [--labels FILE] < MANIFEST
@@ -191,6 +192,9 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
         [mode, pin] if mode == "__verify_fdm" => {
             return verify_service::child_entry(pin);
         }
+        [mode, pin] if mode == "__verify_fdm_v2" => {
+            return verify_service::child_entry_v2(pin);
+        }
         _ => {}
     }
 
@@ -206,6 +210,10 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
         println!("Hiram Orca Verify • independent FDM G-code verifier (verify-fdm.v1)\n\n  verify doctor\n  verify serve [--stdio]");
         return ExitCode::SUCCESS;
     }
+    if args[0] == "verify-v2" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        println!("Hiram Orca Verify v2 • deterministic physics + GPU Split-Trust FDM verifier (verify-fdm.v2)\n\n  verify-v2 doctor\n  verify-v2 serve [--stdio]\n  verify-v2 check (--gcode FILE | --package FILE | --bgcode FILE) [--policy FILE] [--cad-spec FILE] [--reference FILE]");
+        return ExitCode::SUCCESS;
+    }
     if args[0] == "ornl" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         println!("Hiram ORNLSlicer • isolated out-of-process GPL-3.0-only console adapter\n\n  ornl doctor\n  ornl serve [--stdio]");
         return ExitCode::SUCCESS;
@@ -217,10 +225,13 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
 
     let stdio_mode = args == ["serve", "--stdio"]
         || args == ["verify", "serve", "--stdio"]
+        || args == ["verify-v2", "serve", "--stdio"]
         || args == ["ornl", "serve", "--stdio"]
         || args == ["slice-v2", "serve", "--stdio"];
     let result = if args[0] == "verify" {
         hiram_root().and_then(|root| verify_service::run_verify_cli(&root, &args[1..]))
+    } else if args[0] == "verify-v2" {
+        hiram_root().and_then(|root| verify_service::run_verify_v2_cli(&root, &args[1..]))
     } else if args[0] == "ornl" {
         hiram_root().and_then(|root| crate::ornl::run_ornl_cli(&root, &args[1..]))
     } else if args[0] == "slice-v2" {

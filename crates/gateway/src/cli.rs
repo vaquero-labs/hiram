@@ -73,6 +73,7 @@ pub fn serve_entry(args: &[String]) -> ExitCode {
                --cam-verify-v2-socket P   CAM verify.v2 Unix socket path\n\
                --orca-socket PATH         Orca slice.v1 Unix socket path\n\
                --orca-verify-socket PATH  Orca verify-fdm.v1 Unix socket path\n\
+               --orca-verify-v2-socket P  Orca verify-fdm.v2 Unix socket path\n\
                --recovery-socket AUTH=P   Explicit recovery-only worker socket for a retired authority\n\
                --allow-non-loopback       Permit binding a non-loopback address"
         );
@@ -145,6 +146,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     next(&mut i, "--orca-verify-socket")?,
                 );
             }
+            "--orca-verify-v2-socket" => {
+                profile_endpoints.insert(
+                    "orca-verify-v2".into(),
+                    next(&mut i, "--orca-verify-v2-socket")?,
+                );
+            }
             "--recovery-socket" => {
                 let spec = next(&mut i, "--recovery-socket")?;
                 let (auth, path) = spec
@@ -179,6 +186,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         ("cam-verify-v2", "cam-verify-v2/run/worker.sock"),
         ("orca", "orca/run/worker.sock"),
         ("orca-verify", "orca-verify/run/worker.sock"),
+        ("orca-verify-v2", "orca-verify-v2/run/worker.sock"),
     ] {
         profile_endpoints
             .entry(profile.to_string())
@@ -588,7 +596,8 @@ pub fn fdm_entry(args: &[String]) -> ExitCode {
             "Hiram FDM API client\n\n\
              Usage:\n\
                hiram fdm slice <PROJECT.3mf> --key <KEY> --plan-sha256 <HASH> [--plate 1] [--wait]\n\
-               hiram fdm verify (<GCODE> | --package <FILE.gcode.3mf>) --key <KEY> [--policy <JSON>] [--dialect marlin|klipper] [--reference <GCODE>] [--slice-receipt <SHA256>] [--expected-gcode-sha256 <SHA256>] [--expected-settings-sha256 <SHA256>] [--wait]"
+               hiram fdm verify (<GCODE> | --package <FILE.gcode.3mf>) --key <KEY> [--policy <JSON>] [--dialect marlin|klipper] [--reference <GCODE>] [--slice-receipt <SHA256>] [--expected-gcode-sha256 <SHA256>] [--expected-settings-sha256 <SHA256>] [--wait]\n\
+               hiram fdm verify-v2 (<GCODE> | --package <FILE.gcode.3mf> | --bgcode <FILE.bgcode>) --key <KEY> [--policy <JSON>] [--cad-spec <JSON>] [--dialect marlin|klipper] [--machine-profile <PRESET>] [--reference <GCODE>] [--wait]"
         );
         return ExitCode::SUCCESS;
     }
@@ -683,7 +692,71 @@ fn run_fdm(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&op).unwrap());
             Ok(())
         }
-        other => Err(format!("unknown `hiram fdm` subcommand `{other}` (expected `slice` or `verify`)")),
+        "verify-v2" => {
+            let key = get_flag("--key").ok_or("missing --key")?;
+            let pkg_path = get_flag("--package");
+            let bgcode_path = get_flag("--bgcode");
+            let gcode_path = positional().map(ToOwned::to_owned);
+            let gcode_bytes = match gcode_path {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let pkg_bytes = match pkg_path {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let bgcode_bytes = match bgcode_path {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let cad_spec: Option<serde_json::Value> = match get_flag("--cad-spec") {
+                Some(p) => {
+                    let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+                    Some(serde_json::from_str(&raw).map_err(|e| format!("parse cad-spec: {e}"))?)
+                }
+                None => None,
+            };
+            let ref_bytes = match get_flag("--reference") {
+                Some(p) => Some(fs::read(&p).map_err(|e| format!("read {p}: {e}"))?),
+                None => None,
+            };
+            let policy: Option<serde_json::Value> = match get_flag("--policy") {
+                Some(p) => {
+                    let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+                    Some(serde_json::from_str(&raw).map_err(|e| format!("parse policy: {e}"))?)
+                }
+                None => None,
+            };
+            let dialect = get_flag("--dialect");
+            let machine_profile = get_flag("--machine-profile");
+            let slice_rcpt = get_flag("--slice-receipt");
+            let exp_gcode = get_flag("--expected-gcode-sha256");
+            let exp_settings = get_flag("--expected-settings-sha256");
+            let mut op = client.fdm_verify_v2(
+                &key,
+                gcode_bytes.as_deref(),
+                pkg_bytes.as_deref(),
+                bgcode_bytes.as_deref(),
+                cad_spec.as_ref(),
+                ref_bytes.as_deref(),
+                policy.as_ref(),
+                dialect.as_deref(),
+                machine_profile.as_deref(),
+                None,
+                None,
+                slice_rcpt.as_deref(),
+                exp_gcode.as_deref(),
+                exp_settings.as_deref(),
+            )?;
+            if tail.iter().any(|a| a == "--wait")
+                && !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled")
+            {
+                op = client.wait_terminal(&key, Duration::from_secs(60))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&op).unwrap());
+            Ok(())
+        }
+        other => Err(format!("unknown `hiram fdm` subcommand `{other}` (expected `slice`, `verify`, or `verify-v2`)")),
     }
 }
 

@@ -213,6 +213,35 @@ export class HiramClient {
     return this.postOp("/v1/fdm/verify", key, payload);
   }
 
+  fdmVerifyV2(
+    key: string,
+    options: {
+      gcodeBytes?: Uint8Array;
+      packageBytes?: Uint8Array;
+      bgcodeBytes?: Uint8Array;
+      cadSpec?: Record<string, unknown>;
+      policy?: Record<string, unknown>;
+      dialect?: string;
+      machineProfile?: string;
+      strictFlow?: boolean;
+      treatThermalWarningsAsFail?: boolean;
+    },
+  ): Promise<AsyncOperationResponse> {
+    const payload: Record<string, unknown> = {};
+    if (options.gcodeBytes) payload["gcodeBase64"] = toBase64(options.gcodeBytes);
+    if (options.packageBytes) payload["packageBase64"] = toBase64(options.packageBytes);
+    if (options.bgcodeBytes) payload["bgcodeBase64"] = toBase64(options.bgcodeBytes);
+    if (options.cadSpec) payload["cadSpec"] = options.cadSpec;
+    if (options.policy) payload["policy"] = options.policy;
+    if (options.dialect) payload["dialect"] = options.dialect;
+    if (options.machineProfile) payload["machineProfile"] = options.machineProfile;
+    if (options.strictFlow !== undefined) payload["strictFlow"] = options.strictFlow;
+    if (options.treatThermalWarningsAsFail !== undefined) {
+      payload["treatThermalWarningsAsFail"] = options.treatThermalWarningsAsFail;
+    }
+    return this.postOp("/v2/fdm/verify", key, payload);
+  }
+
   async lookupOperation(key: string): Promise<AsyncOperationResponse> {
     const res = await this.tx.request("GET", `/v1/async/operations/${key}`);
     return decodeJson<AsyncOperationResponse>(res.bytes);
