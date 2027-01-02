@@ -42,14 +42,18 @@ use hiram_runtime::{
     cas::CAS_THRESHOLD,
     cas_os::set_readonly_0400,
     epoch::{EpochState, EpochStore},
+    fd_pass::verify_immutable_fd,
     journal::{Adapter, Journal, MAX_GROUP_COMMIT_BATCH},
     protocol::{Labels, Op, Put, Wire},
     registry::{AdapterRegistry, TypedAdapterBridge},
-    service::{Executor, serve_v2},
-    sqlite::{Db, DbOptions},
+    service::{Executor, serve, serve_v2},
+    sqlite::{
+        Db, DbOptions,
+        Param::{Blob, Text},
+    },
 };
 use hiram_wire::{
-    ANALYZE,
+    ANALYZE, VERIFY_FDM,
     flight_ipc::{
         ARROW_STREAM_MEDIA_TYPE, ArrowArray, FlightSchemaKind, decode_arrow_stream,
         verify_stream_completeness,
@@ -489,6 +493,656 @@ fn uds_v2_resumable_put_stream_offset_conflict_scm_rights_fd_and_race_free_watch
         thread::sleep(Duration::from_millis(20));
     }
     assert!(cleaned, "disconnecting watch peer must remove all subscriptions from supervise()");
+}
+
+// ============================================================================
+// 1B. Production Daemon UDS v2 Parity (`service::serve` auto-wiring `worker-v2.sock`
+//     for inline `CAS_ENABLED = false` and CAS production daemons + byte-for-byte
+//     receipt & artifact parity with frozen UDS v1 `worker.sock`)
+// ============================================================================
+
+const PROD_VERIFY_FDM_WIRE: Wire = Wire {
+    uploads: &[
+        ("gcode", 32 << 20),
+        ("package", 32 << 20),
+        ("bgcode", 32 << 20),
+        ("policy", 65_536),
+        ("reference", 32 << 20),
+    ],
+    roles: &["findings"],
+    output: 32 << 20,
+};
+
+#[derive(Default)]
+struct ProdVerifyFdmAdapter;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProdVerifyFdmManifest {
+    kind: String,
+    pin: String,
+    gcode_sha256: String,
+    gcode_bytes: usize,
+    policy_sha256: String,
+    policy_bytes: usize,
+}
+
+impl Adapter for ProdVerifyFdmAdapter {
+    type Manifest = ProdVerifyFdmManifest;
+    type Pins = String;
+    type Outputs = Vec<(&'static str, Vec<u8>)>;
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS artifacts(
+        key TEXT REFERENCES jobs(key), role TEXT, data BLOB NOT NULL, PRIMARY KEY(key,role));";
+    const STAGING: usize = 64 << 20;
+    const WIRE: Wire = PROD_VERIFY_FDM_WIRE;
+    // Matches production daemons (`cam`, `cam-v2`, `cam-verify`, `cam-verify-v2`,
+    // `orca`, `orca-verify`, `orca-verify-v2`), which use inline SQLite storage!
+    const CAS_ENABLED: bool = false;
+
+    fn parse(data: &[u8]) -> hiram_runtime::Result<Self::Manifest> {
+        serde_json::from_slice(data).map_err(|_| "bad_manifest")
+    }
+    fn validate(&self, put: &Put, data: &[u8]) -> hiram_runtime::Result<()> {
+        match put.kind.as_str() {
+            "policy" => {
+                let _: Value = serde_json::from_slice(data).map_err(|_| "bad_policy")?;
+                Ok(())
+            }
+            "gcode" | "reference" => {
+                if data.is_empty() || data.contains(&0) || std::str::from_utf8(data).is_err() {
+                    return Err("bad_request");
+                }
+                Ok(())
+            }
+            "package" | "bgcode" => {
+                if data.is_empty() {
+                    return Err("bad_request");
+                }
+                Ok(())
+            }
+            _ => Err("bad_request"),
+        }
+    }
+    fn inputs(m: &Self::Manifest) -> Vec<(&str, &str, usize)> {
+        vec![
+            ("gcode", m.gcode_sha256.as_str(), m.gcode_bytes),
+            ("policy", m.policy_sha256.as_str(), m.policy_bytes),
+        ]
+    }
+    fn check(pins: &String, m: &Self::Manifest) -> hiram_runtime::Result<()> {
+        if pins == &m.pin { Ok(()) } else { Err("pin_mismatch") }
+    }
+    fn receipt(_: Option<&Self::Manifest>) -> Value {
+        json!({"kind": "verify-fdm.v1"})
+    }
+    fn artifacts(output: &Self::Outputs) -> Vec<(&str, &[u8])> {
+        output.iter().map(|(r, d)| (*r, d.as_slice())).collect()
+    }
+    fn store(db: &Db, key: &str, output: &Self::Outputs) -> hiram_runtime::Result<()> {
+        for (role, data) in output {
+            db.run(
+                "INSERT INTO artifacts(key,role,data) VALUES(?,?,?)",
+                &[Text(key), Text(role), Blob(data)],
+            )?;
+        }
+        Ok(())
+    }
+    fn fetch(db: &Db, key: &str, role: &str) -> hiram_runtime::Result<Vec<u8>> {
+        db.one("SELECT data FROM artifacts WHERE key=? AND role=?", &[Text(key), Text(role)])?
+            .into_blob()
+    }
+    fn retained_bytes(db: &Db) -> hiram_runtime::Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts", &[])?;
+        row.text(0)?.parse::<usize>().map_err(|_| "journal_error")
+    }
+    fn expire(db: &Db, key: &str) -> hiram_runtime::Result<usize> {
+        let row = db.one("SELECT coalesce(sum(length(data)),0) FROM artifacts WHERE key=?", &[Text(key)])?;
+        let bytes = row.text(0)?.parse::<usize>().map_err(|_| "journal_error")?;
+        db.run("DELETE FROM artifacts WHERE key=?", &[Text(key)])?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone)]
+struct ProdVerifyFdmExec {
+    pin: String,
+    delay: Duration,
+}
+
+impl Executor<ProdVerifyFdmAdapter> for ProdVerifyFdmExec {
+    fn pins(&self) -> &String {
+        &self.pin
+    }
+    fn run(
+        &self,
+        inputs: Vec<Vec<u8>>,
+        manifest: ProdVerifyFdmManifest,
+        _timeout: u64,
+        _cancel: &AtomicBool,
+        _lock: File,
+    ) -> hiram_runtime::Result<Vec<(&'static str, Vec<u8>)>> {
+        if !self.delay.is_zero() {
+            thread::sleep(self.delay);
+        }
+        let gcode = std::str::from_utf8(&inputs[0]).map_err(|_| "bad_request")?;
+        let line_count = gcode.lines().count();
+        let findings = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "kind": "verify-fdm.findings.v1",
+            "gcodeSha256": sha256_hex(&inputs[0]),
+            "policySha256": sha256_hex(&inputs[1]),
+            "pin": manifest.pin,
+            "lines": line_count,
+            "verdict": "pass",
+            "authorizesProduction": false,
+        }))
+        .unwrap();
+        Ok(vec![("findings", findings)])
+    }
+    fn blocks_queue(_: &str) -> bool {
+        false
+    }
+}
+
+#[test]
+fn uds_v2_production_daemons_submit_transfer_and_watch() {
+    let dir = temp_dir("prod-uds-v2");
+    let data_dir = dir.join("data");
+    let v1_sock = dir.join("run/worker.sock");
+    let v2_sock = dir.join("run/worker-v2.sock");
+    let pin = "prod-pin-v1".to_string();
+
+    let data_bg = data_dir.clone();
+    let v1_bg = v1_sock.clone();
+    let pin_bg = pin.clone();
+    thread::spawn(move || {
+        let db = Journal::<ProdVerifyFdmAdapter>::open(&data_bg, 32).unwrap();
+        let caps = json!({
+            "authority": db.authority,
+            "protocol": 1,
+            "profile": "orca-verify",
+            "jobKinds": ["verify-fdm.v1"],
+            "ready": true,
+            "blocked": Value::Null,
+            "pins": pin_bg,
+        });
+        let exec = ProdVerifyFdmExec { pin: pin_bg, delay: Duration::from_millis(30) };
+        // Exercise the exact `service::serve` entrypoint used by every production daemon!
+        let _ = serve(&db, Some(exec), caps, 2, 30, Some(v1_bg));
+    });
+
+    // 1. Both frozen v1 `worker.sock` and sibling v2 `worker-v2.sock` are live with matching authority.
+    let authority = wait_v2_ready(&v2_sock);
+    let v1_transport = UnixWorkerTransport::new(Duration::from_secs(5));
+    let v1_caps = v1_transport
+        .capabilities(v1_sock.to_str().unwrap(), VERIFY_FDM)
+        .expect("v1 worker.sock must remain live alongside worker-v2.sock");
+    assert_eq!(v1_caps["authority"], authority);
+    assert_eq!(v1_caps["protocol"], 1);
+
+    let mut bad_auth = WorkerV2Client::connect(&v2_sock, Some("wrong-authority".into()), Duration::from_secs(5)).unwrap();
+    let auth_err = bad_auth.call("lookup", json!({"key": "k"}), &[], None).unwrap_err();
+    assert!(matches!(auth_err, WorkerError::Remote { ref code, .. } if code == "authority_mismatch"));
+    drop(bad_auth);
+
+    let mut c = WorkerV2Client::connect(&v2_sock, Some(authority.clone()), Duration::from_secs(5)).unwrap();
+    let (v2_caps, _, _) = c.call("capabilities", json!({}), &[], None).unwrap();
+    assert_eq!(v2_caps["authority"], authority);
+    assert_eq!(v2_caps["protocol"], 2);
+    assert_eq!(v2_caps["ready"], true);
+    assert_eq!(v2_caps["activeWatchers"], 0);
+
+    // 2. `has_blobs` + resumable `put_stream` (disconnect/resume + gap & tampered-overlap `offset_conflict`)
+    let mut gcode = String::from("; production verify-fdm.v1 fixture\nG21\nG90\nM83\n");
+    for i in 0..3000usize {
+        gcode.push_str(&format!("G1 X{:.3} Y{:.3} E0.05000 F3600\n", (i % 50) as f64, (i / 50) as f64));
+    }
+    gcode.push_str("M30\n");
+    let gcode_bytes = gcode.into_bytes();
+    let gcode_sha = sha256_hex(&gcode_bytes);
+    let policy_bytes = serde_json::to_vec(&json!({"dialect": "marlin", "maxNozzleC": 250})).unwrap();
+    let policy_sha = sha256_hex(&policy_bytes);
+
+    let hb0 = c
+        .has_blobs(json!([
+            {"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len()},
+            {"kind": "policy", "sha256": policy_sha, "bytes": policy_bytes.len()}
+        ]))
+        .unwrap();
+    assert_eq!(hb0["present"].as_array().unwrap().len(), 0);
+    assert_eq!(hb0["missing"].as_array().unwrap().len(), 2);
+
+    // Open stream -> upload first half -> drop connection -> reconnect -> resume!
+    let split = gcode_bytes.len() / 2;
+    let (open, _, _) = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len()}),
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(open["complete"], false);
+    assert_eq!(open["offset"], 0);
+    let (chunk1, _, _) = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len(), "offset": 0, "final": false}),
+            &gcode_bytes[..split],
+            None,
+        )
+        .unwrap();
+    assert_eq!(chunk1["offset"], split);
+    drop(c);
+
+    let mut c = WorkerV2Client::connect(&v2_sock, Some(authority.clone()), Duration::from_secs(5)).unwrap();
+    let (resumed, _, _) = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len()}),
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(resumed["offset"], split);
+
+    // Gap offset -> fail-closed `offset_conflict`.
+    let gap_err = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len(), "offset": split + 16}),
+            &gcode_bytes[split + 16..split + 32],
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(gap_err, WorkerError::Remote { ref code, .. } if code == "offset_conflict"));
+
+    // Altered overlapping retry -> fail-closed `offset_conflict`.
+    let overlap_start = split - 64;
+    let mut tampered = gcode_bytes[overlap_start..split + 64].to_vec();
+    tampered[8] ^= 0x01;
+    let tamper_err = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len(), "offset": overlap_start}),
+            &tampered,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(tamper_err, WorkerError::Remote { ref code, .. } if code == "offset_conflict"));
+
+    // Valid overlapping final chunk commits into the daemon's upload store!
+    let (done_stream, _, _) = c
+        .call(
+            "put_stream",
+            json!({"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len(), "offset": overlap_start, "final": true}),
+            &gcode_bytes[overlap_start..],
+            None,
+        )
+        .unwrap();
+    assert_eq!(done_stream["complete"], true);
+    assert_eq!(done_stream["put"]["sha256"], gcode_sha);
+
+    // 3. `SCM_RIGHTS` `put_fd` + fail-closed `mutable_descriptor` rejection (`O_RDWR`, `O_WRONLY`, `0o600`)
+    let rw_path = dir.join("policy_rw.json");
+    let mut rw_file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&rw_path)
+        .unwrap();
+    rw_file.write_all(&policy_bytes).unwrap();
+    let err_rw = c.put_fd("policy", &policy_sha, policy_bytes.len(), rw_file.as_raw_fd()).unwrap_err();
+    assert!(matches!(err_rw, WorkerError::Remote { ref code, .. } if code == "mutable_descriptor"));
+    let wo_file = File::options().write(true).open(&rw_path).unwrap();
+    let err_wo = c.put_fd("policy", &policy_sha, policy_bytes.len(), wo_file.as_raw_fd()).unwrap_err();
+    assert!(matches!(err_wo, WorkerError::Remote { ref code, .. } if code == "mutable_descriptor"));
+    let ro_600 = File::open(&rw_path).unwrap();
+    let err_600 = c.put_fd("policy", &policy_sha, policy_bytes.len(), ro_600.as_raw_fd()).unwrap_err();
+    assert!(matches!(err_600, WorkerError::Remote { ref code, .. } if code == "mutable_descriptor"));
+
+    // Immutable `O_RDONLY` `0o400` FD succeeds over `SCM_RIGHTS`!
+    let immut_path = dir.join("policy_0400.json");
+    {
+        let mut f = File::options().create_new(true).write(true).mode(0o600).open(&immut_path).unwrap();
+        f.write_all(&policy_bytes).unwrap();
+        set_readonly_0400(&f).unwrap();
+    }
+    let immut_file = File::open(&immut_path).unwrap();
+    let put_fd_ok = c.put_fd("policy", &policy_sha, policy_bytes.len(), immut_file.as_raw_fd()).unwrap();
+    assert_eq!(put_fd_ok["sha256"], policy_sha);
+
+    let hb1 = c
+        .has_blobs(json!([
+            {"kind": "gcode", "sha256": gcode_sha, "bytes": gcode_bytes.len()},
+            {"kind": "policy", "sha256": policy_sha, "bytes": policy_bytes.len()}
+        ]))
+        .unwrap();
+    assert_eq!(hb1["present"].as_array().unwrap().len(), 2);
+    assert_eq!(hb1["missing"].as_array().unwrap().len(), 0);
+
+    // 4. `submit` bridging BOTH `put_stream` ("gcode") and `put_fd` ("policy") + race-free `watch`!
+    let manifest_bytes = serde_json::to_vec(&ProdVerifyFdmManifest {
+        kind: "verify-fdm.v1".into(),
+        pin,
+        gcode_sha256: gcode_sha.clone(),
+        gcode_bytes: gcode_bytes.len(),
+        policy_sha256: policy_sha.clone(),
+        policy_bytes: policy_bytes.len(),
+    })
+    .unwrap();
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    c.call(
+        "put",
+        json!({"kind": "manifest", "sha256": manifest_sha, "bytes": manifest_bytes.len()}),
+        &manifest_bytes,
+        None,
+    )
+    .unwrap();
+
+    let mut watcher = WorkerV2Client::connect(&v2_sock, Some(authority.clone()), Duration::from_secs(5)).unwrap();
+    let (watch_sid, sub_resp) = watcher.watch("prod-v2-job-1", 0, 1).unwrap();
+    assert_eq!(sub_resp["subscribed"], true);
+    assert_eq!(sub_resp["headRevision"], 0);
+    assert_eq!(sub_resp["activeWatchers"], 1);
+
+    let (sub_out, _, _) = c
+        .call("submit", json!({"key": "prod-v2-job-1", "manifestSha256": manifest_sha}), &[], None)
+        .unwrap();
+    assert_eq!(sub_out["state"], "queued");
+
+    let ev1 = watcher.recv_frame().unwrap();
+    assert_eq!(ev1.stream_id, watch_sid);
+    assert_ne!(ev1.flags & V2_FLAG_EVENT, 0);
+    assert_eq!(ev1.header["body"]["revision"], 1);
+    assert_eq!(ev1.header["body"]["snapshot"]["state"], "queued");
+
+    let credit_sid = watcher.alloc_stream_id();
+    watcher
+        .send_request(credit_sid, "watch_credit", json!({"streamId": watch_sid, "credits": 8}), &[], None)
+        .unwrap();
+
+    let mut seen_revs = vec![1u64];
+    let mut receipt_sha = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && receipt_sha.is_empty() {
+        let f = watcher.recv_frame().unwrap();
+        if (f.flags & V2_FLAG_EVENT) != 0 && f.stream_id == watch_sid {
+            let rev = f.header["body"]["revision"].as_u64().unwrap();
+            assert!(rev > *seen_revs.last().unwrap());
+            seen_revs.push(rev);
+            if f.header["body"]["snapshot"]["state"] == "succeeded" {
+                receipt_sha = f.header["body"]["snapshot"]["receiptSha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        }
+    }
+    assert_eq!(seen_revs, vec![1, 2, 3]);
+    assert!(!receipt_sha.is_empty());
+
+    // 5. Byte-for-byte parity across UDS v1 `get`, UDS v2 `get`, and UDS v2 `get_fd` for BOTH
+    //    `"receipt"` AND `"findings"` on this inline (`CAS_ENABLED = false`) daemon!
+    let cas_root = data_dir.join("cas/sha256");
+    for role in ["receipt", "findings"] {
+        let (_, v1_bytes) = v1_transport
+            .call(
+                v1_sock.to_str().unwrap(),
+                VERIFY_FDM,
+                &authority,
+                "get",
+                json!({"key": "prod-v2-job-1", "receiptSha256": receipt_sha, "role": role}),
+                Vec::new(),
+            )
+            .unwrap();
+        let (v2_get_meta, v2_get_bytes, _) = c
+            .call(
+                "get",
+                json!({"key": "prod-v2-job-1", "receiptSha256": receipt_sha, "role": role}),
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(v2_get_bytes, v1_bytes, "v2 get vs v1 get mismatch for {role}");
+        assert_eq!(v2_get_meta["sha256"], sha256_hex(&v1_bytes));
+
+        let (fd_meta, got_fd) = c.get_fd("prod-v2-job-1", &receipt_sha, role, 60).unwrap();
+        verify_immutable_fd(got_fd.as_raw_fd(), Some(&cas_root)).unwrap();
+        let mut fd_bytes = Vec::new();
+        File::from(got_fd).read_to_end(&mut fd_bytes).unwrap();
+        assert_eq!(fd_bytes, v1_bytes, "v2 get_fd vs v1 get mismatch for {role}");
+        assert_eq!(fd_meta["sha256"], sha256_hex(&v1_bytes));
+        assert_eq!(fd_meta["bytes"], v1_bytes.len());
+        c.call("release_lease", json!({"leaseId": fd_meta["leaseId"]}), &[], None).unwrap();
+    }
+
+    // 6. `ack` over `worker-v2.sock` updates availability to `"acknowledged"`, notifies watcher
+    //    at revision 4, and matches UDS v1 `lookup`!
+    let (acked, _, _) = c
+        .call("ack", json!({"key": "prod-v2-job-1", "receiptSha256": receipt_sha}), &[], None)
+        .unwrap();
+    assert_eq!(acked["availability"], "acknowledged");
+    assert_eq!(acked["revision"], 4);
+
+    let ev4 = watcher.recv_frame().unwrap();
+    assert_eq!(ev4.stream_id, watch_sid);
+    assert_ne!(ev4.flags & V2_FLAG_EVENT, 0);
+    assert_eq!(ev4.header["body"]["revision"], 4);
+    assert_eq!(ev4.header["body"]["snapshot"]["availability"], "acknowledged");
+
+    let (v1_lookup, _) = v1_transport
+        .call(
+            v1_sock.to_str().unwrap(),
+            VERIFY_FDM,
+            &authority,
+            "lookup",
+            json!({"key": "prod-v2-job-1"}),
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(v1_lookup, acked);
+
+    // 7. Cross-transport parity: job submitted via UDS v1 `worker.sock` pushes live transitions
+    //    to UDS v2 `watch` and is readable via UDS v2 `get_fd`!
+    let (v1_watch_sid, _) = watcher.watch("v1-to-v2-job", 0, 16).unwrap();
+    let _ = v1_transport
+        .call(
+            v1_sock.to_str().unwrap(),
+            VERIFY_FDM,
+            &authority,
+            "submit",
+            json!({"key": "v1-to-v2-job", "manifestSha256": manifest_sha}),
+            Vec::new(),
+        )
+        .unwrap();
+    let mut cross_revs = Vec::new();
+    let mut cross_receipt = String::new();
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 && cross_receipt.is_empty() {
+        let f = watcher.recv_frame().unwrap();
+        if (f.flags & V2_FLAG_EVENT) != 0 && f.stream_id == v1_watch_sid {
+            cross_revs.push(f.header["body"]["revision"].as_u64().unwrap());
+            if f.header["body"]["snapshot"]["state"] == "succeeded" {
+                cross_receipt = f.header["body"]["snapshot"]["receiptSha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+        }
+    }
+    assert_eq!(cross_revs, vec![1, 2, 3]);
+    let (cross_meta, cross_fd) = c.get_fd("v1-to-v2-job", &cross_receipt, "receipt", 60).unwrap();
+    let mut cross_bytes = Vec::new();
+    File::from(cross_fd).read_to_end(&mut cross_bytes).unwrap();
+    assert_eq!(sha256_hex(&cross_bytes), cross_receipt);
+    c.call("release_lease", json!({"leaseId": cross_meta["leaseId"]}), &[], None).unwrap();
+
+    // 8. Disconnect watcher -> verify server removes all subscriptions (`activeWatchers == 0`).
+    drop(watcher);
+    let mut cleaned = false;
+    for _ in 0..50 {
+        let (caps, _, _) = c.call("capabilities", json!({}), &[], None).unwrap();
+        if caps["activeWatchers"] == 0 {
+            cleaned = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cleaned, "disconnecting watcher must remove all subscriptions");
+
+    // 9. Optional live `hiram-orca verify serve` subprocess end-to-end verification when
+    //    `HIRAM_ORCA_BIN` is provided.
+    if let Ok(orca_bin) = std::env::var("HIRAM_ORCA_BIN") {
+        verify_live_orca_verify_daemon_over_uds_v2(Path::new(&orca_bin));
+    }
+}
+
+fn verify_live_orca_verify_daemon_over_uds_v2(orca_bin: &Path) {
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let home = temp_dir("live-orca-v2");
+    let mut guard = ChildGuard(Some(
+        Command::new(orca_bin)
+            .env_clear()
+            .env("HIRAM_HOME", &home)
+            .env("HOME", &home)
+            .args(["verify", "serve"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let v1_sock = home.join("orca-verify/run/worker.sock");
+    let v2_sock = home.join("orca-verify/run/worker-v2.sock");
+    let authority = wait_v2_ready(&v2_sock);
+
+    let v1_transport = UnixWorkerTransport::new(Duration::from_secs(5));
+    let v1_caps = v1_transport
+        .capabilities(v1_sock.to_str().unwrap(), VERIFY_FDM)
+        .unwrap();
+    assert_eq!(v1_caps["authority"], authority);
+    assert_eq!(v1_caps["ready"], true);
+
+    let mut c = WorkerV2Client::connect(&v2_sock, Some(authority.clone()), Duration::from_secs(10)).unwrap();
+    let (v2_caps, _, _) = c.call("capabilities", json!({}), &[], None).unwrap();
+    assert_eq!(v2_caps["protocol"], 2);
+    assert_eq!(v2_caps["profile"], "orca-verify");
+    let pins = v2_caps["pins"].clone();
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let gcode = fs::read(repo_root.join("spec/v1/verify-fdm/clean_annulus.gcode")).unwrap();
+    let gsha = sha256_hex(&gcode);
+    let policy = fs::read(repo_root.join("spec/v1/verify-fdm/policy_a1_mini_annulus.json")).unwrap();
+    let psha = sha256_hex(&policy);
+
+    // Resumable put_stream for gcode + offset_conflict check
+    let half = gcode.len() / 2;
+    c.call("put_stream", json!({"kind": "gcode", "sha256": gsha, "bytes": gcode.len(), "offset": 0}), &gcode[..half], None).unwrap();
+    let gap = c.call("put_stream", json!({"kind": "gcode", "sha256": gsha, "bytes": gcode.len(), "offset": half + 4}), &gcode[half + 4..], None).unwrap_err();
+    assert!(matches!(gap, WorkerError::Remote { ref code, .. } if code == "offset_conflict"));
+    let (ps_done, _, _) = c.call("put_stream", json!({"kind": "gcode", "sha256": gsha, "bytes": gcode.len(), "offset": half, "final": true}), &gcode[half..], None).unwrap();
+    assert_eq!(ps_done["complete"], true);
+
+    // Immutable put_fd for policy (+ mutable rejection)
+    let rw_p = home.join("pol_rw.json");
+    let mut rwf = File::options().create_new(true).read(true).write(true).mode(0o600).open(&rw_p).unwrap();
+    rwf.write_all(&policy).unwrap();
+    let merr = c.put_fd("policy", &psha, policy.len(), rwf.as_raw_fd()).unwrap_err();
+    assert!(matches!(merr, WorkerError::Remote { ref code, .. } if code == "mutable_descriptor"));
+
+    let ro_p = home.join("pol_ro.json");
+    {
+        let mut f = File::options().create_new(true).write(true).mode(0o600).open(&ro_p).unwrap();
+        f.write_all(&policy).unwrap();
+        set_readonly_0400(&f).unwrap();
+    }
+    let rof = File::open(&ro_p).unwrap();
+    c.put_fd("policy", &psha, policy.len(), rof.as_raw_fd()).unwrap();
+
+    let manifest = serde_json::to_vec(&json!({
+        "kind": "verify-fdm.v1",
+        "pins": pins,
+        "gcode": {"sha256": gsha, "bytes": gcode.len()},
+        "policy": {"sha256": psha, "bytes": policy.len()},
+    }))
+    .unwrap();
+    let msha = sha256_hex(&manifest);
+    c.call("put", json!({"kind": "manifest", "sha256": msha, "bytes": manifest.len()}), &manifest, None).unwrap();
+
+    // Watch + submit on same connection
+    let (wsid, _) = c.watch("live-orca-v2-1", 0, 16).unwrap();
+    c.call("submit", json!({"key": "live-orca-v2-1", "manifestSha256": msha}), &[], None).unwrap();
+    let mut rsha = String::new();
+    let dl = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < dl && rsha.is_empty() {
+        let f = c.recv_frame().unwrap();
+        if (f.flags & V2_FLAG_EVENT) != 0 && f.stream_id == wsid {
+            let st = f.header["body"]["snapshot"]["state"].as_str().unwrap_or("");
+            if matches!(st, "succeeded" | "failed" | "cancelled") {
+                assert_eq!(st, "succeeded", "live orca-verify job failed: {}", f.header);
+                rsha = f.header["body"]["snapshot"]["receiptSha256"].as_str().unwrap().to_owned();
+            }
+        }
+    }
+    assert!(!rsha.is_empty());
+
+    // Byte-for-byte parity with UDS v1 for receipt & findings via get_fd!
+    for role in ["receipt", "findings"] {
+        let (_, v1_bytes) = v1_transport
+            .call(
+                v1_sock.to_str().unwrap(),
+                VERIFY_FDM,
+                &authority,
+                "get",
+                json!({"key": "live-orca-v2-1", "receiptSha256": rsha, "role": role}),
+                Vec::new(),
+            )
+            .unwrap();
+        let (meta, fd) = c.get_fd("live-orca-v2-1", &rsha, role, 60).unwrap();
+        let cas_root = home.join("orca-verify/data/cas/sha256");
+        verify_immutable_fd(fd.as_raw_fd(), Some(&cas_root)).unwrap();
+        let mut fd_bytes = Vec::new();
+        File::from(fd).read_to_end(&mut fd_bytes).unwrap();
+        assert_eq!(fd_bytes, v1_bytes, "live orca-verify get_fd vs v1 mismatch for {role}");
+        if role == "findings" {
+            let fjson: Value = serde_json::from_slice(&fd_bytes).unwrap();
+            assert_eq!(fjson["verdict"], "pass");
+        }
+        c.call("release_lease", json!({"leaseId": meta["leaseId"]}), &[], None).unwrap();
+    }
+    let (acked, _, _) = c.call("ack", json!({"key": "live-orca-v2-1", "receiptSha256": rsha}), &[], None).unwrap();
+    assert_eq!(acked["availability"], "acknowledged");
+    drop(c);
+
+    // Graceful SIGTERM shutdown removes both sockets!
+    let mut child = guard.0.take().unwrap();
+    // SAFETY: child is live and owned by us.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let dl = Instant::now() + Duration::from_secs(5);
+    let st = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < dl, "hiram-orca verify serve did not exit on SIGTERM");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(st.success(), "hiram-orca verify serve exit status: {st:?}");
+    assert!(!v1_sock.exists() && !v2_sock.exists());
+    let _ = fs::remove_dir_all(&home);
 }
 
 // ============================================================================

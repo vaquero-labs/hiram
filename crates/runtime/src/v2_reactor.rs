@@ -5,7 +5,7 @@
 //! and fail-closed `offset_conflict` verification), `has_blobs`, and push `watch` frames
 //! dispatched directly from `service::supervise()`.
 use crate::Result;
-use crate::fd_pass::send_fd;
+use crate::fd_pass::send_fd_nonblocking;
 use crate::journal::private_dir;
 use crate::platform::{
     close_tracked_value, make_nonblocking_pipe, register_tracked_fd, same_user, with_fork_lock,
@@ -327,6 +327,10 @@ impl PutStreamManager {
             new_slice = &payload[overlap_len..];
         }
 
+        if req.is_final && end.max(s.received) != req.bytes {
+            return Err("offset_conflict");
+        }
+
         if !new_slice.is_empty() {
             let mut f = File::options()
                 .create(true)
@@ -345,10 +349,6 @@ impl PutStreamManager {
             .received
             .saturating_add(V2_PUT_STREAM_CREDIT_BYTES)
             .min(req.bytes);
-
-        if req.is_final && s.received != req.bytes {
-            return Err("offset_conflict");
-        }
 
         if s.received == req.bytes {
             let finished = self.sessions.remove(&key).unwrap();
@@ -440,6 +440,8 @@ struct V2Conn {
     stream: TrackedFd<UnixStream>,
     last_io: Instant,
     read_phase: ReadPhase,
+    read_closed: bool,
+    in_flight: usize,
     outbound: VecDeque<SerializedOut>,
 }
 
@@ -449,8 +451,14 @@ impl V2Conn {
             stream,
             last_io: now,
             read_phase: ReadPhase::Prefix { buf: [0; V2_PREFIX_LEN], read: 0, fd: None },
+            read_closed: false,
+            in_flight: 0,
             outbound: VecDeque::new(),
         }
+    }
+
+    fn ready_to_close(&self) -> bool {
+        self.read_closed && self.in_flight == 0 && self.outbound.is_empty()
     }
 
     fn has_guard(&self) -> bool {
@@ -583,10 +591,15 @@ fn run_v2_reactor(
             break;
         }
 
-        // Drain outbound replies & watch events from supervise().
+        // Drain outbound replies & watch events from supervise(), preserving FIFO per conn.
+        let mut flush_cids: Vec<u64> = Vec::new();
         while let Ok(msg) = out_rx.try_recv() {
             let cid = msg.conn_id;
+            let is_response = (msg.flags & V2_FLAG_RESPONSE) != 0;
             if let Some(conn) = conns.get_mut(&cid) {
+                if is_response {
+                    conn.in_flight = conn.in_flight.saturating_sub(1);
+                }
                 if !conn.enqueue(msg) {
                     // Outbound queue overflow: drop connection cleanly.
                     if let Some(removed) = conns.remove(&cid) {
@@ -595,6 +608,8 @@ fn run_v2_reactor(
                         }
                         bridge.disconnected(cid);
                     }
+                } else if !flush_cids.contains(&cid) {
+                    flush_cids.push(cid);
                 }
             } else {
                 let had_guard = msg.guard.is_some();
@@ -604,12 +619,28 @@ fn run_v2_reactor(
                 }
             }
         }
+        // Flush newly enqueued outbound frames immediately to minimize per-RPC latency
+        // and complete half-closed one-shot clients without an extra poll round-trip.
+        for cid in flush_cids {
+            let mut drop_conn = false;
+            if let Some(conn) = conns.get_mut(&cid) {
+                if !step_v2_write(conn, &bridge) || conn.ready_to_close() {
+                    drop_conn = true;
+                }
+            }
+            if drop_conn && let Some(conn) = conns.remove(&cid) {
+                if conn.has_guard() {
+                    bridge.notify_mem();
+                }
+                bridge.disconnected(cid);
+            }
+        }
 
-        // Evict idle connections.
+        // Evict idle or cleanly finished half-closed connections.
         let now = Instant::now();
         let mut stale = Vec::new();
         for (&cid, conn) in &conns {
-            if now.duration_since(conn.last_io) >= V2_IDLE_TIMEOUT {
+            if conn.ready_to_close() || now.duration_since(conn.last_io) >= V2_IDLE_TIMEOUT {
                 stale.push(cid);
             }
         }
@@ -645,16 +676,21 @@ fn run_v2_reactor(
 
         let conn_base = pollfds.len();
         for (&cid, conn) in &conns {
-            let mut ev = libc::POLLIN;
+            let mut ev: libc::c_short = 0;
+            if !conn.read_closed {
+                ev |= libc::POLLIN;
+            }
             if !conn.outbound.is_empty() {
                 ev |= libc::POLLOUT;
             }
-            pollfds.push(libc::pollfd {
-                fd: conn.stream.get().as_raw_fd(),
-                events: ev,
-                revents: 0,
-            });
-            poll_ids.push(cid);
+            if ev != 0 {
+                pollfds.push(libc::pollfd {
+                    fd: conn.stream.get().as_raw_fd(),
+                    events: ev,
+                    revents: 0,
+                });
+                poll_ids.push(cid);
+            }
         }
 
         // SAFETY: all fds in pollfds stay open across poll(2).
@@ -711,12 +747,25 @@ fn run_v2_reactor(
                 continue;
             };
             let mut remove = false;
-            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-                && !step_v2_read(cid, conn, wire, &authority, &mem, &bridge)
+            if (revents & libc::POLLERR) != 0 && (revents & libc::POLLIN) == 0 {
+                remove = true;
+            }
+            if !remove
+                && !conn.read_closed
+                && (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            {
+                match step_v2_read(cid, conn, wire, &authority, &mem, &bridge) {
+                    V2ReadOutcome::Continue | V2ReadOutcome::HalfClosed => {}
+                    V2ReadOutcome::CloseNow => remove = true,
+                }
+            }
+            if !remove
+                && ((revents & libc::POLLOUT) != 0 || !conn.outbound.is_empty())
+                && !step_v2_write(conn, &bridge)
             {
                 remove = true;
             }
-            if !remove && (revents & libc::POLLOUT) != 0 && !step_v2_write(conn, &bridge) {
+            if !remove && conn.ready_to_close() {
                 remove = true;
             }
             if remove {
@@ -734,6 +783,12 @@ fn run_v2_reactor(
     }
 }
 
+enum V2ReadOutcome {
+    Continue,
+    HalfClosed,
+    CloseNow,
+}
+
 fn step_v2_read(
     conn_id: u64,
     conn: &mut V2Conn,
@@ -741,16 +796,22 @@ fn step_v2_read(
     authority: &str,
     mem: &Arc<MemoryBudget>,
     bridge: &V2Bridge,
-) -> bool {
+) -> V2ReadOutcome {
     loop {
         match &mut conn.read_phase {
             ReadPhase::Prefix { buf, read, fd } => {
                 match recv_with_optional_fd(conn.stream.get(), &mut buf[*read..]) {
-                    Ok((0, _)) => return false,
+                    Ok((0, _)) => {
+                        conn.read_closed = true;
+                        if *read == 0 && fd.is_none() {
+                            return V2ReadOutcome::HalfClosed;
+                        }
+                        return V2ReadOutcome::CloseNow;
+                    }
                     Ok((n, got_fd)) => {
                         if let Some(f) = got_fd {
                             if fd.is_some() {
-                                return false;
+                                return V2ReadOutcome::CloseNow;
                             }
                             *fd = Some(f);
                         }
@@ -759,11 +820,17 @@ fn step_v2_read(
                         if *read == V2_PREFIX_LEN {
                             let prefix = match V2FramePrefix::decode(buf) {
                                 Ok(p) => p,
-                                Err(_) => return false,
+                                Err(code) => {
+                                    conn.enqueue_err(0, None, code);
+                                    conn.read_closed = true;
+                                    return V2ReadOutcome::HalfClosed;
+                                }
                             };
                             let taken_fd = fd.take();
                             if prefix.has_fd() != taken_fd.is_some() {
-                                return false;
+                                conn.enqueue_err(prefix.stream_id, None, "bad_frame");
+                                conn.read_closed = true;
+                                return V2ReadOutcome::HalfClosed;
                             }
                             conn.read_phase = ReadPhase::Header {
                                 prefix,
@@ -774,13 +841,15 @@ fn step_v2_read(
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
-                    Err(_) => return false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return V2ReadOutcome::Continue;
+                    }
+                    Err(_) => return V2ReadOutcome::CloseNow,
                 }
             }
             ReadPhase::Header { buf, read, .. } => {
                 match conn.stream.get_mut().read(&mut buf[*read..]) {
-                    Ok(0) => return false,
+                    Ok(0) => return V2ReadOutcome::CloseNow,
                     Ok(n) => {
                         *read += n;
                         conn.last_io = Instant::now();
@@ -822,20 +891,23 @@ fn step_v2_read(
                                     }
                                     Err(code) => {
                                         conn.enqueue_err(prefix.stream_id, None, code);
-                                        return false;
+                                        conn.read_closed = true;
+                                        return V2ReadOutcome::HalfClosed;
                                     }
                                 }
                             }
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
-                    Err(_) => return false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return V2ReadOutcome::Continue;
+                    }
+                    Err(_) => return V2ReadOutcome::CloseNow,
                 }
             }
             ReadPhase::Payload { buf, read, .. } => {
                 match conn.stream.get_mut().read(&mut buf[*read..]) {
-                    Ok(0) => return false,
+                    Ok(0) => return V2ReadOutcome::CloseNow,
                     Ok(n) => {
                         *read += n;
                         conn.last_io = Instant::now();
@@ -867,8 +939,10 @@ fn step_v2_read(
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
-                    Err(_) => return false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return V2ReadOutcome::Continue;
+                    }
+                    Err(_) => return V2ReadOutcome::CloseNow,
                 }
             }
         }
@@ -900,6 +974,8 @@ fn dispatch_v2_frame(
                     bridge.notify_mem();
                 }
                 conn.enqueue_err(stream_id, req_id_copy.as_deref(), code);
+            } else {
+                conn.in_flight += 1;
             }
         }
         Err(code) => {
@@ -916,13 +992,28 @@ fn step_v2_write(conn: &mut V2Conn, bridge: &V2Bridge) -> bool {
     while let Some(front) = conn.outbound.front_mut() {
         if !front.prefix_sent {
             if let Some(ref file) = front.fd {
-                // Attach SCM_RIGHTS FD strictly to the 16-byte prefix.
-                match send_fd(conn.stream.get(), &front.prefix, file.as_raw_fd()) {
-                    Ok(()) => {
+                // Attach SCM_RIGHTS FD strictly to the 16-byte prefix without blocking.
+                match send_fd_nonblocking(conn.stream.get(), &front.prefix, file.as_raw_fd()) {
+                    Ok(V2_PREFIX_LEN) => {
                         front.prefix_sent = true;
                         front.fd = None; // Release our duplicate FD immediately after sendmsg.
                         conn.last_io = Instant::now();
                     }
+                    Ok(n) if n > 0 => {
+                        // Partial sendmsg already delivered SCM_RIGHTS with the first bytes;
+                        // prepend the remaining prefix bytes onto `body`.
+                        let mut combined =
+                            Vec::with_capacity((V2_PREFIX_LEN - n) + front.body.len());
+                        combined.extend_from_slice(&front.prefix[n..]);
+                        combined.extend_from_slice(&front.body);
+                        front.body = combined;
+                        front.prefix_sent = true;
+                        front.fd = None;
+                        conn.last_io = Instant::now();
+                    }
+                    Ok(_) => return false,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
                     Err(_) => return false,
                 }
             } else {

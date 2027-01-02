@@ -7,7 +7,7 @@
 //! When `V2_FLAG_HAS_FD` is set, a single `SCM_RIGHTS` file descriptor is attached to the
 //! 16-byte frame prefix via `crate::fd_pass::send_fd` / `recvmsg` (`FD_CLOEXEC`).
 use crate::Result;
-use crate::fd_pass::{send_fd, verify_immutable_fd};
+use crate::fd_pass::{send_fd, verify_immutable_fd, wait_readable_respecting_timeout};
 use crate::platform::with_fork_lock;
 use crate::protocol::{Labels, MAX_HEADER, Put, Wire, digest, identifier, object};
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,9 @@ pub fn parse_v2_request(
     if hdr.op != "put_fd" && frame.fd.is_some() {
         return Err("bad_frame");
     }
+    if !matches!(hdr.op.as_str(), "put" | "put_stream") && !frame.payload.is_empty() {
+        return Err("bad_frame");
+    }
 
     let body = hdr.body.get();
     if !body.starts_with('{') {
@@ -383,7 +386,7 @@ pub fn parse_v2_request(
             if let (Some(key), Some(rsha), Some(role)) = (b.key, b.receipt_sha256, b.role) {
                 if !identifier(&key)
                     || !digest(&rsha)
-                    || !wire.roles.contains(&role.as_str())
+                    || (role != "receipt" && !wire.roles.contains(&role.as_str()))
                 {
                     return Err("bad_request");
                 }
@@ -414,7 +417,11 @@ pub fn parse_v2_request(
         "watch" => {
             let WatchBody { key, after_revision, credits } =
                 serde_json::from_str(body).map_err(|_| "bad_request")?;
-            if !identifier(&key) || credits == 0 || credits > V2_MAX_WATCH_CREDITS {
+            if frame.stream_id == 0
+                || !identifier(&key)
+                || credits == 0
+                || credits > V2_MAX_WATCH_CREDITS
+            {
                 return Err("bad_request");
             }
             V2Op::Watch { key, after_revision, credits }
@@ -482,6 +489,9 @@ union RecvCmsgBuf {
 
 /// Non-blocking-compatible `recvmsg` reading into `buf` and capturing any attached `SCM_RIGHTS` FD
 /// inside `with_fork_lock` with `FD_CLOEXEC`.
+///
+/// For blocking sockets, waits via `poll(2)` outside `with_fork_lock` and then issues
+/// `MSG_DONTWAIT` inside `with_fork_lock`, so `SPAWN_LOCK` is never held across blocking I/O.
 pub fn recv_with_optional_fd(
     stream: &UnixStream,
     buf: &mut [u8],
@@ -491,58 +501,83 @@ pub fn recv_with_optional_fd(
     }
     // SAFETY: pure size query for one RawFd.
     let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast(),
-        iov_len: buf.len(),
+    if cmsg_space > size_of::<RecvCmsgBuf>() {
+        return Err(io::Error::other("cmsg buffer too small"));
+    }
+    let fd = stream.as_raw_fd();
+    // SAFETY: F_GETFL inspects descriptor status flags for a live socket FD.
+    let is_nonblocking = unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        fl >= 0 && (fl & libc::O_NONBLOCK) != 0
     };
-    let mut cbuf = RecvCmsgBuf { buf: [0u8; 64] };
+
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
+    let base_flags = libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT;
     #[cfg(not(target_os = "linux"))]
-    let flags = 0;
+    let base_flags = libc::MSG_DONTWAIT;
 
-    with_fork_lock(|| unsafe {
-        let mut msg: libc::msghdr = zeroed();
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as _;
-
-        let rc = libc::recvmsg(stream.as_raw_fd(), &mut msg, flags);
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+    loop {
+        if !is_nonblocking {
+            wait_readable_respecting_timeout(fd)?;
         }
-        let n = rc as usize;
-        let mut received: Vec<OwnedFd> = Vec::new();
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_ptr = libc::CMSG_DATA(cmsg);
-                let hdr_offset = data_ptr as usize - cmsg as usize;
-                let total_len = (*cmsg).cmsg_len as usize;
-                if total_len >= hdr_offset {
-                    let count = (total_len - hdr_offset) / size_of::<RawFd>();
-                    for i in 0..count {
-                        let mut raw: RawFd = -1;
-                        std::ptr::copy_nonoverlapping(
-                            data_ptr.add(i * size_of::<RawFd>()),
-                            (&mut raw as *mut RawFd).cast::<u8>(),
-                            size_of::<RawFd>(),
-                        );
-                        if raw >= 0 {
-                            let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
-                            received.push(OwnedFd::from_raw_fd(raw));
+
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut cbuf = RecvCmsgBuf { buf: [0u8; 64] };
+
+        let res = with_fork_lock(|| unsafe {
+            let mut msg: libc::msghdr = zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_space as _;
+
+            let rc = libc::recvmsg(fd, &mut msg, base_flags);
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = rc as usize;
+            let mut received: Vec<OwnedFd> = Vec::new();
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    let hdr_offset = data_ptr as usize - cmsg as usize;
+                    let total_len = (*cmsg).cmsg_len as usize;
+                    if total_len >= hdr_offset {
+                        let count = (total_len - hdr_offset) / size_of::<RawFd>();
+                        for i in 0..count {
+                            let mut raw: RawFd = -1;
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr.add(i * size_of::<RawFd>()),
+                                (&mut raw as *mut RawFd).cast::<u8>(),
+                                size_of::<RawFd>(),
+                            );
+                            if raw >= 0 {
+                                let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+                                received.push(OwnedFd::from_raw_fd(raw));
+                            }
                         }
                     }
                 }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || received.len() > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated or multi-fd cmsg",
+                ));
+            }
+            Ok((n, received.pop()))
+        });
+        match res {
+            Err(e) if !is_nonblocking && e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if !is_nonblocking && e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
         }
-        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || received.len() > 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated or multi-fd cmsg"));
-        }
-        Ok((n, received.pop()))
-    })
+    }
 }
 
 /// Blocking helper writing one complete v2 frame (including optional `SCM_RIGHTS` FD on prefix).
@@ -683,11 +718,20 @@ impl V2Client {
                 "credit_exceeded" => "credit_exceeded",
                 "key_conflict" => "key_conflict",
                 "unknown_key" => "unknown_key",
+                "unknown_role" => "unknown_role",
                 "digest_mismatch" => "digest_mismatch",
                 "receipt_mismatch" => "receipt_mismatch",
                 "artifact_expired" => "artifact_expired",
                 "missing_input" => "missing_input",
                 "storage_pressure" => "storage_pressure",
+                "resource_limit" => "resource_limit",
+                "worker_blocked" => "worker_blocked",
+                "pin_mismatch" => "pin_mismatch",
+                "bad_manifest" => "bad_manifest",
+                "bad_policy" => "bad_policy",
+                "unapproved_input" => "unapproved_input",
+                "invalid_output" => "invalid_output",
+                "unsupported_version" => "unsupported_version",
                 "bad_request" => "bad_request",
                 "bad_frame" => "bad_frame",
                 "authority_mismatch" => "authority_mismatch",

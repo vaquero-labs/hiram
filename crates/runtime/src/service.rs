@@ -5,7 +5,8 @@ use crate::platform::{
     same_user, shutdown_fd, shutdown_requested, with_fork_lock,
 };
 use crate::protocol::*;
-use crate::v2_protocol::{GetFdTarget, V2_MAX_WATCH_CREDITS, V2Op};
+use crate::sqlite::Param;
+use crate::v2_protocol::{GetFdTarget, V2_MAX_PAYLOAD_LEN, V2_MAX_WATCH_CREDITS, V2Op};
 use crate::v2_reactor::{
     PutStreamManager, PutStreamStep, V2Bridge, V2InboundRequest, V2ReactorHandle,
     format_watch_event, listen_v2,
@@ -1191,15 +1192,22 @@ impl ShutdownWatcher {
     fn spawn<O: Send + 'static>(
         event_tx: mpsc::Sender<Event<O>>,
         reactor: Option<Arc<ReactorControl>>,
+        v2_reactor: Option<V2ReactorHandle>,
     ) -> Result<Self> {
         install_shutdown_handler();
         let stop_pipe = WakePipe::new()?;
         let stop_fd = stop_pipe.read_fd();
         let handle = thread::spawn(move || {
-            if shutdown_requested() {
+            let stop_all = || {
                 if let Some(ctrl) = &reactor {
                     ctrl.stop_accepting();
                 }
+                if let Some(v2) = &v2_reactor {
+                    v2.stop_accepting();
+                }
+            };
+            if shutdown_requested() {
+                stop_all();
                 let _ = event_tx.send(Event::Shutdown);
                 return;
             }
@@ -1216,11 +1224,9 @@ impl ShutdownWatcher {
                 // SAFETY: sig_fd is process-lifetime and stop_fd stays open until join().
                 let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
                 if rc < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                         if shutdown_requested() {
-                            if let Some(ctrl) = &reactor {
-                                ctrl.stop_accepting();
-                            }
+                            stop_all();
                             let _ = event_tx.send(Event::Shutdown);
                             break;
                         }
@@ -1232,9 +1238,7 @@ impl ShutdownWatcher {
                     break;
                 }
                 if fds[0].revents != 0 || shutdown_requested() {
-                    if let Some(ctrl) = &reactor {
-                        ctrl.stop_accepting();
-                    }
+                    stop_all();
                     let _ = event_tx.send(Event::Shutdown);
                     break;
                 }
@@ -1266,6 +1270,50 @@ pub trait Executor<A: Adapter>: Clone + Send + 'static {
     fn blocks_queue(code: &str) -> bool;
 }
 
+/// Derive the sibling multiplexed UDS v2 socket path (`run/worker-v2.sock`) from a
+/// v1 worker socket path (`run/worker.sock`).
+pub fn sibling_v2_socket_path(v1_socket: &Path) -> Option<PathBuf> {
+    if v1_socket.file_name().and_then(|n| n.to_str()) == Some("worker-v2.sock") {
+        return None;
+    }
+    Some(v1_socket.parent()?.join("worker-v2.sock"))
+}
+
+struct V1ReactorGuard {
+    ctrl: Arc<ReactorControl>,
+    handle: Option<thread::JoinHandle<()>>,
+    path: PathBuf,
+}
+
+impl Drop for V1ReactorGuard {
+    fn drop(&mut self) {
+        self.ctrl.force_close();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct V2ReactorGuard {
+    handle: V2ReactorHandle,
+    join: Option<thread::JoinHandle<()>>,
+    path: PathBuf,
+}
+
+impl Drop for V2ReactorGuard {
+    fn drop(&mut self) {
+        self.handle.force_close();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Serve a production worker daemon on both the frozen v1 socket (`run/worker.sock`, when
+/// `socket` is `Some`) and its sibling multiplexed UDS v2 socket (`run/worker-v2.sock`)
+/// against the same single-writer `Journal`.
 pub fn serve<A: Adapter, E: Executor<A>>(
     db: &Journal<A>,
     engine: Option<E>,
@@ -1275,7 +1323,8 @@ pub fn serve<A: Adapter, E: Executor<A>>(
     socket: Option<PathBuf>,
 ) -> Result<()> {
     let mem = Arc::new(MemoryBudget::new(A::IN_FLIGHT_MEMORY.max(A::WIRE.output).max(MAX_HEADER)));
-    serve_with_budget_and_v2(db, engine, capabilities, workers, timeout, socket, None, mem)
+    let v2_socket = socket.as_deref().and_then(sibling_v2_socket_path);
+    serve_with_budget_and_v2(db, engine, capabilities, workers, timeout, socket, v2_socket, mem)
 }
 
 /// Serve both the frozen v1 socket (`run/worker.sock`, optional) and the multiplexed
@@ -1310,10 +1359,16 @@ fn serve_with_budget_and_v2<A: Adapter, E: Executor<A>>(
     let mem_notify_pending = Arc::new(AtomicBool::new(false));
     let bridge = ClientBridge::new(event_tx.clone(), gate, mem_notify_pending.clone());
 
-    let mut reactor_state: Option<(Arc<ReactorControl>, thread::JoinHandle<()>, PathBuf)> = None;
-    let mut v2_state: Option<(V2ReactorHandle, thread::JoinHandle<()>, PathBuf)> = None;
+    // Bind v1 first, then sibling v2; RAII guards ensure any partial-bind error or
+    // shutdown always force-closes, joins, and unlinks bound sockets cleanly.
+    let reactor_state = if let Some(path) = socket {
+        let (ctrl, handle) = listen(wire, &path, db.authority.clone(), bridge.clone(), mem.clone())?;
+        Some(V1ReactorGuard { ctrl, handle: Some(handle), path })
+    } else {
+        None
+    };
 
-    if let Some(path) = v2_socket {
+    let v2_state = if let Some(path) = v2_socket {
         let req_tx = event_tx.clone();
         let disc_tx = event_tx.clone();
         let mem_tx = event_tx.clone();
@@ -1330,13 +1385,12 @@ fn serve_with_budget_and_v2<A: Adapter, E: Executor<A>>(
             },
         );
         let (handle, join) = listen_v2(wire, &path, db.authority.clone(), v2_bridge, mem.clone())?;
-        v2_state = Some((handle, join, path));
-    }
+        Some(V2ReactorGuard { handle, join: Some(join), path })
+    } else {
+        None
+    };
 
-    if let Some(path) = socket {
-        let (ctrl, handle) = listen(wire, &path, db.authority.clone(), bridge.clone(), mem.clone())?;
-        reactor_state = Some((ctrl, handle, path));
-    } else if v2_state.is_none() {
+    if reactor_state.is_none() && v2_state.is_none() {
         let authority = db.authority.clone();
         let stdio_bridge = bridge.clone();
         let stdio_mem = mem.clone();
@@ -1353,9 +1407,10 @@ fn serve_with_budget_and_v2<A: Adapter, E: Executor<A>>(
         });
     }
 
-    let reactor_ctrl = reactor_state.as_ref().map(|(c, _, _)| c.clone());
-    let v2_handle = v2_state.as_ref().map(|(h, _, _)| h.clone());
-    let watcher = ShutdownWatcher::spawn(event_tx.clone(), reactor_ctrl.clone())?;
+    let reactor_ctrl = reactor_state.as_ref().map(|g| g.ctrl.clone());
+    let v2_handle = v2_state.as_ref().map(|g| g.handle.clone());
+    let watcher =
+        ShutdownWatcher::spawn(event_tx.clone(), reactor_ctrl.clone(), v2_handle.clone())?;
     eprintln!("{capabilities}");
 
     let outcome = supervise(
@@ -1374,18 +1429,52 @@ fn serve_with_budget_and_v2<A: Adapter, E: Executor<A>>(
     );
 
     db.checkpoint_truncate();
-    if let Some((ctrl, handle, path)) = reactor_state {
-        ctrl.force_close();
-        let _ = handle.join();
-        let _ = fs::remove_file(path);
-    }
-    if let Some((handle, join, path)) = v2_state {
-        handle.force_close();
-        let _ = join.join();
-        let _ = fs::remove_file(path);
-    }
+    drop(reactor_state);
+    drop(v2_state);
     drop(watcher);
     outcome
+}
+
+/// Materialize verified bytes (receipt, inline artifact, or inline upload) as an immutable
+/// `0o400` CAS object under `$DATA/cas/sha256` protected by a durable `cas_leases` lease.
+///
+/// Preserves exact `cas_objects.refcount` conservation (`refcount = 0` for newly staged
+/// ephemeral objects) so `Journal::recount()` matches `Journal::accounting()` and
+/// `release_lease` / periodic GC cleanly reclaims unreferenced bytes.
+fn stage_immutable_leased_fd<A: Adapter>(
+    db: &Journal<A>,
+    data: &[u8],
+    expected_sha: &str,
+    lease_ttl_secs: u64,
+) -> Result<(fs::File, String, u64)> {
+    let bytes = data.len() as u64;
+    if bytes == 0 || !digest(expected_sha) {
+        return Err("integrity_lost");
+    }
+    let need_stage = db
+        .cas()
+        .object_path(expected_sha)
+        .and_then(|p| crate::cas_os::verify_immutable_file(&p, bytes))
+        .is_err();
+    if need_stage {
+        db.cas().stage_bytes(data, Some(expected_sha))?;
+    }
+    let bytes_i64 = i64::try_from(bytes).map_err(|_| "storage_pressure")?;
+    let lease_id = db.db().transaction(|| {
+        db.db().run(
+            "INSERT OR IGNORE INTO cas_objects(sha256, bytes) VALUES(?, ?)",
+            &[Param::Text(expected_sha), Param::Int(bytes_i64)],
+        )?;
+        db.cas().acquire_lease(db.db(), expected_sha, lease_ttl_secs)
+    })?;
+    match db.cas().open_readonly_fd(expected_sha, bytes) {
+        Ok(file) => Ok((file, lease_id, bytes)),
+        Err(code) => {
+            let _ = db.release_cas_lease(&lease_id);
+            let _ = db.gc_cas(16);
+            Err(code)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1417,6 +1506,14 @@ fn supervise<A: Adapter, E: Executor<A>>(
             let drained = db.collect_batch(64)?;
             gc_backlog = drained >= 64;
             collected = Instant::now();
+            if drained == 0
+                && db
+                    .db()
+                    .run("SELECT 1 FROM cas_objects WHERE refcount = 0 LIMIT 1", &[])
+                    .is_ok_and(|rows| !rows.is_empty())
+            {
+                let _ = db.gc_cas(64);
+            }
             if drained > 0
                 && let Some(ref v2) = v2_handle
             {
@@ -1688,7 +1785,18 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                     },
                     V2Op::Get(k, h, r) => match db.handle_bounded(Op::Get(k, h, r), admission, &caps, Some(&mem)) {
-                        Ok((reply, rg)) => v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg),
+                        Ok((reply, rg)) => {
+                            if reply.1.len() > V2_MAX_PAYLOAD_LEN {
+                                let released = rg.is_some();
+                                drop(rg);
+                                if released && deferred_for_memory {
+                                    schedule = true;
+                                }
+                                v2.send_err(conn_id, stream_id, req_id_ref, "resource_limit");
+                            } else {
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
+                            }
+                        }
                         Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                     },
                     V2Op::Put(p, data) => {
@@ -1707,10 +1815,13 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         schedule = true;
                         match db.handle_bounded(Op::Submit(k.clone(), h, labels), admission, &caps, Some(&mem)) {
                             Ok((reply, rg)) => {
+                                // Reply to the submitter BEFORE emitting watch events so a
+                                // single multiplexed connection watching + submitting on two
+                                // streams receives its submit response on `stream_id` first.
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                                 if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
                                     watchers.notify_key(&k, rev, &snap, v2);
                                 }
-                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                             }
                             Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                         }
@@ -1724,10 +1835,10 @@ fn supervise<A: Adapter, E: Executor<A>>(
                                         flag.store(true, Ordering::Release);
                                     }
                                 }
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                                 if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
                                     watchers.notify_key(&k, rev, &snap, v2);
                                 }
-                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                             }
                             Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                         }
@@ -1735,10 +1846,10 @@ fn supervise<A: Adapter, E: Executor<A>>(
                     V2Op::Ack(k, h) => {
                         match db.handle_bounded(Op::Ack(k.clone(), h), admission, &caps, Some(&mem)) {
                             Ok((reply, rg)) => {
+                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                                 if let Ok(Some((rev, snap))) = db.lookup_job_snapshot(&k) {
                                     watchers.notify_key(&k, rev, &snap, v2);
                                 }
-                                v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, reply.1, None, rg);
                             }
                             Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                         }
@@ -1772,9 +1883,49 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         }
                     }
                     V2Op::PutStream(ps_req, payload) => {
+                        if ps_req.bytes > A::STAGING {
+                            let released = guard.is_some();
+                            drop(guard);
+                            if released && deferred_for_memory {
+                                schedule = true;
+                            }
+                            v2.send_err(conn_id, stream_id, req_id_ref, "storage_pressure");
+                            continue;
+                        }
                         let already = db.has_upload(&ps_req.kind, &ps_req.sha256, Some(ps_req.bytes));
                         if matches!(already, Ok(true)) {
+                            let released = guard.is_some();
                             drop(guard);
+                            if released && deferred_for_memory {
+                                schedule = true;
+                            }
+                            let bad_bounds = match ps_req.offset {
+                                None => !payload.is_empty(),
+                                Some(off) => {
+                                    off.checked_add(payload.len()).is_none_or(|end| end > ps_req.bytes)
+                                }
+                            };
+                            if bad_bounds {
+                                v2.send_err(conn_id, stream_id, req_id_ref, "offset_conflict");
+                                continue;
+                            }
+                            if let Some(mgr) = put_streams.as_mut() {
+                                mgr.abort(&ps_req.kind, &ps_req.sha256, ps_req.bytes);
+                            }
+                            // Refresh handoff LRU protection identically to `Op::Put` re-put.
+                            let _ = db.db().transaction(|| {
+                                let args = [Param::Text(&ps_req.kind), Param::Text(&ps_req.sha256)];
+                                db.db().run(
+                                    "UPDATE uploads SET staged=unixepoch()
+                                     WHERE kind=? AND hash=? AND staged <= unixepoch() - 300",
+                                    &args,
+                                )?;
+                                db.db().run(
+                                    "DELETE FROM upload_usage WHERE kind=? AND hash=?",
+                                    &args,
+                                )?;
+                                Ok(())
+                            });
                             v2.send_ok(
                                 conn_id,
                                 stream_id,
@@ -1800,7 +1951,11 @@ fn supervise<A: Adapter, E: Executor<A>>(
                             None => match PutStreamManager::new(db.data_dir()) {
                                 Ok(m) => put_streams.insert(m),
                                 Err(code) => {
+                                    let released = guard.is_some();
                                     drop(guard);
+                                    if released && deferred_for_memory {
+                                        schedule = true;
+                                    }
                                     v2.send_err(conn_id, stream_id, req_id_ref, code);
                                     continue;
                                 }
@@ -1862,7 +2017,32 @@ fn supervise<A: Adapter, E: Executor<A>>(
                         }
                     }
                     V2Op::PutFd(put, fd) => {
-                        match db.put_from_fd(put, fd) {
+                        if let Err(code) = crate::fd_pass::verify_immutable_fd(fd.as_raw_fd(), None) {
+                            v2.send_err(conn_id, stream_id, req_id_ref, code);
+                            continue;
+                        }
+                        let inline_guard = if !A::CAS_ENABLED || put.bytes < A::CAS_THRESHOLD {
+                            if put.bytes > A::STAGING {
+                                v2.send_err(conn_id, stream_id, req_id_ref, "storage_pressure");
+                                continue;
+                            }
+                            match mem.reserve_owned(put.bytes) {
+                                Ok(g) => Some(g),
+                                Err(code) => {
+                                    v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let res = db.put_from_fd(put, fd);
+                        let released = inline_guard.is_some();
+                        drop(inline_guard);
+                        if released && deferred_for_memory {
+                            schedule = true;
+                        }
+                        match res {
                             Ok(reply) => {
                                 v2.send_ok(conn_id, stream_id, req_id_ref, reply.0, Vec::new(), None, None);
                             }
@@ -1871,59 +2051,211 @@ fn supervise<A: Adapter, E: Executor<A>>(
                     }
                     V2Op::GetFd(target) => match target {
                         GetFdTarget::Artifact { key, receipt_sha256, role, lease_ttl_secs } => {
-                            match db.open_cas_artifact_fd_with_meta(&key, &receipt_sha256, &role, lease_ttl_secs) {
-                                Ok((file, lease_id, sha, bytes)) => {
-                                    v2.send_ok(
-                                        conn_id,
-                                        stream_id,
-                                        req_id_ref,
-                                        json!({
-                                            "role": role,
-                                            "sha256": sha,
-                                            "bytes": bytes,
-                                            "leaseId": lease_id,
-                                        }),
-                                        Vec::new(),
-                                        Some(file),
-                                        None,
-                                    );
+                            let has_cas = role != "receipt"
+                                && db
+                                    .db()
+                                    .run(
+                                        "SELECT 1 FROM cas_artifacts WHERE key=? AND role=?",
+                                        &[Param::Text(&key), Param::Text(&role)],
+                                    )
+                                    .is_ok_and(|rows| !rows.is_empty());
+                            if has_cas {
+                                match db.open_cas_artifact_fd_with_meta(
+                                    &key,
+                                    &receipt_sha256,
+                                    &role,
+                                    lease_ttl_secs,
+                                ) {
+                                    Ok((file, lease_id, sha, bytes)) => {
+                                        v2.send_ok(
+                                            conn_id,
+                                            stream_id,
+                                            req_id_ref,
+                                            json!({
+                                                "role": role,
+                                                "sha256": sha,
+                                                "bytes": bytes,
+                                                "leaseId": lease_id,
+                                            }),
+                                            Vec::new(),
+                                            Some(file),
+                                            None,
+                                        );
+                                    }
+                                    Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                                 }
-                                Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                            } else {
+                                // Receipt or inline SQLite artifact (CAS_ENABLED=false daemons):
+                                // validate identically to UDS v1 `get`, then materialize an
+                                // immutable 0o400 leased CAS FD for zero-copy SCM_RIGHTS handoff.
+                                match db.handle_bounded(
+                                    Op::Get(key, receipt_sha256, role.clone()),
+                                    admission,
+                                    &caps,
+                                    Some(&mem),
+                                ) {
+                                    Ok((reply, rg)) => {
+                                        let sha = reply.0["sha256"].as_str().unwrap_or("").to_owned();
+                                        let staged = stage_immutable_leased_fd(
+                                            db,
+                                            &reply.1,
+                                            &sha,
+                                            lease_ttl_secs,
+                                        );
+                                        let released = rg.is_some();
+                                        drop(reply);
+                                        drop(rg);
+                                        if released && deferred_for_memory {
+                                            schedule = true;
+                                        }
+                                        match staged {
+                                            Ok((file, lease_id, bytes)) => {
+                                                v2.send_ok(
+                                                    conn_id,
+                                                    stream_id,
+                                                    req_id_ref,
+                                                    json!({
+                                                        "role": role,
+                                                        "sha256": sha,
+                                                        "bytes": bytes,
+                                                        "leaseId": lease_id,
+                                                    }),
+                                                    Vec::new(),
+                                                    Some(file),
+                                                    None,
+                                                );
+                                            }
+                                            Err(code) => {
+                                                v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                            }
+                                        }
+                                    }
+                                    Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                                }
                             }
                         }
                         GetFdTarget::Upload { kind, sha256: sha, lease_ttl_secs } => {
-                            match db.open_cas_upload_fd(&kind, &sha, lease_ttl_secs) {
-                                Ok((file, lease_id)) => {
-                                    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-                                    v2.send_ok(
-                                        conn_id,
-                                        stream_id,
-                                        req_id_ref,
-                                        json!({
-                                            "kind": kind,
-                                            "sha256": sha,
-                                            "bytes": bytes,
-                                            "leaseId": lease_id,
-                                        }),
-                                        Vec::new(),
-                                        Some(file),
-                                        None,
-                                    );
-                                }
+                            let upload_meta = db.db().run(
+                                "SELECT storage, CASE WHEN storage = 'cas' THEN bytes ELSE length(data) END
+                                 FROM uploads WHERE kind=? AND hash=?",
+                                &[Param::Text(&kind), Param::Text(&sha)],
+                            );
+                            match upload_meta {
                                 Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
+                                Ok(rows) if rows.is_empty() => {
+                                    v2.send_err(conn_id, stream_id, req_id_ref, "missing_input");
+                                }
+                                Ok(rows) => {
+                                    let storage = rows[0].text(0).unwrap_or("");
+                                    if storage == "cas" {
+                                        match db.open_cas_upload_fd(&kind, &sha, lease_ttl_secs) {
+                                            Ok((file, lease_id)) => {
+                                                let bytes =
+                                                    file.metadata().map(|m| m.len()).unwrap_or(0);
+                                                v2.send_ok(
+                                                    conn_id,
+                                                    stream_id,
+                                                    req_id_ref,
+                                                    json!({
+                                                        "kind": kind,
+                                                        "sha256": sha,
+                                                        "bytes": bytes,
+                                                        "leaseId": lease_id,
+                                                    }),
+                                                    Vec::new(),
+                                                    Some(file),
+                                                    None,
+                                                );
+                                            }
+                                            Err(code) => {
+                                                v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                            }
+                                        }
+                                    } else {
+                                        let expected_len = rows[0]
+                                            .text(1)
+                                            .ok()
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .unwrap_or(0);
+                                        if expected_len == 0 {
+                                            v2.send_err(
+                                                conn_id,
+                                                stream_id,
+                                                req_id_ref,
+                                                "integrity_lost",
+                                            );
+                                            continue;
+                                        }
+                                        let up_guard = match mem.reserve_owned(expected_len) {
+                                            Ok(g) => g,
+                                            Err(code) => {
+                                                v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                                continue;
+                                            }
+                                        };
+                                        let staged = db
+                                            .db()
+                                            .one(
+                                                "SELECT data FROM uploads WHERE kind=? AND hash=?",
+                                                &[Param::Text(&kind), Param::Text(&sha)],
+                                            )
+                                            .and_then(|row| row.into_blob())
+                                            .and_then(|data| {
+                                                if data.len() != expected_len
+                                                    || crate::sha256(&data) != sha
+                                                {
+                                                    return Err("integrity_lost");
+                                                }
+                                                stage_immutable_leased_fd(
+                                                    db,
+                                                    &data,
+                                                    &sha,
+                                                    lease_ttl_secs,
+                                                )
+                                            });
+                                        drop(up_guard);
+                                        if deferred_for_memory {
+                                            schedule = true;
+                                        }
+                                        match staged {
+                                            Ok((file, lease_id, bytes)) => {
+                                                v2.send_ok(
+                                                    conn_id,
+                                                    stream_id,
+                                                    req_id_ref,
+                                                    json!({
+                                                        "kind": kind,
+                                                        "sha256": sha,
+                                                        "bytes": bytes,
+                                                        "leaseId": lease_id,
+                                                    }),
+                                                    Vec::new(),
+                                                    Some(file),
+                                                    None,
+                                                );
+                                            }
+                                            Err(code) => {
+                                                v2.send_err(conn_id, stream_id, req_id_ref, code);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
                     V2Op::ReleaseLease(lease_id) => match db.release_cas_lease(&lease_id) {
-                        Ok(()) => v2.send_ok(
-                            conn_id,
-                            stream_id,
-                            req_id_ref,
-                            json!({"released": true}),
-                            Vec::new(),
-                            None,
-                            None,
-                        ),
+                        Ok(()) => {
+                            let _ = db.gc_cas(16);
+                            v2.send_ok(
+                                conn_id,
+                                stream_id,
+                                req_id_ref,
+                                json!({"released": true}),
+                                Vec::new(),
+                                None,
+                                None,
+                            );
+                        }
                         Err(code) => v2.send_err(conn_id, stream_id, req_id_ref, code),
                     },
                     V2Op::Watch { key, after_revision, credits } => {
