@@ -294,7 +294,7 @@ int32_t hiram_metal_warmup_archive(
             return HIRAM_METAL_COMPILE_FAILED;
         }
 
-        uint32_t hit1 = 0, hit2 = 0, hit3 = 0;
+        uint32_t hit1 = 0, hit2 = 0, hit3 = 0, hit4 = 0, hit5 = 0;
         int32_t st = HIRAM_METAL_OK;
         if (!load_or_build_pipeline(dev, triLib, @"tridexel_screen_tasks", archive_path, require_warm_hit, &hit1, &st, err_buf, err_buf_len)) {
             return st;
@@ -305,8 +305,14 @@ int32_t hiram_metal_warmup_archive(
         if (!load_or_build_pipeline(dev, fdmLib, @"fdm_bead_deposit", archive_path, require_warm_hit, &hit3, &st, err_buf, err_buf_len)) {
             return st;
         }
+        if (!load_or_build_pipeline(dev, fdmLib, @"fdm_slab_accumulate", archive_path, require_warm_hit, &hit4, &st, err_buf, err_buf_len)) {
+            return st;
+        }
+        if (!load_or_build_pipeline(dev, fdmLib, @"fdm_nozzle_cone_screen", archive_path, require_warm_hit, &hit5, &st, err_buf, err_buf_len)) {
+            return st;
+        }
         if (out_archive_hit) {
-            *out_archive_hit = (hit1 && hit2 && hit3) ? 1u : 0u;
+            *out_archive_hit = (hit1 && hit2 && hit3 && hit4 && hit5) ? 1u : 0u;
         }
         return HIRAM_METAL_OK;
     }
@@ -750,6 +756,271 @@ int32_t hiram_metal_fdm_bead(
         out_result->max_intrusion_10nm = cnt[1];
         out_result->deposited_voxels = cnt[2];
         out_result->worst_intrusion_packed = *worstPtr;
+        return HIRAM_METAL_OK;
+    }
+}
+
+int32_t hiram_metal_fdm_nozzle_screen(
+    const char* fdm_msl,
+    size_t fdm_msl_len,
+    const char* archive_path,
+    const HiramGpuNozzleScreenParams* params,
+    const HiramGpuFdmSlabBead* beads,
+    uint32_t bead_count,
+    const HiramGpuNozzleSample* samples,
+    uint32_t sample_count,
+    const HiramGpuNozzleOffset* offsets,
+    uint32_t offset_count,
+    uint32_t max_beads_per_cb,
+    uint32_t max_samples_per_cb,
+    uint64_t vram_budget_bytes,
+    HiramGpuNozzleCandidate* out_candidates,
+    HiramGpuNozzleScreenResult* out_result,
+    HiramMetalDispatchStats* out_stats,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!params || !out_result || !out_stats
+        || (bead_count > 0 && !beads)
+        || (sample_count > 0 && !samples)
+        || (offset_count > 0 && !offsets)
+        || (params->candidate_capacity > 0 && !out_candidates))
+    {
+        write_err_cstr(err_buf, err_buf_len, "invalid null argument");
+        return HIRAM_METAL_INVALID_ARG;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (params->nx == 0 || params->ny == 0 || bead_count == 0 || sample_count == 0) {
+        return HIRAM_METAL_OK;
+    }
+    if (params->pitch_xy_mm <= 0.0f) {
+        write_err_cstr(err_buf, err_buf_len, "invalid pitch_xy_mm");
+        return HIRAM_METAL_INVALID_ARG;
+    }
+
+    @autoreleasepool {
+        id<MTLDevice> dev = pick_metal_device();
+        if (!dev) {
+            write_err_cstr(err_buf, err_buf_len, "device_unavailable: MTLCopyAllDevices() returned 0");
+            return HIRAM_METAL_DEVICE_UNAVAILABLE;
+        }
+        if (!check_atomic_ulong_support(dev)) {
+            write_err_cstr(err_buf, err_buf_len, "Metal device lacks MSL 3.1 atomic_ulong support");
+            return HIRAM_METAL_UNSUPPORTED_ATOMIC_INT64;
+        }
+
+        uint64_t totalCells = static_cast<uint64_t>(params->nx) * static_cast<uint64_t>(params->ny);
+        if (totalCells > 4000000ULL) {
+            write_err_cstr(err_buf, err_buf_len, "vram_budget_exceeded: nozzle grid exceeds 4M cells");
+            return HIRAM_METAL_OUT_OF_MEMORY;
+        }
+        uint64_t zSlabsBytes = totalCells * 4ULL * 16ULL; // K_MAX=4 * sizeof(GpuZSlab)
+        uint64_t slabCountsBytes = totalCells * sizeof(uint32_t);
+        uint64_t rowMaxBytes = static_cast<uint64_t>(params->ny) * sizeof(uint32_t);
+        uint64_t beadBytes = static_cast<uint64_t>(bead_count) * sizeof(HiramGpuFdmSlabBead);
+        uint64_t sampleBytes = static_cast<uint64_t>(sample_count) * sizeof(HiramGpuNozzleSample);
+        uint64_t offsetBytes = static_cast<uint64_t>(std::max<uint32_t>(offset_count, 1u)) * sizeof(HiramGpuNozzleOffset);
+        uint64_t candCap = std::max<uint32_t>(params->candidate_capacity, 1u);
+        uint64_t candBytes = candCap * sizeof(HiramGpuNozzleCandidate);
+        uint64_t totalBytes = zSlabsBytes + slabCountsBytes + rowMaxBytes + beadBytes
+            + sampleBytes + offsetBytes + candBytes + 256ULL;
+
+        uint64_t maxBufLen = static_cast<uint64_t>([dev maxBufferLength]);
+        if ((vram_budget_bytes > 0 && totalBytes > vram_budget_bytes) || zSlabsBytes > maxBufLen) {
+            write_err_cstr(err_buf, err_buf_len, "vram_budget_exceeded");
+            return HIRAM_METAL_OUT_OF_MEMORY;
+        }
+        out_stats->peak_allocated_bytes = totalBytes;
+
+        id<MTLLibrary> lib = compile_msl31_library(dev, fdm_msl, fdm_msl_len, err_buf, err_buf_len);
+        if (!lib) {
+            return HIRAM_METAL_COMPILE_FAILED;
+        }
+        uint32_t hit1 = 0, hit2 = 0;
+        int32_t pipeStatus = HIRAM_METAL_OK;
+        id<MTLComputePipelineState> psoAccum = load_or_build_pipeline(
+            dev, lib, @"fdm_slab_accumulate", archive_path, 0, &hit1, &pipeStatus, err_buf, err_buf_len
+        );
+        if (!psoAccum) {
+            return pipeStatus;
+        }
+        id<MTLComputePipelineState> psoScreen = load_or_build_pipeline(
+            dev, lib, @"fdm_nozzle_cone_screen", archive_path, 0, &hit2, &pipeStatus, err_buf, err_buf_len
+        );
+        if (!psoScreen) {
+            return pipeStatus;
+        }
+        out_stats->binary_archive_hit = (hit1 && hit2) ? 1u : 0u;
+
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) {
+            write_err_cstr(err_buf, err_buf_len, "failed to create MTLCommandQueue");
+            return HIRAM_METAL_DISPATCH_FAILED;
+        }
+
+        id<MTLBuffer> paramBuf = [dev newBufferWithBytes:params
+                                                  length:sizeof(HiramGpuNozzleScreenParams)
+                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> beadBuf = [dev newBufferWithBytes:beads
+                                                 length:static_cast<NSUInteger>(beadBytes)
+                                                options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sampleBuf = [dev newBufferWithBytes:samples
+                                                   length:static_cast<NSUInteger>(sampleBytes)
+                                                  options:MTLResourceStorageModeShared];
+        HiramGpuNozzleOffset dummyOff = {0, 0, 0.0f, 0u};
+        id<MTLBuffer> offsetBuf = [dev newBufferWithBytes:(offsets && offset_count > 0 ? offsets : &dummyOff)
+                                                   length:static_cast<NSUInteger>(offsetBytes)
+                                                  options:MTLResourceStorageModeShared];
+        id<MTLBuffer> zSlabsBuf = [dev newBufferWithLength:static_cast<NSUInteger>(zSlabsBytes)
+                                                   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> slabCountsBuf = [dev newBufferWithLength:static_cast<NSUInteger>(slabCountsBytes)
+                                                       options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rowMaxBuf = [dev newBufferWithLength:static_cast<NSUInteger>(rowMaxBytes)
+                                                   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> candBuf = [dev newBufferWithLength:static_cast<NSUInteger>(candBytes)
+                                                 options:MTLResourceStorageModeShared];
+        uint32_t countersInit[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        id<MTLBuffer> countersBuf = [dev newBufferWithBytes:countersInit
+                                                     length:sizeof(countersInit)
+                                                    options:MTLResourceStorageModeShared];
+        uint64_t worstInit = 0ULL;
+        id<MTLBuffer> worstBuf = [dev newBufferWithBytes:&worstInit
+                                                  length:sizeof(worstInit)
+                                                 options:MTLResourceStorageModeShared];
+        if (!paramBuf || !beadBuf || !sampleBuf || !offsetBuf || !zSlabsBuf
+            || !slabCountsBuf || !rowMaxBuf || !candBuf || !countersBuf || !worstBuf)
+        {
+            write_err_cstr(err_buf, err_buf_len, "failed to allocate Metal nozzle-screen buffers");
+            return HIRAM_METAL_OUT_OF_MEMORY;
+        }
+        std::memset([zSlabsBuf contents], 0, static_cast<size_t>(zSlabsBytes));
+        std::memset([slabCountsBuf contents], 0, static_cast<size_t>(slabCountsBytes));
+        std::memset([rowMaxBuf contents], 0, static_cast<size_t>(rowMaxBytes));
+        std::memset([candBuf contents], 0, static_cast<size_t>(candBytes));
+
+        // Pass 1: Accumulate multi-slab Z occupancy (<=250 ms CB slicing).
+        uint32_t beadStep = max_beads_per_cb > 0 ? max_beads_per_cb : bead_count;
+        uint32_t beadOffset = 0;
+        NSUInteger tgAccum = std::min<NSUInteger>([psoAccum maxTotalThreadsPerThreadgroup], 256);
+        while (beadOffset < bead_count) {
+            uint32_t batchCount = std::min<uint32_t>(beadStep, bead_count - beadOffset);
+            uint32_t batchInfo[2] = {beadOffset, batchCount};
+
+            auto t0 = std::chrono::steady_clock::now();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:psoAccum];
+            [enc setBuffer:paramBuf offset:0 atIndex:0];
+            [enc setBuffer:beadBuf offset:0 atIndex:1];
+            [enc setBuffer:zSlabsBuf offset:0 atIndex:2];
+            [enc setBuffer:slabCountsBuf offset:0 atIndex:3];
+            [enc setBuffer:rowMaxBuf offset:0 atIndex:4];
+            [enc setBuffer:countersBuf offset:0 atIndex:5];
+            [enc setBytes:batchInfo length:sizeof(batchInfo) atIndex:6];
+
+            MTLSize grid = MTLSizeMake(static_cast<NSUInteger>(totalCells), 1, 1);
+            MTLSize tg = MTLSizeMake(std::min<NSUInteger>(tgAccum, static_cast<NSUInteger>(totalCells)), 1, 1);
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            uint64_t cbUs = elapsed_us_since(t0);
+            out_stats->command_buffer_count += 1;
+            out_stats->total_gpu_elapsed_us += cbUs;
+            if (cbUs > out_stats->max_cb_elapsed_us) {
+                out_stats->max_cb_elapsed_us = cbUs;
+            }
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* cbErr = [cb error];
+                write_err(err_buf, err_buf_len, cbErr ? [cbErr localizedDescription] : @"Metal CB error");
+                return HIRAM_METAL_TIMEOUT_OR_GPU_ERROR;
+            }
+            if (cbUs > 200000 && beadStep > 64) {
+                beadStep = std::max<uint32_t>(64, beadStep / 2);
+            }
+            beadOffset += batchCount;
+        }
+
+        // Pass 2: Sample-parallel nozzle cone/shroud/gantry collision screening.
+        uint32_t sampleStep = max_samples_per_cb > 0 ? max_samples_per_cb : sample_count;
+        uint32_t sampleOffset = 0;
+        NSUInteger tgScreen = std::min<NSUInteger>([psoScreen maxTotalThreadsPerThreadgroup], 256);
+        while (sampleOffset < sample_count) {
+            uint32_t batchCount = std::min<uint32_t>(sampleStep, sample_count - sampleOffset);
+            uint32_t batchInfo[2] = {sampleOffset, batchCount};
+
+            auto t0 = std::chrono::steady_clock::now();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:psoScreen];
+            [enc setBuffer:paramBuf offset:0 atIndex:0];
+            [enc setBuffer:zSlabsBuf offset:0 atIndex:1];
+            [enc setBuffer:slabCountsBuf offset:0 atIndex:2];
+            [enc setBuffer:rowMaxBuf offset:0 atIndex:3];
+            [enc setBuffer:sampleBuf offset:0 atIndex:4];
+            [enc setBuffer:offsetBuf offset:0 atIndex:5];
+            [enc setBuffer:candBuf offset:0 atIndex:6];
+            [enc setBuffer:countersBuf offset:0 atIndex:7];
+            [enc setBuffer:worstBuf offset:0 atIndex:8];
+            [enc setBytes:batchInfo length:sizeof(batchInfo) atIndex:9];
+
+            MTLSize grid = MTLSizeMake(batchCount, 1, 1);
+            MTLSize tg = MTLSizeMake(std::min<NSUInteger>(tgScreen, batchCount), 1, 1);
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            uint64_t cbUs = elapsed_us_since(t0);
+            out_stats->command_buffer_count += 1;
+            out_stats->total_gpu_elapsed_us += cbUs;
+            if (cbUs > out_stats->max_cb_elapsed_us) {
+                out_stats->max_cb_elapsed_us = cbUs;
+            }
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* cbErr = [cb error];
+                write_err(err_buf, err_buf_len, cbErr ? [cbErr localizedDescription] : @"Metal CB error");
+                return HIRAM_METAL_TIMEOUT_OR_GPU_ERROR;
+            }
+            if (cbUs > 200000 && sampleStep > 256) {
+                sampleStep = std::max<uint32_t>(256, sampleStep / 2);
+            }
+            sampleOffset += batchCount;
+        }
+
+        const uint32_t* cnt = static_cast<const uint32_t*>([countersBuf contents]);
+        const uint64_t* worstPtr = static_cast<const uint64_t*>([worstBuf contents]);
+        uint32_t written = std::min<uint32_t>(cnt[6], params->candidate_capacity);
+        if (out_candidates && written > 0) {
+            std::memcpy(
+                out_candidates,
+                [candBuf contents],
+                static_cast<size_t>(written) * sizeof(HiramGpuNozzleCandidate)
+            );
+        }
+
+        uint32_t resFlags = 0u;
+        if (cnt[0] > 0u) resFlags |= (1u << 0);
+        if (cnt[1] > 0u) resFlags |= (1u << 1);
+        if (cnt[3] > 0u) resFlags |= (1u << 2);
+        if (cnt[4] > 0u) resFlags |= (1u << 3);
+        if (cnt[5] > 0u) resFlags |= (1u << 4);
+
+        out_result->worst_collision_packed = *worstPtr;
+        out_result->slab_overflow_cells = cnt[0];
+        out_result->collision_samples = cnt[2];
+        out_result->tip_collision_samples = cnt[3];
+        out_result->shroud_collision_samples = cnt[4];
+        out_result->gantry_collision_samples = cnt[5];
+        out_result->max_intrusion_10nm = static_cast<uint32_t>((*worstPtr) >> 32);
+        out_result->flags = resFlags;
+        out_result->candidate_count = written;
+        out_result->pad0 = 0ULL;
+
+        out_stats->ring_overflow = cnt[1];
+        out_stats->ring_entries_written = written;
         return HIRAM_METAL_OK;
     }
 }

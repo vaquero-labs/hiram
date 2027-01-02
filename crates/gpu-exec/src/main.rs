@@ -7,9 +7,11 @@
 
 use hiram_gpu_exec::fault::FaultInjection;
 use hiram_gpu_exec::ipc::{
-    OP_FDM_BEAD, OP_PROBE_DEVICE, OP_SCREEN_TASKS, OP_STOCK_CUT, STATUS_INVALID_REQUEST,
-    decode_fdm_request, decode_screen_request, decode_stock_request, encode_fdm_response,
-    encode_screen_response, encode_stock_response, read_frame, write_frame,
+    OP_FDM_BEAD, OP_FDM_NOZZLE_SCREEN, OP_PROBE_DEVICE, OP_SCREEN_TASKS, OP_STOCK_CUT,
+    STATUS_INVALID_REQUEST, decode_fdm_request, decode_nozzle_screen_request,
+    decode_screen_request, decode_stock_request, encode_fdm_response,
+    encode_nozzle_screen_response, encode_screen_response, encode_stock_response, read_frame,
+    write_frame,
 };
 use hiram_gpu_exec::limits::{DEFAULT_VRAM_CAP_BYTES, ExecutionMode};
 use hiram_gpu_exec::{ExecutorConfig, GpuExecutor};
@@ -131,6 +133,16 @@ fn main() -> ExitCode {
             },
             OP_FDM_BEAD => match decode_fdm_request(&payload) {
                 Ok(req) => encode_fdm_response(&exec.execute_fdm_bead(&req)),
+                Err(e) => {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&STATUS_INVALID_REQUEST.to_le_bytes());
+                    out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                    out.extend_from_slice(e.as_bytes());
+                    out
+                }
+            },
+            OP_FDM_NOZZLE_SCREEN => match decode_nozzle_screen_request(&payload) {
+                Ok(req) => encode_nozzle_screen_response(&exec.execute_fdm_nozzle_screen(&req)),
                 Err(e) => {
                     let mut out = Vec::new();
                     out.extend_from_slice(&STATUS_INVALID_REQUEST.to_le_bytes());

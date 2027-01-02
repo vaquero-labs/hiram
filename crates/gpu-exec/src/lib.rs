@@ -15,7 +15,8 @@ pub mod vulkan;
 
 use crate::fault::FaultInjection;
 use crate::ipc::{
-    DispatchTelemetry, FdmBeadRequest, FdmBeadResponse, GpuFdmResult, STATUS_DEVICE_UNAVAILABLE,
+    DispatchTelemetry, FdmBeadRequest, FdmBeadResponse, FdmNozzleScreenRequest,
+    FdmNozzleScreenResponse, GpuFdmResult, GpuNozzleScreenResult, STATUS_DEVICE_UNAVAILABLE,
     STATUS_FORBIDDEN_MPS, STATUS_INVALID_REQUEST, STATUS_OK, STATUS_SOFTWARE_ADAPTER_REJECTED,
     STATUS_TIMEOUT_OR_GPU_ERROR, STATUS_UNSUPPORTED_ATOMIC_INT64, STATUS_VRAM_BUDGET_EXCEEDED,
     ScreenTasksRequest, ScreenTasksResponse, StockCutRequest, StockCutResponse,
@@ -406,6 +407,111 @@ impl GpuExecutor {
                 error,
                 telemetry: DispatchTelemetry::default(),
                 result: GpuFdmResult::default(),
+            },
+        }
+    }
+
+    /// Execute additive FDM multi-slab (`K_MAX = 4`) + nozzle-cone/shroud/gantry screening.
+    pub fn execute_fdm_nozzle_screen(
+        &self,
+        req: &FdmNozzleScreenRequest,
+    ) -> FdmNozzleScreenResponse {
+        let mode = self.effective_mode(req.mode);
+        let fault = self.effective_fault(req.fault);
+        if req.max_cb_ms == 0 || req.max_cb_ms > MAX_COMMAND_BUFFER_MS {
+            return FdmNozzleScreenResponse {
+                status: STATUS_INVALID_REQUEST,
+                error: format!(
+                    "max_cb_ms={} exceeds hard ceiling {} ms",
+                    req.max_cb_ms, MAX_COMMAND_BUFFER_MS
+                ),
+                telemetry: DispatchTelemetry::default(),
+                result: GpuNozzleScreenResult::default(),
+                candidates: Vec::new(),
+            };
+        }
+        if let Err((status, error)) = Self::check_timeout_fault(fault) {
+            return FdmNozzleScreenResponse {
+                status,
+                error,
+                telemetry: DispatchTelemetry::default(),
+                result: GpuNozzleScreenResult::default(),
+                candidates: Vec::new(),
+            };
+        }
+        let budget = match self.preflight_budget_and_policy(req.vram_budget_bytes, mode) {
+            Ok(b) => b,
+            Err((status, error)) => {
+                return FdmNozzleScreenResponse {
+                    status,
+                    error,
+                    telemetry: DispatchTelemetry::default(),
+                    result: GpuNozzleScreenResult::default(),
+                    candidates: Vec::new(),
+                };
+            }
+        };
+
+        let mut params = req.params;
+        if let FaultInjection::OverflowCandidateRing { max_entries } = fault {
+            params.candidate_capacity = params.candidate_capacity.min(max_entries);
+        }
+        params.bead_count = req.beads.len() as u32;
+        params.sample_count = req.samples.len() as u32;
+        params.offset_count = req.offsets.len() as u32;
+
+        let exec_res = match mode {
+            ExecutionMode::CpuOnly => cpu_ref::cpu_fdm_nozzle_screen(
+                &params,
+                &req.beads,
+                &req.samples,
+                &req.offsets,
+                req.max_cb_ms,
+                budget,
+            ),
+            ExecutionMode::MetalOnly | ExecutionMode::AutoGpu => {
+                #[cfg(target_os = "macos")]
+                {
+                    metal::metal_fdm_nozzle_screen(
+                        self.config.cache_dir.as_deref(),
+                        &params,
+                        &req.beads,
+                        &req.samples,
+                        &req.offsets,
+                        req.max_cb_ms,
+                        budget,
+                    )
+                    .map_err(map_metal_error)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if mode == ExecutionMode::MetalOnly {
+                        Err((
+                            STATUS_DEVICE_UNAVAILABLE,
+                            "device_unavailable: Metal requires macOS".to_owned(),
+                        ))
+                    } else {
+                        self.vulkan_unavailable_err()
+                    }
+                }
+            }
+            ExecutionMode::VulkanOnly => self.vulkan_unavailable_err(),
+        };
+
+        match exec_res {
+            Ok((result, candidates, telemetry)) => FdmNozzleScreenResponse {
+                status: STATUS_OK,
+                error: String::new(),
+                telemetry,
+                result,
+                candidates,
+            },
+            Err((status, error)) => FdmNozzleScreenResponse {
+                status,
+                error,
+                telemetry: DispatchTelemetry::default(),
+                result: GpuNozzleScreenResult::default(),
+                candidates: Vec::new(),
             },
         }
     }

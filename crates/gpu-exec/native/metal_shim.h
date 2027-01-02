@@ -126,6 +126,75 @@ typedef struct {
 } HiramGpuFdmResult;
 
 typedef struct {
+    float    origin_x;
+    float    origin_y;
+    float    origin_z;
+    float    pitch_xy_mm;
+    uint32_t nx;
+    uint32_t ny;
+    uint32_t bead_count;
+    uint32_t sample_count;
+    uint32_t offset_count;
+    uint32_t candidate_capacity;
+    uint32_t has_gantry_bar;
+    uint32_t pad0;
+    float    gantry_bar_z_clearance_mm;
+    int32_t  gantry_bar_dy_min;
+    int32_t  gantry_bar_dy_max;
+    float    pad1;
+} HiramGpuNozzleScreenParams;
+
+typedef struct {
+    uint32_t seg_id;
+    uint32_t step_id;
+    float    ax, ay, az;
+    float    bx, by, bz;
+    float    width_mm;
+    float    height_mm;
+    float    pad0;
+    float    pad1;
+} HiramGpuFdmSlabBead;
+
+typedef struct {
+    uint32_t seg_id;
+    uint32_t step_id;
+    uint32_t cutoff_step;
+    uint32_t flags;
+    float    x_mm;
+    float    y_mm;
+    float    z_mm;
+    float    tip_tol_z_mm;
+    float    max_prior_z_mm;
+} HiramGpuNozzleSample;
+
+typedef struct {
+    int32_t  dx;
+    int32_t  dy;
+    float    clear_z_mm;
+    uint32_t kind;
+} HiramGpuNozzleOffset;
+
+typedef struct {
+    uint32_t seg_id;
+    uint32_t sample_idx;
+    uint32_t intrusion_10nm;
+    uint32_t kind_flags;
+} HiramGpuNozzleCandidate;
+
+typedef struct {
+    uint64_t worst_collision_packed;
+    uint32_t slab_overflow_cells;
+    uint32_t collision_samples;
+    uint32_t tip_collision_samples;
+    uint32_t shroud_collision_samples;
+    uint32_t gantry_collision_samples;
+    uint32_t max_intrusion_10nm;
+    uint32_t flags;
+    uint32_t candidate_count;
+    uint64_t pad0;
+} HiramGpuNozzleScreenResult;
+
+typedef struct {
     uint32_t binary_archive_hit;
     uint32_t command_buffer_count;
     uint64_t max_cb_elapsed_us;
@@ -204,6 +273,28 @@ int32_t hiram_metal_fdm_bead(
     uint32_t max_beads_per_cb,
     uint64_t vram_budget_bytes,
     HiramGpuFdmResult* out_result,
+    HiramMetalDispatchStats* out_stats,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+// Dispatch additive FDM multi-slab (K_MAX=4) Z-occupancy + nozzle-cone/shroud/gantry screening.
+int32_t hiram_metal_fdm_nozzle_screen(
+    const char* fdm_msl,
+    size_t fdm_msl_len,
+    const char* archive_path,
+    const HiramGpuNozzleScreenParams* params,
+    const HiramGpuFdmSlabBead* beads,
+    uint32_t bead_count,
+    const HiramGpuNozzleSample* samples,
+    uint32_t sample_count,
+    const HiramGpuNozzleOffset* offsets,
+    uint32_t offset_count,
+    uint32_t max_beads_per_cb,
+    uint32_t max_samples_per_cb,
+    uint64_t vram_budget_bytes,
+    HiramGpuNozzleCandidate* out_candidates,
+    HiramGpuNozzleScreenResult* out_result,
     HiramMetalDispatchStats* out_stats,
     char* err_buf,
     size_t err_buf_len

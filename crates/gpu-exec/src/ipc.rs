@@ -24,6 +24,36 @@ pub const OP_PROBE_DEVICE: u8 = 1;
 pub const OP_SCREEN_TASKS: u8 = 2;
 pub const OP_STOCK_CUT: u8 = 3;
 pub const OP_FDM_BEAD: u8 = 4;
+pub const OP_FDM_NOZZLE_SCREEN: u8 = 5;
+
+/// Maximum disjoint Z-occupancy slabs tracked per XY cell on the GPU before failing closed
+/// to chronological CPU fallback (`NOZZLE_RESULT_FLAG_SLAB_OVERFLOW`).
+pub const FDM_Z_SLAB_K_MAX: usize = 4;
+
+pub const NOZZLE_SAMPLE_FLAG_EXTRUDE: u32 = 1 << 0;
+pub const NOZZLE_SAMPLE_FLAG_TRAVEL: u32 = 1 << 1;
+
+pub const NOZZLE_RESULT_FLAG_SLAB_OVERFLOW: u32 = 1 << 0;
+pub const NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW: u32 = 1 << 1;
+pub const NOZZLE_RESULT_FLAG_TIP_COLLISION: u32 = 1 << 2;
+pub const NOZZLE_RESULT_FLAG_SHROUD_COLLISION: u32 = 1 << 3;
+pub const NOZZLE_RESULT_FLAG_GANTRY_COLLISION: u32 = 1 << 4;
+
+pub const NOZZLE_OFFSET_KIND_TIP: u32 = 0;
+pub const NOZZLE_OFFSET_KIND_SHROUD: u32 = 1;
+pub const NOZZLE_OFFSET_KIND_GANTRY: u32 = 2;
+
+/// Pack `((intrusion_10nm << 32) | seg_id)` into a tear-free 64-bit atomic nozzle witness word.
+#[inline]
+pub const fn pack_nozzle_collision(intrusion_10nm: u32, seg_id: u32) -> u64 {
+    ((intrusion_10nm as u64) << 32) | (seg_id as u64)
+}
+
+/// Unpack `(intrusion_10nm, seg_id)` from a 64-bit atomic nozzle witness word.
+#[inline]
+pub const fn unpack_nozzle_collision(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+}
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_DEVICE_UNAVAILABLE: u32 = 1;
@@ -215,6 +245,353 @@ pub struct GpuFdmResult {
     pub pad0: u32,
 }
 
+/// Asymmetric 4-sided printhead shroud + full-width X-gantry rail envelope (`1 µm` integer units),
+/// matching `workers/orca/src/nest.rs::GantryEnvelopeUm` for zero-dep fusion inside `hiram-gpu-exec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GantryClearanceUm {
+    pub extruder_left_um: i64,
+    pub extruder_right_um: i64,
+    pub extruder_front_um: i64,
+    pub extruder_back_um: i64,
+    pub nozzle_cone_clearance_z_um: i64,
+    pub gantry_bar_z_clearance_um: i64,
+    pub gantry_bar_y_front_um: i64,
+    pub gantry_bar_y_back_um: i64,
+}
+
+impl GantryClearanceUm {
+    pub fn standard_desktop() -> Self {
+        Self {
+            extruder_left_um: 25_000,
+            extruder_right_um: 25_000,
+            extruder_front_um: 30_000,
+            extruder_back_um: 25_000,
+            nozzle_cone_clearance_z_um: 10_000,
+            gantry_bar_z_clearance_um: 35_000,
+            gantry_bar_y_front_um: 20_000,
+            gantry_bar_y_back_um: 20_000,
+        }
+    }
+}
+
+/// Unified 3D 2-tier conical nozzle/shroud + optional asymmetric gantry clearance envelope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintheadEnvelope {
+    pub tip_radius_mm: f64,
+    pub cone_angle_deg: f64,
+    pub shroud_clearance_z_mm: f64,
+    pub shroud_radius_mm: f64,
+    pub gantry_clearance_z_mm: f64,
+    pub gantry: Option<GantryClearanceUm>,
+}
+
+impl Default for PrintheadEnvelope {
+    fn default() -> Self {
+        Self::prusa_mk4()
+    }
+}
+
+impl PrintheadEnvelope {
+    pub fn bambu_a1_mini() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.6,
+            shroud_radius_mm: 22.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    pub fn bambu_p1s() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 25.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    pub fn voron_24() -> Self {
+        Self {
+            tip_radius_mm: 0.6,
+            cone_angle_deg: 45.0,
+            shroud_clearance_z_mm: 3.5,
+            shroud_radius_mm: 26.0,
+            gantry_clearance_z_mm: 20.0,
+            gantry: None,
+        }
+    }
+
+    pub fn prusa_mk4() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 24.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    pub fn elegoo_cc2() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 24.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    pub fn with_gantry(mut self, gantry: GantryClearanceUm) -> Self {
+        self.gantry = Some(gantry);
+        self
+    }
+
+    pub fn from_gantry(gantry: GantryClearanceUm) -> Self {
+        let max_xy_mm = (gantry
+            .extruder_left_um
+            .max(gantry.extruder_right_um)
+            .max(gantry.extruder_front_um)
+            .max(gantry.extruder_back_um)
+            .max(500) as f64)
+            * 1e-3;
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: (gantry.nozzle_cone_clearance_z_um.max(0) as f64) * 1e-3,
+            shroud_radius_mm: max_xy_mm,
+            gantry_clearance_z_mm: (gantry.gantry_bar_z_clearance_um.max(0) as f64) * 1e-3,
+            gantry: Some(gantry),
+        }
+    }
+
+    #[inline]
+    pub fn radial_clearance_z(&self, radius_mm: f64) -> f64 {
+        if radius_mm <= self.tip_radius_mm {
+            return 0.0;
+        }
+        let cone_z = (radius_mm - self.tip_radius_mm) * self.cone_angle_deg.to_radians().tan();
+        if radius_mm <= self.shroud_radius_mm {
+            cone_z.min(self.shroud_clearance_z_mm)
+        } else {
+            self.gantry_clearance_z_mm
+        }
+    }
+
+    /// Tighter (conservative minimum) Z clearance (mm above nozzle tip) at horizontal offset
+    /// `(dx_mm, dy_mm) = (x_part - x_nozzle, y_part - y_nozzle)` fusing the 2-tier conical
+    /// nozzle shroud and optional asymmetric 4-sided + X-bar gantry envelope.
+    #[inline]
+    pub fn clearance_z(&self, dx_mm: f64, dy_mm: f64) -> f64 {
+        let r = dx_mm.hypot(dy_mm);
+        let mut clear = self.radial_clearance_z(r);
+        if let Some(g) = self.gantry {
+            let left = (g.extruder_left_um as f64) * 1e-3;
+            let right = (g.extruder_right_um as f64) * 1e-3;
+            let front = (g.extruder_front_um as f64) * 1e-3;
+            let back = (g.extruder_back_um as f64) * 1e-3;
+            if dx_mm >= -left && dx_mm <= right && dy_mm >= -front && dy_mm <= back {
+                clear = clear.min((g.nozzle_cone_clearance_z_um as f64) * 1e-3);
+            }
+            let bar_front = (g.gantry_bar_y_front_um as f64) * 1e-3;
+            let bar_back = (g.gantry_bar_y_back_um as f64) * 1e-3;
+            if dy_mm >= -bar_front && dy_mm <= bar_back {
+                clear = clear.min((g.gantry_bar_z_clearance_um as f64) * 1e-3);
+            }
+        }
+        clear
+    }
+
+    /// Build deterministic 2-tier `(dx, dy, clear_z_mm, kind)` kernel offsets for GPU screening.
+    pub fn build_kernel_offsets(&self, cell_mm: f64, margin_z_mm: f64) -> Vec<GpuNozzleOffset> {
+        let cell = cell_mm.max(1e-3);
+        let mut out = Vec::new();
+
+        // 1. Tip disk offsets (stride 1, r <= tip_radius_mm).
+        let tip_r_cells = (self.tip_radius_mm / cell).ceil().max(1.0) as i32;
+        for dy in -tip_r_cells..=tip_r_cells {
+            for dx in -tip_r_cells..=tip_r_cells {
+                let r = ((dx * dx + dy * dy) as f64).sqrt() * cell;
+                if r <= self.tip_radius_mm + 1e-9 {
+                    out.push(GpuNozzleOffset {
+                        dx,
+                        dy,
+                        clear_z_mm: 0.0,
+                        kind: NOZZLE_OFFSET_KIND_TIP,
+                    });
+                }
+            }
+        }
+
+        // 2. Tier 1 dense conical nozzle + near shroud (stride 1).
+        let tan_cone = self.cone_angle_deg.to_radians().tan().max(1e-3);
+        let cone_outer_r = self.tip_radius_mm + self.shroud_clearance_z_mm / tan_cone;
+        let near_r = self.shroud_radius_mm.min((cone_outer_r + 1.5).max(6.0));
+        let near_cells = (near_r / cell).ceil().max(1.0) as i32;
+        for dy in -near_cells..=near_cells {
+            for dx in -near_cells..=near_cells {
+                let dx_mm = (dx as f64) * cell;
+                let dy_mm = (dy as f64) * cell;
+                let r = dx_mm.hypot(dy_mm);
+                if r > self.tip_radius_mm + 1e-9 && r <= near_r + 1e-9 {
+                    out.push(GpuNozzleOffset {
+                        dx,
+                        dy,
+                        clear_z_mm: (self.clearance_z(dx_mm, dy_mm) + margin_z_mm) as f32,
+                        kind: NOZZLE_OFFSET_KIND_SHROUD,
+                    });
+                }
+            }
+        }
+
+        // 3. Tier 2 coarse outer shroud + asymmetric 4-sided gantry box.
+        let (left_mm, right_mm, front_mm, back_mm, has_gantry) = match self.gantry {
+            Some(g) => (
+                (g.extruder_left_um.max(0) as f64) * 1e-3,
+                (g.extruder_right_um.max(0) as f64) * 1e-3,
+                (g.extruder_front_um.max(0) as f64) * 1e-3,
+                (g.extruder_back_um.max(0) as f64) * 1e-3,
+                true,
+            ),
+            None => (0.0, 0.0, 0.0, 0.0, false),
+        };
+        let x_min_mm = -self.shroud_radius_mm.max(left_mm);
+        let x_max_mm = self.shroud_radius_mm.max(right_mm);
+        let y_min_mm = -self.shroud_radius_mm.max(front_mm);
+        let y_max_mm = self.shroud_radius_mm.max(back_mm);
+        let stride_far = (1.0 / cell).round().max(2.0) as i32;
+
+        let dy_start = (y_min_mm / cell).floor() as i32;
+        let dy_end = (y_max_mm / cell).ceil() as i32;
+        let dx_start = (x_min_mm / cell).floor() as i32;
+        let dx_end = (x_max_mm / cell).ceil() as i32;
+
+        let mut dy = dy_start;
+        while dy <= dy_end {
+            let mut dx = dx_start;
+            while dx <= dx_end {
+                let dx_mm = (dx as f64) * cell;
+                let dy_mm = (dy as f64) * cell;
+                let r = dx_mm.hypot(dy_mm);
+                if r > near_r + 1e-9 {
+                    let in_shroud = r <= self.shroud_radius_mm + 1e-9;
+                    let in_gantry = has_gantry
+                        && dx_mm >= -left_mm - 1e-9
+                        && dx_mm <= right_mm + 1e-9
+                        && dy_mm >= -front_mm - 1e-9
+                        && dy_mm <= back_mm + 1e-9;
+                    if in_shroud || in_gantry {
+                        let kind = if in_shroud {
+                            NOZZLE_OFFSET_KIND_SHROUD
+                        } else {
+                            NOZZLE_OFFSET_KIND_GANTRY
+                        };
+                        out.push(GpuNozzleOffset {
+                            dx,
+                            dy,
+                            clear_z_mm: (self.clearance_z(dx_mm, dy_mm) + margin_z_mm) as f32,
+                            kind,
+                        });
+                    }
+                }
+                dx += stride_far;
+            }
+            dy += stride_far;
+        }
+        out
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuNozzleScreenParams {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub origin_z: f32,
+    pub pitch_xy_mm: f32,
+    pub nx: u32,
+    pub ny: u32,
+    pub bead_count: u32,
+    pub sample_count: u32,
+    pub offset_count: u32,
+    pub candidate_capacity: u32,
+    pub has_gantry_bar: u32,
+    pub pad0: u32,
+    pub gantry_bar_z_clearance_mm: f32,
+    pub gantry_bar_dy_min: i32,
+    pub gantry_bar_dy_max: i32,
+    pub pad1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFdmSlabBead {
+    pub seg_id: u32,
+    pub step_id: u32,
+    pub ax: f32,
+    pub ay: f32,
+    pub az: f32,
+    pub bx: f32,
+    pub by: f32,
+    pub bz: f32,
+    pub width_mm: f32,
+    pub height_mm: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuNozzleSample {
+    pub seg_id: u32,
+    pub step_id: u32,
+    pub cutoff_step: u32,
+    pub flags: u32,
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub z_mm: f32,
+    pub tip_tol_z_mm: f32,
+    pub max_prior_z_mm: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuNozzleOffset {
+    pub dx: i32,
+    pub dy: i32,
+    pub clear_z_mm: f32,
+    pub kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuNozzleCandidate {
+    pub seg_id: u32,
+    pub sample_idx: u32,
+    pub intrusion_10nm: u32,
+    pub kind_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuNozzleScreenResult {
+    pub worst_collision_packed: u64,
+    pub slab_overflow_cells: u32,
+    pub collision_samples: u32,
+    pub tip_collision_samples: u32,
+    pub shroud_collision_samples: u32,
+    pub gantry_collision_samples: u32,
+    pub max_intrusion_10nm: u32,
+    pub flags: u32,
+    pub candidate_count: u32,
+    pub pad0: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchTelemetry {
     pub backend: String,
@@ -287,6 +664,27 @@ pub struct FdmBeadResponse {
     pub error: String,
     pub telemetry: DispatchTelemetry,
     pub result: GpuFdmResult,
+}
+
+#[derive(Clone, Debug)]
+pub struct FdmNozzleScreenRequest {
+    pub mode: ExecutionMode,
+    pub fault: FaultInjection,
+    pub max_cb_ms: u64,
+    pub vram_budget_bytes: u64,
+    pub params: GpuNozzleScreenParams,
+    pub beads: Vec<GpuFdmSlabBead>,
+    pub samples: Vec<GpuNozzleSample>,
+    pub offsets: Vec<GpuNozzleOffset>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FdmNozzleScreenResponse {
+    pub status: u32,
+    pub error: String,
+    pub telemetry: DispatchTelemetry,
+    pub result: GpuNozzleScreenResult,
+    pub candidates: Vec<GpuNozzleCandidate>,
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +760,9 @@ impl<'a> Cursor<'a> {
     }
     fn u32(&mut self) -> Result<u32, &'static str> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, &'static str> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn u64(&mut self) -> Result<u64, &'static str> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
@@ -888,4 +1289,231 @@ pub fn decode_fdm_response(bytes: &[u8]) -> Result<FdmBeadResponse, &'static str
         pad0: 0,
     };
     Ok(FdmBeadResponse { status, error, telemetry, result })
+}
+
+pub fn encode_nozzle_screen_request(req: &FdmNozzleScreenRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        160 + req.beads.len() * 48 + req.samples.len() * 36 + req.offsets.len() * 16,
+    );
+    out.push(mode_to_u8(req.mode));
+    req.fault.encode_wire(&mut out);
+    out.extend_from_slice(&req.max_cb_ms.to_le_bytes());
+    out.extend_from_slice(&req.vram_budget_bytes.to_le_bytes());
+
+    let p = &req.params;
+    for f in [p.origin_x, p.origin_y, p.origin_z, p.pitch_xy_mm] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for u in [
+        p.nx,
+        p.ny,
+        p.bead_count,
+        p.sample_count,
+        p.offset_count,
+        p.candidate_capacity,
+        p.has_gantry_bar,
+        p.pad0,
+    ] {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&p.gantry_bar_z_clearance_mm.to_le_bytes());
+    out.extend_from_slice(&p.gantry_bar_dy_min.to_le_bytes());
+    out.extend_from_slice(&p.gantry_bar_dy_max.to_le_bytes());
+    out.extend_from_slice(&p.pad1.to_le_bytes());
+
+    out.extend_from_slice(&(req.beads.len() as u32).to_le_bytes());
+    for b in &req.beads {
+        out.extend_from_slice(&b.seg_id.to_le_bytes());
+        out.extend_from_slice(&b.step_id.to_le_bytes());
+        for f in [
+            b.ax,
+            b.ay,
+            b.az,
+            b.bx,
+            b.by,
+            b.bz,
+            b.width_mm,
+            b.height_mm,
+            b.pad0,
+            b.pad1,
+        ] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    out.extend_from_slice(&(req.samples.len() as u32).to_le_bytes());
+    for s in &req.samples {
+        out.extend_from_slice(&s.seg_id.to_le_bytes());
+        out.extend_from_slice(&s.step_id.to_le_bytes());
+        out.extend_from_slice(&s.cutoff_step.to_le_bytes());
+        out.extend_from_slice(&s.flags.to_le_bytes());
+        for f in [s.x_mm, s.y_mm, s.z_mm, s.tip_tol_z_mm, s.max_prior_z_mm] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    out.extend_from_slice(&(req.offsets.len() as u32).to_le_bytes());
+    for o in &req.offsets {
+        out.extend_from_slice(&o.dx.to_le_bytes());
+        out.extend_from_slice(&o.dy.to_le_bytes());
+        out.extend_from_slice(&o.clear_z_mm.to_le_bytes());
+        out.extend_from_slice(&o.kind.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_nozzle_screen_request(bytes: &[u8]) -> Result<FdmNozzleScreenRequest, &'static str> {
+    let mut c = Cursor::new(bytes);
+    let mode = mode_from_u8(c.u8()?)?;
+    let fault = FaultInjection::decode_wire(c.take(24)?)?;
+    let max_cb_ms = c.u64()?;
+    let vram_budget_bytes = c.u64()?;
+
+    let params = GpuNozzleScreenParams {
+        origin_x: c.f32()?,
+        origin_y: c.f32()?,
+        origin_z: c.f32()?,
+        pitch_xy_mm: c.f32()?,
+        nx: c.u32()?,
+        ny: c.u32()?,
+        bead_count: c.u32()?,
+        sample_count: c.u32()?,
+        offset_count: c.u32()?,
+        candidate_capacity: c.u32()?,
+        has_gantry_bar: c.u32()?,
+        pad0: c.u32()?,
+        gantry_bar_z_clearance_mm: c.f32()?,
+        gantry_bar_dy_min: c.i32()?,
+        gantry_bar_dy_max: c.i32()?,
+        pad1: c.f32()?,
+    };
+
+    let nb = c.u32()? as usize;
+    if nb > 500_000 {
+        return Err("ipc_too_many_beads");
+    }
+    let mut beads = Vec::with_capacity(nb);
+    for _ in 0..nb {
+        beads.push(GpuFdmSlabBead {
+            seg_id: c.u32()?,
+            step_id: c.u32()?,
+            ax: c.f32()?,
+            ay: c.f32()?,
+            az: c.f32()?,
+            bx: c.f32()?,
+            by: c.f32()?,
+            bz: c.f32()?,
+            width_mm: c.f32()?,
+            height_mm: c.f32()?,
+            pad0: c.f32()?,
+            pad1: c.f32()?,
+        });
+    }
+
+    let ns = c.u32()? as usize;
+    if ns > 500_000 {
+        return Err("ipc_too_many_samples");
+    }
+    let mut samples = Vec::with_capacity(ns);
+    for _ in 0..ns {
+        samples.push(GpuNozzleSample {
+            seg_id: c.u32()?,
+            step_id: c.u32()?,
+            cutoff_step: c.u32()?,
+            flags: c.u32()?,
+            x_mm: c.f32()?,
+            y_mm: c.f32()?,
+            z_mm: c.f32()?,
+            tip_tol_z_mm: c.f32()?,
+            max_prior_z_mm: c.f32()?,
+        });
+    }
+
+    let no = c.u32()? as usize;
+    if no > 32_768 {
+        return Err("ipc_too_many_offsets");
+    }
+    let mut offsets = Vec::with_capacity(no);
+    for _ in 0..no {
+        offsets.push(GpuNozzleOffset {
+            dx: c.i32()?,
+            dy: c.i32()?,
+            clear_z_mm: c.f32()?,
+            kind: c.u32()?,
+        });
+    }
+
+    Ok(FdmNozzleScreenRequest {
+        mode,
+        fault,
+        max_cb_ms,
+        vram_budget_bytes,
+        params,
+        beads,
+        samples,
+        offsets,
+    })
+}
+
+pub fn encode_nozzle_screen_response(resp: &FdmNozzleScreenResponse) -> Vec<u8> {
+    let mut out = Vec::with_capacity(192 + resp.candidates.len() * 16);
+    out.extend_from_slice(&resp.status.to_le_bytes());
+    push_str(&mut out, &resp.error);
+    encode_telemetry(&mut out, &resp.telemetry);
+    out.extend_from_slice(&resp.result.worst_collision_packed.to_le_bytes());
+    out.extend_from_slice(&resp.result.slab_overflow_cells.to_le_bytes());
+    out.extend_from_slice(&resp.result.collision_samples.to_le_bytes());
+    out.extend_from_slice(&resp.result.tip_collision_samples.to_le_bytes());
+    out.extend_from_slice(&resp.result.shroud_collision_samples.to_le_bytes());
+    out.extend_from_slice(&resp.result.gantry_collision_samples.to_le_bytes());
+    out.extend_from_slice(&resp.result.max_intrusion_10nm.to_le_bytes());
+    out.extend_from_slice(&resp.result.flags.to_le_bytes());
+    out.extend_from_slice(&resp.result.candidate_count.to_le_bytes());
+    out.extend_from_slice(&(resp.candidates.len() as u32).to_le_bytes());
+    for cand in &resp.candidates {
+        out.extend_from_slice(&cand.seg_id.to_le_bytes());
+        out.extend_from_slice(&cand.sample_idx.to_le_bytes());
+        out.extend_from_slice(&cand.intrusion_10nm.to_le_bytes());
+        out.extend_from_slice(&cand.kind_flags.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_nozzle_screen_response(bytes: &[u8]) -> Result<FdmNozzleScreenResponse, &'static str> {
+    let mut c = Cursor::new(bytes);
+    let status = c.u32()?;
+    let error = c.string()?;
+    let telemetry = decode_telemetry(&mut c)?;
+    let result = GpuNozzleScreenResult {
+        worst_collision_packed: c.u64()?,
+        slab_overflow_cells: c.u32()?,
+        collision_samples: c.u32()?,
+        tip_collision_samples: c.u32()?,
+        shroud_collision_samples: c.u32()?,
+        gantry_collision_samples: c.u32()?,
+        max_intrusion_10nm: c.u32()?,
+        flags: c.u32()?,
+        candidate_count: c.u32()?,
+        pad0: 0,
+    };
+    let nc = c.u32()? as usize;
+    if nc > 500_000 {
+        return Err("ipc_too_many_candidates");
+    }
+    let mut candidates = Vec::with_capacity(nc);
+    for _ in 0..nc {
+        candidates.push(GpuNozzleCandidate {
+            seg_id: c.u32()?,
+            sample_idx: c.u32()?,
+            intrusion_10nm: c.u32()?,
+            kind_flags: c.u32()?,
+        });
+    }
+    Ok(FdmNozzleScreenResponse {
+        status,
+        error,
+        telemetry,
+        result,
+        candidates,
+    })
 }

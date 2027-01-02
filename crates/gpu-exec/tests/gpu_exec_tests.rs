@@ -10,17 +10,24 @@
 //! - All 4 `G9` fault-injection hooks + `InfiniteLoopTimeout`
 //! - Supervised headless binary `hiram-gpu-exec` length-framed stdio IPC round-trip
 
-use hiram_gpu_exec::cpu_ref::{cpu_fdm_bead, cpu_screen_tasks, cpu_stock_cut};
+use hiram_gpu_exec::cpu_ref::{
+    cpu_fdm_bead, cpu_fdm_nozzle_screen, cpu_screen_tasks, cpu_stock_cut,
+};
 use hiram_gpu_exec::fault::FaultInjection;
 use hiram_gpu_exec::ipc::{
-    CERT_FLAG_RING_OVERFLOW, FdmBeadRequest, GpuCutSegment, GpuFdmBead, GpuFdmParams,
-    GpuMeshBounds, GpuStockGridParams, GpuTaskInput, GpuTileCoord, OP_FDM_BEAD, OP_PROBE_DEVICE,
-    OP_SCREEN_TASKS, OP_STOCK_CUT, SLOT_CANDIDATE, SLOT_EXCLUDED, SLOT_UNSET,
-    STATUS_DEVICE_UNAVAILABLE, STATUS_OK, STATUS_SOFTWARE_ADAPTER_REJECTED,
-    STATUS_TIMEOUT_OR_GPU_ERROR, ScreenTasksRequest, StockCutRequest, decode_fdm_response,
-    decode_screen_response, decode_stock_response, encode_fdm_request, encode_screen_request,
-    encode_stock_request, encode_z_hi_10nm, pack_stock_cell, read_frame, unpack_stock_cell,
-    write_frame,
+    CERT_FLAG_RING_OVERFLOW, FdmBeadRequest, FdmNozzleScreenRequest, GantryClearanceUm,
+    GpuCutSegment, GpuFdmBead, GpuFdmParams, GpuFdmSlabBead, GpuMeshBounds, GpuNozzleSample,
+    GpuNozzleScreenParams, GpuStockGridParams, GpuTaskInput, GpuTileCoord,
+    NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW, NOZZLE_RESULT_FLAG_GANTRY_COLLISION,
+    NOZZLE_RESULT_FLAG_SHROUD_COLLISION, NOZZLE_RESULT_FLAG_SLAB_OVERFLOW,
+    NOZZLE_SAMPLE_FLAG_EXTRUDE, NOZZLE_SAMPLE_FLAG_TRAVEL, OP_FDM_BEAD, OP_FDM_NOZZLE_SCREEN,
+    OP_PROBE_DEVICE, OP_SCREEN_TASKS, OP_STOCK_CUT, PrintheadEnvelope, SLOT_CANDIDATE,
+    SLOT_EXCLUDED, SLOT_UNSET, STATUS_DEVICE_UNAVAILABLE, STATUS_OK,
+    STATUS_SOFTWARE_ADAPTER_REJECTED, STATUS_TIMEOUT_OR_GPU_ERROR, STATUS_VRAM_BUDGET_EXCEEDED,
+    ScreenTasksRequest, StockCutRequest, decode_fdm_response, decode_nozzle_screen_response,
+    decode_screen_response, decode_stock_response, encode_fdm_request,
+    encode_nozzle_screen_request, encode_screen_request, encode_stock_request, encode_z_hi_10nm,
+    pack_stock_cell, read_frame, unpack_nozzle_collision, unpack_stock_cell, write_frame,
 };
 use hiram_gpu_exec::limits::{
     DEFAULT_DMEM_MARGIN_BYTES, DEFAULT_VRAM_CAP_BYTES, ExecutionMode, GpuIsolationMode, LimitError,
@@ -798,4 +805,342 @@ fn fault_injection_hooks_and_subprocess_ipc_work_deterministically() {
         cpu_screen_tasks(&bounds, &tasks, 250, 16, 64 << 20);
     assert_eq!(direct_certs, clean_resp.certs);
     assert_eq!(direct_ring, clean_resp.candidate_ring);
+}
+
+#[test]
+fn printhead_envelope_presets_and_asymmetric_gantry_fusion_take_conservative_min() {
+    let a1 = PrintheadEnvelope::bambu_a1_mini();
+    let p1s = PrintheadEnvelope::bambu_p1s();
+    let voron = PrintheadEnvelope::voron_24();
+    let mk4 = PrintheadEnvelope::prusa_mk4();
+    let cc2 = PrintheadEnvelope::elegoo_cc2();
+
+    assert_eq!((a1.tip_radius_mm, a1.shroud_clearance_z_mm, a1.shroud_radius_mm), (0.5, 2.6, 22.0));
+    assert_eq!((p1s.shroud_clearance_z_mm, p1s.shroud_radius_mm), (2.8, 25.0));
+    assert_eq!((voron.tip_radius_mm, voron.cone_angle_deg, voron.shroud_clearance_z_mm), (0.6, 45.0, 3.5));
+    assert_eq!(mk4, PrintheadEnvelope::default());
+    assert_eq!(cc2.shroud_radius_mm, 24.0);
+
+    // At nozzle tip, clearance is 0; inside cone it ramps linearly; in shroud plateau it clamps.
+    assert_eq!(a1.clearance_z(0.25, 0.25), 0.0);
+    let cone_1_5 = a1.clearance_z(1.5, 0.0);
+    assert!((cone_1_5 - 42.0_f64.to_radians().tan()).abs() < 1e-9);
+    assert_eq!(a1.clearance_z(10.0, 0.0), 2.6);
+    assert_eq!(a1.clearance_z(30.0, 0.0), 18.0);
+
+    // Fuse Bambu A1 mini with asymmetric GantryClearanceUm (front reach 30 mm > 22 mm shroud,
+    // back reach 25 mm > 22 mm shroud, nozzle_cone_clearance_z = 10 mm < 18 mm gantry_z).
+    let fused = a1.with_gantry(GantryClearanceUm::standard_desktop());
+    // Inside shroud: conical 2.6 mm is tighter than gantry's 10.0 mm.
+    assert_eq!(fused.clearance_z(10.0, 0.0), 2.6);
+    // At dy = -27 mm (front overhang, r = 27 > 22 mm shroud, inside front = 30 mm):
+    // gantry tightens clearance from 18.0 mm down to 10.0 mm!
+    assert_eq!(fused.clearance_z(0.0, -27.0), 10.0);
+    // At dy = +27 mm (back, outside back = 25 mm and outside X-bar ±20 mm): remains 18.0 mm.
+    assert_eq!(fused.clearance_z(0.0, 27.0), 18.0);
+
+    // X-gantry bar tighter than printhead gantry_clearance_z takes min inside Y-band only.
+    let low_bar = GantryClearanceUm {
+        gantry_bar_z_clearance_um: 14_000,
+        ..GantryClearanceUm::standard_desktop()
+    };
+    let fused_bar = a1.with_gantry(low_bar);
+    assert_eq!(fused_bar.clearance_z(100.0, 5.0), 14.0);
+    assert_eq!(fused_bar.clearance_z(100.0, 30.0), 18.0);
+
+    let from_g = PrintheadEnvelope::from_gantry(GantryClearanceUm::standard_desktop());
+    assert_eq!(from_g.shroud_clearance_z_mm, 10.0);
+    assert_eq!(from_g.shroud_radius_mm, 30.0);
+    assert_eq!(from_g.gantry_clearance_z_mm, 35.0);
+}
+
+#[test]
+fn fdm_nozzle_screen_detects_stepped_tower_and_arch_cavity_and_kmax4_overflow() {
+    let cell = 0.45f32;
+    let env = PrintheadEnvelope::bambu_a1_mini();
+    let offsets = env.build_kernel_offsets(cell as f64, 0.25);
+    assert!(!offsets.is_empty());
+
+    // 1. Stepped tower (b05-style): 6 mm tower at X=[98..108], Y=[85..95], then nozzle at (93, 90, 0.2).
+    let mut tower_beads = Vec::new();
+    let mut step = 1u32;
+    for l in 1..=30u32 {
+        let z = l as f32 * 0.20;
+        tower_beads.push(GpuFdmSlabBead {
+            seg_id: l,
+            step_id: step,
+            ax: 98.0,
+            ay: 85.0,
+            az: z,
+            bx: 98.0,
+            by: 95.0,
+            bz: z,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            pad0: 0.0,
+            pad1: 0.0,
+        });
+        step += 1;
+    }
+    let samples = vec![
+        // Safe sample far from tower (X=60 -> 38 mm away > 22 mm shroud)
+        GpuNozzleSample {
+            seg_id: 100,
+            step_id: step + 10,
+            cutoff_step: step + 5,
+            flags: NOZZLE_SAMPLE_FLAG_EXTRUDE,
+            x_mm: 60.0,
+            y_mm: 90.0,
+            z_mm: 0.20,
+            tip_tol_z_mm: 0.30,
+            max_prior_z_mm: 6.0,
+        },
+        // Colliding sample 5 mm from 6 mm tower (5 mm < 22 mm shroud; 6.0 > 0.2 + 2.6 + 0.25 = 3.05)
+        GpuNozzleSample {
+            seg_id: 200,
+            step_id: step + 20,
+            cutoff_step: step + 15,
+            flags: NOZZLE_SAMPLE_FLAG_EXTRUDE,
+            x_mm: 93.0,
+            y_mm: 90.0,
+            z_mm: 0.20,
+            tip_tol_z_mm: 0.30,
+            max_prior_z_mm: 6.0,
+        },
+    ];
+    let params = GpuNozzleScreenParams {
+        origin_x: 50.0,
+        origin_y: 55.0,
+        origin_z: 0.0,
+        pitch_xy_mm: cell,
+        nx: 160,
+        ny: 160,
+        bead_count: tower_beads.len() as u32,
+        sample_count: samples.len() as u32,
+        offset_count: offsets.len() as u32,
+        candidate_capacity: 64,
+        has_gantry_bar: 0,
+        pad0: 0,
+        gantry_bar_z_clearance_mm: 0.0,
+        gantry_bar_dy_min: 0,
+        gantry_bar_dy_max: 0,
+        pad1: 0.0,
+    };
+
+    let (res, cands, _) =
+        cpu_fdm_nozzle_screen(&params, &tower_beads, &samples, &offsets, 250, 64 << 20).unwrap();
+    assert_eq!(res.slab_overflow_cells, 0);
+    assert_eq!(res.flags & NOZZLE_RESULT_FLAG_SLAB_OVERFLOW, 0);
+    assert_ne!(res.flags & NOZZLE_RESULT_FLAG_SHROUD_COLLISION, 0);
+    assert_eq!(res.collision_samples, 1);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].seg_id, 200);
+    let (worst_10nm, worst_seg) = unpack_nozzle_collision(res.worst_collision_packed);
+    assert_eq!(worst_seg, 200);
+    let worst_mm = (worst_10nm as f64) * 1e-5;
+    assert!(
+        (worst_mm - 2.95).abs() < 0.05,
+        "expected ~2.95 mm shroud intrusion, got {worst_mm:.4} mm"
+    );
+
+    // 2. Arch air cavity: floor [0.0, 0.2] + arch roof [1.2, 1.4]; travel tip at Z=1.05 (tip_tol=1.15)
+    //    must PASS cleanly with zero collisions (proving multi-slab avoids heightfield false positives).
+    let arch_beads = vec![
+        GpuFdmSlabBead {
+            seg_id: 1,
+            step_id: 1,
+            ax: 80.0,
+            ay: 90.0,
+            az: 0.20,
+            bx: 100.0,
+            by: 90.0,
+            bz: 0.20,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            pad0: 0.0,
+            pad1: 0.0,
+        },
+        GpuFdmSlabBead {
+            seg_id: 2,
+            step_id: 2,
+            ax: 80.0,
+            ay: 90.0,
+            az: 1.40,
+            bx: 100.0,
+            by: 90.0,
+            bz: 1.40,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            pad0: 0.0,
+            pad1: 0.0,
+        },
+    ];
+    let arch_samples = vec![GpuNozzleSample {
+        seg_id: 10,
+        step_id: 50,
+        cutoff_step: 50,
+        flags: NOZZLE_SAMPLE_FLAG_TRAVEL,
+        x_mm: 90.0,
+        y_mm: 90.0,
+        z_mm: 1.05,
+        tip_tol_z_mm: 1.15,
+        max_prior_z_mm: 1.40,
+    }];
+    let arch_params = GpuNozzleScreenParams {
+        bead_count: arch_beads.len() as u32,
+        sample_count: arch_samples.len() as u32,
+        ..params
+    };
+    let (arch_res, arch_cands, _) =
+        cpu_fdm_nozzle_screen(&arch_params, &arch_beads, &arch_samples, &offsets, 250, 64 << 20)
+            .unwrap();
+    assert_eq!(arch_res.slab_overflow_cells, 0);
+    assert_eq!(arch_res.collision_samples, 0);
+    assert!(arch_cands.is_empty());
+
+    // 3. K_MAX = 4 slab overflow: 5 disjoint Z intervals at the same XY segment MUST set overflow flag!
+    let mut ovf_beads = Vec::new();
+    for (idx, z) in [0.20f32, 0.80, 1.40, 2.00, 2.60].iter().enumerate() {
+        ovf_beads.push(GpuFdmSlabBead {
+            seg_id: idx as u32 + 1,
+            step_id: idx as u32 + 1,
+            ax: 88.0,
+            ay: 90.0,
+            az: *z,
+            bx: 92.0,
+            by: 90.0,
+            bz: *z,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            pad0: 0.0,
+            pad1: 0.0,
+        });
+    }
+    let ovf_params = GpuNozzleScreenParams {
+        bead_count: ovf_beads.len() as u32,
+        sample_count: arch_samples.len() as u32,
+        ..params
+    };
+    let (ovf_res, _, _) =
+        cpu_fdm_nozzle_screen(&ovf_params, &ovf_beads, &arch_samples, &offsets, 250, 64 << 20)
+            .unwrap();
+    assert!(ovf_res.slab_overflow_cells > 0, "5 disjoint Z slabs must overflow K_MAX=4");
+    assert_ne!(ovf_res.flags & NOZZLE_RESULT_FLAG_SLAB_OVERFLOW, 0);
+
+    // 4. Full-width X-gantry bar collision far in X within Y-band.
+    let bar_beads = vec![GpuFdmSlabBead {
+        seg_id: 1,
+        step_id: 1,
+        ax: 55.0,
+        ay: 90.0,
+        az: 45.0,
+        bx: 58.0,
+        by: 90.0,
+        bz: 45.0,
+        width_mm: 0.42,
+        height_mm: 0.20,
+        pad0: 0.0,
+        pad1: 0.0,
+    }];
+    let bar_samples = vec![GpuNozzleSample {
+        seg_id: 77,
+        step_id: 20,
+        cutoff_step: 20,
+        flags: NOZZLE_SAMPLE_FLAG_EXTRUDE,
+        x_mm: 115.0, // 57 mm away in X -> clear of nozzle shroud, hit by full-width X-bar!
+        y_mm: 90.0,
+        z_mm: 0.20,
+        tip_tol_z_mm: 0.30,
+        max_prior_z_mm: 45.0,
+    }];
+    let bar_params = GpuNozzleScreenParams {
+        bead_count: bar_beads.len() as u32,
+        sample_count: bar_samples.len() as u32,
+        has_gantry_bar: 1,
+        gantry_bar_z_clearance_mm: 35.0,
+        gantry_bar_dy_min: -45,
+        gantry_bar_dy_max: 45,
+        ..params
+    };
+    let (bar_res, bar_cands, _) =
+        cpu_fdm_nozzle_screen(&bar_params, &bar_beads, &bar_samples, &offsets, 250, 64 << 20)
+            .unwrap();
+    assert_ne!(bar_res.flags & NOZZLE_RESULT_FLAG_GANTRY_COLLISION, 0);
+    assert_eq!(bar_cands.len(), 1);
+    assert_eq!(bar_cands[0].seg_id, 77);
+
+    // 5. Subprocess IPC round-trip (OP_FDM_NOZZLE_SCREEN) + candidate overflow + VRAM cap.
+    let bin = env!("CARGO_BIN_EXE_hiram-gpu-exec");
+    let run_ipc = |extra_args: &[&str], req: &FdmNozzleScreenRequest| {
+        let mut child = Command::new(bin)
+            .arg("exec")
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write_frame(
+                &mut stdin,
+                OP_FDM_NOZZLE_SCREEN,
+                &encode_nozzle_screen_request(req),
+            )
+            .unwrap();
+        }
+        let mut stdout = child.stdout.take().unwrap();
+        let (rep_op, rep_payload) = read_frame(&mut stdout).unwrap().unwrap();
+        assert_eq!(rep_op, OP_FDM_NOZZLE_SCREEN);
+        assert!(child.wait().unwrap().success());
+        decode_nozzle_screen_response(&rep_payload).unwrap()
+    };
+
+    let ipc_req = FdmNozzleScreenRequest {
+        mode: ExecutionMode::CpuOnly,
+        fault: FaultInjection::None,
+        max_cb_ms: 250,
+        vram_budget_bytes: 64 << 20,
+        params,
+        beads: tower_beads.clone(),
+        samples: samples.clone(),
+        offsets: offsets.clone(),
+    };
+    let ipc_resp = run_ipc(&["--cpu-only"], &ipc_req);
+    assert_eq!(ipc_resp.status, STATUS_OK);
+    assert_eq!(ipc_resp.result, res);
+    assert_eq!(ipc_resp.candidates, cands);
+
+    // Candidate ring overflow fault sets NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW.
+    let mut ring_ovf_req = ipc_req.clone();
+    ring_ovf_req.fault = FaultInjection::OverflowCandidateRing { max_entries: 0 };
+    let ring_ovf_resp = run_ipc(&["--cpu-only"], &ring_ovf_req);
+    assert_eq!(ring_ovf_resp.status, STATUS_OK);
+    assert!(ring_ovf_resp.telemetry.ring_overflow);
+    assert_ne!(ring_ovf_resp.result.flags & NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW, 0);
+    assert!(ring_ovf_resp.candidates.is_empty());
+
+    // Tight VRAM budget fails closed with STATUS_VRAM_BUDGET_EXCEEDED.
+    let mut tiny_vram_req = ipc_req.clone();
+    tiny_vram_req.vram_budget_bytes = 1024;
+    let tiny_vram_resp = run_ipc(&["--cpu-only"], &tiny_vram_req);
+    assert_eq!(tiny_vram_resp.status, STATUS_VRAM_BUDGET_EXCEEDED);
+
+    // Live Metal parity when visible (outside Seatbelt sandbox).
+    if probe_device().available {
+        let dir = unique_temp_dir("metal_nozzle");
+        let exec = GpuExecutor::new(ExecutorConfig {
+            default_mode: ExecutionMode::MetalOnly,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        let metal_resp = exec.execute_fdm_nozzle_screen(&FdmNozzleScreenRequest {
+            mode: ExecutionMode::MetalOnly,
+            ..ipc_req
+        });
+        assert_eq!(metal_resp.status, STATUS_OK, "{}", metal_resp.error);
+        assert_eq!(metal_resp.result, res);
+        assert_eq!(metal_resp.candidates, cands);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

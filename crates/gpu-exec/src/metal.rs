@@ -7,8 +7,10 @@
 //!   (e.g. inside Seatbelt-sandboxed macOS CPU workers) — NEVER silent fake Pass.
 
 use crate::ipc::{
-    DispatchTelemetry, GpuCutSegment, GpuFdmBead, GpuFdmParams, GpuFdmResult, GpuMeshBounds,
-    GpuStockGridParams, GpuTaskCert, GpuTaskInput, GpuTileCoord, pack_stock_cell,
+    DispatchTelemetry, GpuCutSegment, GpuFdmBead, GpuFdmParams, GpuFdmResult, GpuFdmSlabBead,
+    GpuMeshBounds, GpuNozzleCandidate, GpuNozzleOffset, GpuNozzleSample, GpuNozzleScreenParams,
+    GpuNozzleScreenResult, GpuStockGridParams, GpuTaskCert, GpuTaskInput, GpuTileCoord,
+    pack_stock_cell,
 };
 use crate::limits::MAX_COMMAND_BUFFER_MS;
 use crate::sha256::sha256_hex;
@@ -185,6 +187,27 @@ mod ffi {
             max_beads_per_cb: u32,
             vram_budget_bytes: u64,
             out_result: *mut GpuFdmResult,
+            out_stats: *mut RawMetalDispatchStats,
+            err_buf: *mut u8,
+            err_buf_len: usize,
+        ) -> i32;
+
+        pub fn hiram_metal_fdm_nozzle_screen(
+            fdm_msl: *const u8,
+            fdm_msl_len: usize,
+            archive_path: *const u8,
+            params: *const GpuNozzleScreenParams,
+            beads: *const GpuFdmSlabBead,
+            bead_count: u32,
+            samples: *const GpuNozzleSample,
+            sample_count: u32,
+            offsets: *const GpuNozzleOffset,
+            offset_count: u32,
+            max_beads_per_cb: u32,
+            max_samples_per_cb: u32,
+            vram_budget_bytes: u64,
+            out_candidates: *mut GpuNozzleCandidate,
+            out_result: *mut GpuNozzleScreenResult,
             out_stats: *mut RawMetalDispatchStats,
             err_buf: *mut u8,
             err_buf_len: usize,
@@ -548,6 +571,91 @@ pub fn metal_fdm_bead(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (cache_dir, params, beads, sdf_grid, max_cb_ms, vram_budget_bytes);
+        Err(MetalError::DeviceUnavailable("Metal is macOS-only".to_owned()))
+    }
+}
+
+/// Dispatch additive FDM multi-slab (`K_MAX = 4`) + nozzle-cone/shroud/gantry collision screening on Metal.
+pub fn metal_fdm_nozzle_screen(
+    cache_dir: Option<&Path>,
+    params: &GpuNozzleScreenParams,
+    beads: &[GpuFdmSlabBead],
+    samples: &[GpuNozzleSample],
+    offsets: &[GpuNozzleOffset],
+    max_cb_ms: u64,
+    vram_budget_bytes: u64,
+) -> Result<(GpuNozzleScreenResult, Vec<GpuNozzleCandidate>, DispatchTelemetry), MetalError> {
+    let info = probe_device();
+    if !info.available {
+        return Err(MetalError::DeviceUnavailable(
+            "MTLCopyAllDevices() returned 0".to_owned(),
+        ));
+    }
+    if !info.supports_atomic_ulong {
+        return Err(MetalError::UnsupportedAtomicInt64(info.device_name.clone()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let clamped_cb = max_cb_ms.clamp(1, MAX_COMMAND_BUFFER_MS);
+        let max_beads_per_cb = ((clamped_cb * 1_000) / 50).clamp(64, 4096) as u32;
+        let max_samples_per_cb = ((clamped_cb * 1_000) / 10).clamp(256, 16_384) as u32;
+        let archive_c = ffi::archive_cstr(cache_dir, &info);
+
+        let mut candidates =
+            vec![GpuNozzleCandidate::default(); params.candidate_capacity as usize];
+        let mut result = GpuNozzleScreenResult::default();
+        let mut stats = ffi::RawMetalDispatchStats::default();
+        let mut err_buf = [0u8; 512];
+
+        // SAFETY: all slices and output structs stay alive for the duration of the FFI call.
+        let rc = unsafe {
+            ffi::hiram_metal_fdm_nozzle_screen(
+                FDM_BEAD_MSL_SOURCE.as_ptr(),
+                FDM_BEAD_MSL_SOURCE.len(),
+                ffi::cstr_ptr(&archive_c),
+                params,
+                beads.as_ptr(),
+                beads.len() as u32,
+                samples.as_ptr(),
+                samples.len() as u32,
+                offsets.as_ptr(),
+                offsets.len() as u32,
+                max_beads_per_cb,
+                max_samples_per_cb,
+                vram_budget_bytes,
+                if candidates.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    candidates.as_mut_ptr()
+                },
+                &mut result,
+                &mut stats,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        ffi::map_status(rc, &err_buf)?;
+        candidates.truncate(result.candidate_count as usize);
+        candidates.sort_by_key(|c| (c.sample_idx, c.seg_id, c.intrusion_10nm, c.kind_flags));
+
+        let telemetry = DispatchTelemetry {
+            backend: "metal-fdm-nozzle-v1".to_owned(),
+            device_name: info.device_name,
+            device_registry_id: info.registry_id,
+            os_version: info.os_version,
+            binary_archive_hit: stats.binary_archive_hit != 0,
+            command_buffer_count: stats.command_buffer_count,
+            max_cb_elapsed_us: stats.max_cb_elapsed_us,
+            total_gpu_elapsed_us: stats.total_gpu_elapsed_us,
+            peak_allocated_bytes: stats.peak_allocated_bytes,
+            vram_budget_bytes,
+            ring_overflow: stats.ring_overflow != 0,
+        };
+        Ok((result, candidates, telemetry))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (cache_dir, params, beads, samples, offsets, max_cb_ms, vram_budget_bytes);
         Err(MetalError::DeviceUnavailable("Metal is macOS-only".to_owned()))
     }
 }

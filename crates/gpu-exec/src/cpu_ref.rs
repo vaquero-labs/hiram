@@ -2,9 +2,15 @@
 //! `fdm_bead.metal` for explicit `--cpu-only` mode and bit-exact GPU-vs-CPU parity checks.
 
 use crate::ipc::{
-    CERT_FLAG_RING_OVERFLOW, DispatchTelemetry, GpuCutSegment, GpuFdmBead, GpuFdmParams,
-    GpuFdmResult, GpuMeshBounds, GpuStockGridParams, GpuTaskCert, GpuTaskInput, GpuTileCoord,
-    SLOT_CANDIDATE, SLOT_EXCLUDED, encode_z_hi_10nm, encode_z_lo_10nm, pack_stock_cell,
+    CERT_FLAG_RING_OVERFLOW, DispatchTelemetry, FDM_Z_SLAB_K_MAX, GpuCutSegment, GpuFdmBead,
+    GpuFdmParams, GpuFdmResult, GpuFdmSlabBead, GpuMeshBounds, GpuNozzleCandidate,
+    GpuNozzleOffset, GpuNozzleSample, GpuNozzleScreenParams, GpuNozzleScreenResult,
+    GpuStockGridParams, GpuTaskCert, GpuTaskInput, GpuTileCoord, NOZZLE_OFFSET_KIND_SHROUD,
+    NOZZLE_OFFSET_KIND_TIP, NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW,
+    NOZZLE_RESULT_FLAG_GANTRY_COLLISION, NOZZLE_RESULT_FLAG_SHROUD_COLLISION,
+    NOZZLE_RESULT_FLAG_SLAB_OVERFLOW, NOZZLE_RESULT_FLAG_TIP_COLLISION, NOZZLE_SAMPLE_FLAG_EXTRUDE,
+    SLOT_CANDIDATE, SLOT_EXCLUDED, STATUS_INVALID_REQUEST, STATUS_VRAM_BUDGET_EXCEEDED,
+    encode_z_hi_10nm, encode_z_lo_10nm, pack_nozzle_collision, pack_stock_cell,
 };
 use crate::limits::{MAX_COMMAND_BUFFER_MS, slice_batches_for_deadline};
 use std::time::Instant;
@@ -355,4 +361,436 @@ pub fn cpu_fdm_bead(
         ring_overflow: false,
     };
     (result, telemetry)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CpuZSlab {
+    z_lo_mm: f32,
+    z_hi_mm: f32,
+    min_step_id: u32,
+    max_step_id: u32,
+}
+
+#[inline]
+fn encode_nozzle_z_hi_10nm_f32(z_mm: f32, origin_z: f32) -> u32 {
+    let delta = (z_mm - origin_z) * 100_000.0f32;
+    if !delta.is_finite() || delta <= 0.0f32 {
+        0
+    } else if delta >= 4_294_967_040.0f32 {
+        u32::MAX
+    } else {
+        delta.ceil() as u32
+    }
+}
+
+/// Deterministic CPU fixed-point reference implementation of `fdm_slab_accumulate` +
+/// `fdm_nozzle_cone_screen` (`fdm_bead.metal`), bit-exact on slab merging (`K_MAX = 4`),
+/// fail-closed overflow detection, and `((intrusion_10nm << 32) | seg_id)` witness packing.
+pub fn cpu_fdm_nozzle_screen(
+    params: &GpuNozzleScreenParams,
+    beads: &[GpuFdmSlabBead],
+    samples: &[GpuNozzleSample],
+    offsets: &[GpuNozzleOffset],
+    max_cb_ms: u64,
+    vram_budget_bytes: u64,
+) -> Result<(GpuNozzleScreenResult, Vec<GpuNozzleCandidate>, DispatchTelemetry), (u32, String)> {
+    let t0 = Instant::now();
+    let clamped_cb = max_cb_ms.clamp(1, MAX_COMMAND_BUFFER_MS);
+    if params.nx == 0 || params.ny == 0 || beads.is_empty() || samples.is_empty() {
+        let telemetry = DispatchTelemetry {
+            backend: "cpu-only-explicit".to_owned(),
+            device_name: "cpu-fixed-point-ref".to_owned(),
+            device_registry_id: 0,
+            os_version: std::env::consts::OS.to_owned(),
+            binary_archive_hit: false,
+            command_buffer_count: 1,
+            max_cb_elapsed_us: 0,
+            total_gpu_elapsed_us: t0.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            peak_allocated_bytes: 0,
+            vram_budget_bytes,
+            ring_overflow: false,
+        };
+        return Ok((GpuNozzleScreenResult::default(), Vec::new(), telemetry));
+    }
+    if !params.pitch_xy_mm.is_finite()
+        || params.pitch_xy_mm <= 0.0f32
+        || !params.origin_x.is_finite()
+        || !params.origin_y.is_finite()
+        || !params.origin_z.is_finite()
+        || !params.gantry_bar_z_clearance_mm.is_finite()
+    {
+        return Err((
+            STATUS_INVALID_REQUEST,
+            format!("invalid nozzle screen params (pitch_xy_mm={})", params.pitch_xy_mm),
+        ));
+    }
+
+    let total_cells = (params.nx as u64).saturating_mul(params.ny as u64);
+    if total_cells > 4_000_000 {
+        return Err((
+            STATUS_VRAM_BUDGET_EXCEEDED,
+            format!("vram_budget_exceeded: nozzle grid cell count {total_cells} exceeds 4_000_000 cap"),
+        ));
+    }
+    let z_slabs_bytes = total_cells
+        .saturating_mul(FDM_Z_SLAB_K_MAX as u64)
+        .saturating_mul(16);
+    let slab_counts_bytes = total_cells.saturating_mul(4);
+    let row_max_bytes = (params.ny as u64).saturating_mul(4);
+    let bead_bytes = (beads.len() as u64).saturating_mul(48);
+    let sample_bytes = (samples.len() as u64).saturating_mul(36);
+    let offset_bytes = (offsets.len().max(1) as u64).saturating_mul(16);
+    let cand_bytes = (params.candidate_capacity.max(1) as u64).saturating_mul(16);
+    let total_bytes = z_slabs_bytes
+        .saturating_add(slab_counts_bytes)
+        .saturating_add(row_max_bytes)
+        .saturating_add(bead_bytes)
+        .saturating_add(sample_bytes)
+        .saturating_add(offset_bytes)
+        .saturating_add(cand_bytes)
+        .saturating_add(256);
+
+    if vram_budget_bytes > 0 && total_bytes > vram_budget_bytes {
+        return Err((
+            STATUS_VRAM_BUDGET_EXCEEDED,
+            format!(
+                "vram_budget_exceeded: nozzle screen requires {total_bytes} B > budget {vram_budget_bytes} B"
+            ),
+        ));
+    }
+
+    let total_cells_usize = usize::try_from(total_cells).map_err(|_| {
+        (
+            STATUS_VRAM_BUDGET_EXCEEDED,
+            "nozzle grid cell count overflows usize".to_owned(),
+        )
+    })?;
+    let mut z_slabs = vec![CpuZSlab::default(); total_cells_usize * FDM_Z_SLAB_K_MAX];
+    let mut slab_counts = vec![0u32; total_cells_usize];
+    let mut row_max_z_10nm = vec![0u32; params.ny as usize];
+    let mut slab_overflow_cells = 0u32;
+    let mut global_max_z_10nm = 0u32;
+
+    let bead_slices =
+        slice_batches_for_deadline(beads.len(), 20, clamped_cb, 4096).unwrap_or_default();
+    let sample_slices =
+        slice_batches_for_deadline(samples.len(), 4, clamped_cb, 16_384).unwrap_or_default();
+    let mut max_cb_us = 0u64;
+
+    // Pass 1: Multi-slab accumulation (exact cell-wise equivalence to `fdm_slab_accumulate`).
+    for slice in &bead_slices {
+        let cb0 = Instant::now();
+        for b in &beads[slice.start..slice.start + slice.len] {
+            let stamp_r = 0.5f32 * b.width_mm.max(0.0f32) + 0.25f32 * params.pitch_xy_mm;
+            let min_x = b.ax.min(b.bx) - stamp_r;
+            let max_x = b.ax.max(b.bx) + stamp_r;
+            let min_y = b.ay.min(b.by) - stamp_r;
+            let max_y = b.ay.max(b.by) + stamp_r;
+
+            let min_gx = (((min_x - params.origin_x) / params.pitch_xy_mm).floor() as i64 - 1)
+                .clamp(0, params.nx.saturating_sub(1) as i64) as u32;
+            let max_gx = (((max_x - params.origin_x) / params.pitch_xy_mm).ceil() as i64 + 1)
+                .clamp(0, params.nx.saturating_sub(1) as i64) as u32;
+            let min_gy = (((min_y - params.origin_y) / params.pitch_xy_mm).floor() as i64 - 1)
+                .clamp(0, params.ny.saturating_sub(1) as i64) as u32;
+            let max_gy = (((max_y - params.origin_y) / params.pitch_xy_mm).ceil() as i64 + 1)
+                .clamp(0, params.ny.saturating_sub(1) as i64) as u32;
+
+            let vx = b.bx - b.ax;
+            let vy = b.by - b.ay;
+            let vv = vx * vx + vy * vy;
+
+            for gy in min_gy..=max_gy {
+                let yc = params.origin_y + (gy as f32 + 0.5f32) * params.pitch_xy_mm;
+                if yc < min_y || yc > max_y {
+                    continue;
+                }
+                for gx in min_gx..=max_gx {
+                    let xc = params.origin_x + (gx as f32 + 0.5f32) * params.pitch_xy_mm;
+                    if xc < min_x || xc > max_x {
+                        continue;
+                    }
+                    let (d_xy, z_at) = if vv > 1e-12f32 {
+                        let u = (((xc - b.ax) * vx + (yc - b.ay) * vy) / vv).clamp(0.0f32, 1.0f32);
+                        let dx = xc - (b.ax + u * vx);
+                        let dy = yc - (b.ay + u * vy);
+                        ((dx * dx + dy * dy).sqrt(), b.az + u * (b.bz - b.az))
+                    } else {
+                        let dx = xc - b.ax;
+                        let dy = yc - b.ay;
+                        ((dx * dx + dy * dy).sqrt(), b.az.max(b.bz))
+                    };
+                    if d_xy > stamp_r {
+                        continue;
+                    }
+
+                    let mut lo = (z_at - b.height_mm.max(0.0f32)).max(0.0f32);
+                    let mut hi = lo.max(z_at);
+                    let mut min_st = b.step_id;
+                    let mut max_st = b.step_id;
+
+                    let z_q = encode_nozzle_z_hi_10nm_f32(hi, params.origin_z);
+                    if z_q > row_max_z_10nm[gy as usize] {
+                        row_max_z_10nm[gy as usize] = z_q;
+                    }
+                    if z_q > global_max_z_10nm {
+                        global_max_z_10nm = z_q;
+                    }
+
+                    let gid = (gy as usize) * (params.nx as usize) + (gx as usize);
+                    let raw_cnt = slab_counts[gid];
+                    let count = (raw_cnt & 0x7FFF_FFFF) as usize;
+                    let mut overflowed = (raw_cnt & 0x8000_0000) != 0;
+                    let slab_base = gid * FDM_Z_SLAB_K_MAX;
+
+                    let mut kept_slabs = [CpuZSlab::default(); FDM_Z_SLAB_K_MAX];
+                    let mut kept = 0usize;
+                    for k in 0..count {
+                        let s = z_slabs[slab_base + k];
+                        if s.z_lo_mm <= hi + 1e-5f32 && lo <= s.z_hi_mm + 1e-5f32 {
+                            lo = lo.min(s.z_lo_mm);
+                            hi = hi.max(s.z_hi_mm);
+                            min_st = min_st.min(s.min_step_id);
+                            max_st = max_st.max(s.max_step_id);
+                        } else {
+                            kept_slabs[kept] = s;
+                            kept += 1;
+                        }
+                    }
+
+                    let new_count = if kept < FDM_Z_SLAB_K_MAX {
+                        let mut pos = 0usize;
+                        while pos < kept && kept_slabs[pos].z_lo_mm < lo {
+                            z_slabs[slab_base + pos] = kept_slabs[pos];
+                            pos += 1;
+                        }
+                        z_slabs[slab_base + pos] = CpuZSlab {
+                            z_lo_mm: lo,
+                            z_hi_mm: hi,
+                            min_step_id: min_st,
+                            max_step_id: max_st,
+                        };
+                        for k in pos..kept {
+                            z_slabs[slab_base + k + 1] = kept_slabs[k];
+                        }
+                        kept + 1
+                    } else {
+                        if !overflowed {
+                            overflowed = true;
+                            slab_overflow_cells = slab_overflow_cells.saturating_add(1);
+                        }
+                        let last = FDM_Z_SLAB_K_MAX - 1;
+                        kept_slabs[last].z_lo_mm = kept_slabs[last].z_lo_mm.min(lo);
+                        kept_slabs[last].z_hi_mm = kept_slabs[last].z_hi_mm.max(hi);
+                        kept_slabs[last].min_step_id = kept_slabs[last].min_step_id.min(min_st);
+                        kept_slabs[last].max_step_id = kept_slabs[last].max_step_id.max(max_st);
+                        for k in 0..FDM_Z_SLAB_K_MAX {
+                            z_slabs[slab_base + k] = kept_slabs[k];
+                        }
+                        FDM_Z_SLAB_K_MAX
+                    };
+
+                    slab_counts[gid] = (new_count as u32) | if overflowed { 0x8000_0000 } else { 0 };
+                }
+            }
+        }
+        let cb_us = cb0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        max_cb_us = max_cb_us.max(cb_us);
+    }
+
+    // Pass 2: Sample-parallel nozzle tip / conical shroud / asymmetric gantry screening.
+    let nx_i = params.nx as i32;
+    let ny_i = params.ny as i32;
+    let mut collision_samples = 0u32;
+    let mut tip_collision_samples = 0u32;
+    let mut shroud_collision_samples = 0u32;
+    let mut gantry_collision_samples = 0u32;
+    let mut worst_collision_packed = 0u64;
+    let mut ring_overflow = false;
+    let mut candidates = Vec::new();
+    let gmax_z = params.origin_z + (global_max_z_10nm as f32) * 1e-5f32;
+
+    for slice in &sample_slices {
+        let cb0 = Instant::now();
+        for sid in slice.start..slice.start + slice.len {
+            let s = samples[sid];
+            let cx = ((s.x_mm - params.origin_x) / params.pitch_xy_mm).floor() as i32;
+            let cy = ((s.y_mm - params.origin_y) / params.pitch_xy_mm).floor() as i32;
+            let is_extrude = (s.flags & NOZZLE_SAMPLE_FLAG_EXTRUDE) != 0;
+            let tip_eps = if is_extrude { 0.02f32 } else { 0.0f32 };
+
+            let mut best_pen = 0.0f32;
+            let mut kind_flags = 0u32;
+
+            for off in offsets {
+                let xx = cx + off.dx;
+                let yy = cy + off.dy;
+                if xx < 0 || xx >= nx_i || yy < 0 || yy >= ny_i {
+                    continue;
+                }
+                let cell_idx = (yy as usize) * (params.nx as usize) + (xx as usize);
+                let cnt = (slab_counts[cell_idx] & 0x7FFF_FFFF) as usize;
+                if cnt == 0 {
+                    continue;
+                }
+                let slab_base = cell_idx * FDM_Z_SLAB_K_MAX;
+                if off.kind == NOZZLE_OFFSET_KIND_TIP {
+                    for k in 0..cnt {
+                        let iv = z_slabs[slab_base + k];
+                        if iv.min_step_id < s.cutoff_step {
+                            let z_eff = if s.max_prior_z_mm > 0.0f32 {
+                                iv.z_hi_mm.min(s.max_prior_z_mm)
+                            } else {
+                                iv.z_hi_mm
+                            };
+                            if iv.z_lo_mm <= s.tip_tol_z_mm && z_eff > s.tip_tol_z_mm + tip_eps {
+                                let pen = z_eff - s.tip_tol_z_mm;
+                                kind_flags |= NOZZLE_RESULT_FLAG_TIP_COLLISION;
+                                if pen > best_pen {
+                                    best_pen = pen;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for k in 0..cnt {
+                        let iv = z_slabs[slab_base + k];
+                        if iv.min_step_id < s.step_id {
+                            let z_eff = if s.max_prior_z_mm > 0.0f32 {
+                                iv.z_hi_mm.min(s.max_prior_z_mm)
+                            } else {
+                                iv.z_hi_mm
+                            };
+                            if iv.z_lo_mm <= z_eff {
+                                let pen = z_eff - (s.z_mm + off.clear_z_mm);
+                                if pen > 0.0f32 {
+                                    if off.kind == NOZZLE_OFFSET_KIND_SHROUD {
+                                        kind_flags |= NOZZLE_RESULT_FLAG_SHROUD_COLLISION;
+                                    } else {
+                                        kind_flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+                                    }
+                                    if pen > best_pen {
+                                        best_pen = pen;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if params.has_gantry_bar != 0 {
+                let gmax_eff = if s.max_prior_z_mm > 0.0f32 {
+                    gmax_z.min(s.max_prior_z_mm)
+                } else {
+                    gmax_z
+                };
+                if gmax_eff > s.z_mm + params.gantry_bar_z_clearance_mm {
+                    for dy in params.gantry_bar_dy_min..=params.gantry_bar_dy_max {
+                        let yy = cy + dy;
+                        if yy < 0 || yy >= ny_i {
+                            continue;
+                        }
+                        let rmax_q = row_max_z_10nm[yy as usize];
+                        if rmax_q == 0 {
+                            continue;
+                        }
+                        let mut rmax_z = params.origin_z + (rmax_q as f32) * 1e-5f32;
+                        if s.max_prior_z_mm > 0.0f32 {
+                            rmax_z = rmax_z.min(s.max_prior_z_mm);
+                        }
+                        let pen = rmax_z - (s.z_mm + params.gantry_bar_z_clearance_mm);
+                        if pen > 0.0f32 {
+                            kind_flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+                            if pen > best_pen {
+                                best_pen = pen;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best_pen > 0.0f32 {
+                let mut pen_10nm = (best_pen * 100_000.0f32).ceil().max(0.0f32) as u32;
+                if pen_10nm == 0 {
+                    pen_10nm = 1;
+                }
+                collision_samples = collision_samples.saturating_add(1);
+                if (kind_flags & NOZZLE_RESULT_FLAG_TIP_COLLISION) != 0 {
+                    tip_collision_samples = tip_collision_samples.saturating_add(1);
+                }
+                if (kind_flags & NOZZLE_RESULT_FLAG_SHROUD_COLLISION) != 0 {
+                    shroud_collision_samples = shroud_collision_samples.saturating_add(1);
+                }
+                if (kind_flags & NOZZLE_RESULT_FLAG_GANTRY_COLLISION) != 0 {
+                    gantry_collision_samples = gantry_collision_samples.saturating_add(1);
+                }
+                let packed = pack_nozzle_collision(pen_10nm, s.seg_id);
+                if packed > worst_collision_packed {
+                    worst_collision_packed = packed;
+                }
+                if (candidates.len() as u32) < params.candidate_capacity {
+                    candidates.push(GpuNozzleCandidate {
+                        seg_id: s.seg_id,
+                        sample_idx: sid as u32,
+                        intrusion_10nm: pen_10nm,
+                        kind_flags,
+                    });
+                } else {
+                    ring_overflow = true;
+                }
+            }
+        }
+        let cb_us = cb0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        max_cb_us = max_cb_us.max(cb_us);
+    }
+
+    candidates.sort_by_key(|c| (c.sample_idx, c.seg_id, c.intrusion_10nm, c.kind_flags));
+
+    let mut flags = 0u32;
+    if slab_overflow_cells > 0 {
+        flags |= NOZZLE_RESULT_FLAG_SLAB_OVERFLOW;
+    }
+    if ring_overflow {
+        flags |= NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW;
+    }
+    if tip_collision_samples > 0 {
+        flags |= NOZZLE_RESULT_FLAG_TIP_COLLISION;
+    }
+    if shroud_collision_samples > 0 {
+        flags |= NOZZLE_RESULT_FLAG_SHROUD_COLLISION;
+    }
+    if gantry_collision_samples > 0 {
+        flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+    }
+
+    let result = GpuNozzleScreenResult {
+        worst_collision_packed,
+        slab_overflow_cells,
+        collision_samples,
+        tip_collision_samples,
+        shroud_collision_samples,
+        gantry_collision_samples,
+        max_intrusion_10nm: (worst_collision_packed >> 32) as u32,
+        flags,
+        candidate_count: candidates.len() as u32,
+        pad0: 0,
+    };
+
+    let total_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let cb_count = (bead_slices.len() + sample_slices.len()).max(1) as u32;
+    let telemetry = DispatchTelemetry {
+        backend: "cpu-only-explicit".to_owned(),
+        device_name: "cpu-fixed-point-ref".to_owned(),
+        device_registry_id: 0,
+        os_version: std::env::consts::OS.to_owned(),
+        binary_archive_hit: false,
+        command_buffer_count: cb_count,
+        max_cb_elapsed_us: max_cb_us,
+        total_gpu_elapsed_us: total_us,
+        peak_allocated_bytes: total_bytes,
+        vram_budget_bytes,
+        ring_overflow,
+    };
+    Ok((result, candidates, telemetry))
 }

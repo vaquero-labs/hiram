@@ -23,6 +23,7 @@
 //!    `verify-fdm.telemetry.v2` (device, driver, command-buffer timing, VRAM peaks).
 #![forbid(unsafe_code)]
 
+use crate::nest::GantryEnvelopeUm;
 use crate::verify::{
     BuildVolume, Dialect, KeepOutBore, Verdict, VerifyPolicy, VerifyReport, consume_retraction,
     verify_gcode,
@@ -48,10 +49,31 @@ pub const VERIFY_FDM_TELEMETRY_V2_KIND: &str = "verify-fdm.telemetry.v2";
 const IPC_MAGIC: [u8; 4] = *b"HGPU";
 const IPC_VERSION: u8 = 1;
 const OP_FDM_BEAD: u8 = 4;
+const OP_FDM_NOZZLE_SCREEN: u8 = 5;
 const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_COMMAND_BUFFER_MS: u64 = 250;
 const MAX_VRAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SDF_VOXELS: usize = 4_000_000;
+
+const FDM_Z_SLAB_K_MAX: usize = 4;
+const NOZZLE_SAMPLE_FLAG_EXTRUDE: u32 = 1 << 0;
+const NOZZLE_SAMPLE_FLAG_TRAVEL: u32 = 1 << 1;
+
+const NOZZLE_RESULT_FLAG_SLAB_OVERFLOW: u32 = 1 << 0;
+const NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW: u32 = 1 << 1;
+const NOZZLE_RESULT_FLAG_TIP_COLLISION: u32 = 1 << 2;
+const NOZZLE_RESULT_FLAG_SHROUD_COLLISION: u32 = 1 << 3;
+const NOZZLE_RESULT_FLAG_GANTRY_COLLISION: u32 = 1 << 4;
+
+const NOZZLE_OFFSET_KIND_TIP: u32 = 0;
+const NOZZLE_OFFSET_KIND_SHROUD: u32 = 1;
+const NOZZLE_OFFSET_KIND_GANTRY: u32 = 2;
+
+const DEFAULT_NOZZLE_GRID_PITCH_MM: f64 = 0.45;
+const MAX_NOZZLE_GRID_DIM: f64 = 560.0;
+const DEFAULT_NOZZLE_SHROUD_MARGIN_MM: f64 = 0.25;
+const DEFAULT_NOZZLE_CPU_MAX_INTERVALS: usize = 500_000;
+const DEFAULT_NOZZLE_CANDIDATE_CAPACITY: u32 = 65_536;
 
 const GPU_STATUS_OK: u32 = 0;
 
@@ -72,6 +94,11 @@ const FORBIDDEN_CANONICAL_KEYS: &[&str] = &[
     "jobId",
     "key",
     "maxCommandBufferMs",
+    "nozzleCpuFallbackUsed",
+    "nozzleGpuCandidates",
+    "nozzleGpuMaxIntrusion10nm",
+    "nozzleSlabOverflow",
+    "nozzleSlabOverflowCells",
     "osVersion",
     "pins",
     "receiptSha256",
@@ -160,6 +187,245 @@ pub enum FdmGpuExecMode {
     CpuOnly = 3,
 }
 
+/// Unified 3D 2-tier conical nozzle/shroud + optional asymmetric `GantryEnvelopeUm`
+/// clearance geometry for GPU Split-Trust and CPU chronological collision screening.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrintheadEnvelope {
+    /// Flat nozzle tip radius below the cone (mm).
+    pub tip_radius_mm: f64,
+    /// Conical nozzle slope half-angle above horizontal in degrees (`(0, 89.5)`).
+    pub cone_angle_deg: f64,
+    /// Vertical clearance from nozzle tip to bottom of printhead shroud / fan duct (mm).
+    pub shroud_clearance_z_mm: f64,
+    /// Outer radial reach of the circular nozzle/shroud zone (mm).
+    pub shroud_radius_mm: f64,
+    /// Vertical clearance from nozzle tip to gantry/frame beyond `shroud_radius_mm` (mm).
+    pub gantry_clearance_z_mm: f64,
+    /// Optional fused asymmetric 4-sided printhead shroud + full-width X-gantry rail (`µm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gantry: Option<GantryEnvelopeUm>,
+}
+
+impl Default for PrintheadEnvelope {
+    fn default() -> Self {
+        Self::prusa_mk4()
+    }
+}
+
+impl PrintheadEnvelope {
+    /// Bambu Lab A1 mini 0.4 mm nozzle preset.
+    pub fn bambu_a1_mini() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.6,
+            shroud_radius_mm: 22.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    /// Bambu Lab P1S 0.4 mm nozzle preset.
+    pub fn bambu_p1s() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 25.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    /// Voron 2.4 (StealthBurner) 0.4 mm nozzle preset.
+    pub fn voron_24() -> Self {
+        Self {
+            tip_radius_mm: 0.6,
+            cone_angle_deg: 45.0,
+            shroud_clearance_z_mm: 3.5,
+            shroud_radius_mm: 26.0,
+            gantry_clearance_z_mm: 20.0,
+            gantry: None,
+        }
+    }
+
+    /// Prusa MK4 (Nextruder) 0.4 mm nozzle preset.
+    pub fn prusa_mk4() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 24.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    /// Elegoo Centauri Carbon 2 (COSMOS) 0.4 mm nozzle preset.
+    pub fn elegoo_cc2() -> Self {
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: 2.8,
+            shroud_radius_mm: 24.0,
+            gantry_clearance_z_mm: 18.0,
+            gantry: None,
+        }
+    }
+
+    /// Fuse this conical printhead envelope with an asymmetric 4-sided + X-bar `GantryEnvelopeUm`.
+    pub fn with_gantry(mut self, gantry: GantryEnvelopeUm) -> Self {
+        self.gantry = Some(gantry);
+        self
+    }
+
+    /// Construct a `PrintheadEnvelope` directly from a `nest::GantryEnvelopeUm`.
+    pub fn from_gantry_envelope(gantry: GantryEnvelopeUm) -> Self {
+        let max_xy_mm = (gantry
+            .extruder_left_um
+            .max(gantry.extruder_right_um)
+            .max(gantry.extruder_front_um)
+            .max(gantry.extruder_back_um)
+            .max(500) as f64)
+            * 1e-3;
+        Self {
+            tip_radius_mm: 0.5,
+            cone_angle_deg: 42.0,
+            shroud_clearance_z_mm: (gantry.nozzle_cone_clearance_z_um.max(0) as f64) * 1e-3,
+            shroud_radius_mm: max_xy_mm,
+            gantry_clearance_z_mm: (gantry.gantry_bar_z_clearance_um.max(0) as f64) * 1e-3,
+            gantry: Some(gantry),
+        }
+    }
+
+    /// Convert this unified printhead envelope into a conservative `GantryEnvelopeUm` (`1 µm` units).
+    pub fn to_gantry_envelope_um(&self) -> GantryEnvelopeUm {
+        let sr_um = (self.shroud_radius_mm.max(0.0) * 1000.0).ceil() as i64;
+        let sz_um = (self.shroud_clearance_z_mm.max(0.0) * 1000.0).floor() as i64;
+        let gz_um = (self.gantry_clearance_z_mm.max(0.0) * 1000.0).floor() as i64;
+        match self.gantry {
+            Some(g) => GantryEnvelopeUm {
+                extruder_left_um: g.extruder_left_um.max(sr_um),
+                extruder_right_um: g.extruder_right_um.max(sr_um),
+                extruder_front_um: g.extruder_front_um.max(sr_um),
+                extruder_back_um: g.extruder_back_um.max(sr_um),
+                nozzle_cone_clearance_z_um: g.nozzle_cone_clearance_z_um.min(sz_um),
+                gantry_bar_z_clearance_um: g.gantry_bar_z_clearance_um.min(gz_um),
+                gantry_bar_y_front_um: g.gantry_bar_y_front_um,
+                gantry_bar_y_back_um: g.gantry_bar_y_back_um,
+            },
+            None => GantryEnvelopeUm {
+                extruder_left_um: sr_um,
+                extruder_right_um: sr_um,
+                extruder_front_um: sr_um,
+                extruder_back_um: sr_um,
+                nozzle_cone_clearance_z_um: sz_um,
+                gantry_bar_z_clearance_um: gz_um,
+                gantry_bar_y_front_um: sr_um,
+                gantry_bar_y_back_um: sr_um,
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.tip_radius_mm.is_finite()
+            || !self.cone_angle_deg.is_finite()
+            || !self.shroud_clearance_z_mm.is_finite()
+            || !self.shroud_radius_mm.is_finite()
+            || !self.gantry_clearance_z_mm.is_finite()
+            || self.tip_radius_mm <= 0.0
+            || self.cone_angle_deg <= 0.0
+            || self.cone_angle_deg >= 89.5
+            || self.shroud_clearance_z_mm < 0.0
+            || self.shroud_radius_mm < self.tip_radius_mm
+            || self.gantry_clearance_z_mm < 0.0
+        {
+            return Err("invalid_printhead_envelope");
+        }
+        if let Some(g) = self.gantry {
+            g.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Deterministic `tan(cone_angle_deg)` evaluated strictly via `<=0.5 ULP` `cr_sin`/`cr_cos`.
+    #[inline]
+    pub fn cone_slope(&self) -> f64 {
+        let rad = self.cone_angle_deg * (PI / 180.0);
+        cr_sin(rad) / cr_cos(rad)
+    }
+
+    /// Axisymmetric 2-tier conical nozzle + shroud Z clearance (mm above nozzle tip) at radius `r`.
+    #[inline]
+    pub fn radial_clearance_z(&self, radius_mm: f64) -> f64 {
+        if radius_mm <= self.tip_radius_mm {
+            return 0.0;
+        }
+        let cone_z = (radius_mm - self.tip_radius_mm) * self.cone_slope();
+        if radius_mm <= self.shroud_radius_mm {
+            cone_z.min(self.shroud_clearance_z_mm)
+        } else {
+            self.gantry_clearance_z_mm
+        }
+    }
+
+    /// Tighter (conservative minimum) Z clearance (mm above nozzle tip) at horizontal offset
+    /// `(dx_mm, dy_mm) = (x_part - x_nozzle, y_part - y_nozzle)`, fusing the 2-tier conical
+    /// nozzle shroud with the asymmetric 4-sided shroud box and full-width X-gantry rail of
+    /// `GantryEnvelopeUm` when present.
+    #[inline]
+    pub fn clearance_z(&self, dx_mm: f64, dy_mm: f64) -> f64 {
+        let r = cr_hypot(dx_mm, dy_mm);
+        let mut clear = self.radial_clearance_z(r);
+        if let Some(g) = self.gantry {
+            let left = (g.extruder_left_um as f64) * 1e-3;
+            let right = (g.extruder_right_um as f64) * 1e-3;
+            let front = (g.extruder_front_um as f64) * 1e-3;
+            let back = (g.extruder_back_um as f64) * 1e-3;
+            if dx_mm >= -left && dx_mm <= right && dy_mm >= -front && dy_mm <= back {
+                clear = clear.min((g.nozzle_cone_clearance_z_um as f64) * 1e-3);
+            }
+            let bar_front = (g.gantry_bar_y_front_um as f64) * 1e-3;
+            let bar_back = (g.gantry_bar_y_back_um as f64) * 1e-3;
+            if dy_mm >= -bar_front && dy_mm <= bar_back {
+                clear = clear.min((g.gantry_bar_z_clearance_um as f64) * 1e-3);
+            }
+        }
+        clear
+    }
+
+    /// Maximum XY reach around the nozzle tip (mm) covered by the circular shroud and asymmetric box.
+    #[inline]
+    pub fn max_xy_reach_mm(&self) -> f64 {
+        let mut r = self.shroud_radius_mm;
+        if let Some(g) = self.gantry {
+            let g_max = (g
+                .extruder_left_um
+                .max(g.extruder_right_um)
+                .max(g.extruder_front_um)
+                .max(g.extruder_back_um)
+                .max(0) as f64)
+                * 1e-3;
+            r = r.max(g_max);
+        }
+        r
+    }
+
+    /// Effective `(bar_clearance_z_mm, y_front_mm, y_back_mm)` when a full-width X-gantry bar is fused.
+    #[inline]
+    fn gantry_bar_spec_mm(&self) -> Option<(f64, f64, f64)> {
+        self.gantry.map(|g| {
+            let bar_z = self
+                .gantry_clearance_z_mm
+                .min((g.gantry_bar_z_clearance_um.max(0) as f64) * 1e-3);
+            let y_front = (g.gantry_bar_y_front_um.max(0) as f64) * 1e-3;
+            let y_back = (g.gantry_bar_y_back_um.max(0) as f64) * 1e-3;
+            (bar_z, y_front, y_back)
+        })
+    }
+}
+
 /// Configuration for `verify-fdm.v2`.
 #[derive(Clone, Debug)]
 pub struct VerifyFdmV2Config {
@@ -169,6 +435,10 @@ pub struct VerifyFdmV2Config {
     pub max_cb_ms: u64,
     pub vram_budget_bytes: u64,
     pub backend: FdmGpuBackend,
+    pub printhead: PrintheadEnvelope,
+    pub nozzle_grid_pitch_xy_mm: f64,
+    pub nozzle_shroud_margin_mm: f64,
+    pub nozzle_cpu_max_intervals: usize,
 }
 
 impl Default for VerifyFdmV2Config {
@@ -180,6 +450,10 @@ impl Default for VerifyFdmV2Config {
             max_cb_ms: MAX_COMMAND_BUFFER_MS,
             vram_budget_bytes: 512 * 1024 * 1024,
             backend: FdmGpuBackend::InProcessCpuReference,
+            printhead: PrintheadEnvelope::bambu_a1_mini(),
+            nozzle_grid_pitch_xy_mm: DEFAULT_NOZZLE_GRID_PITCH_MM,
+            nozzle_shroud_margin_mm: DEFAULT_NOZZLE_SHROUD_MARGIN_MM,
+            nozzle_cpu_max_intervals: DEFAULT_NOZZLE_CPU_MAX_INTERVALS,
         }
     }
 }
@@ -194,6 +468,7 @@ pub enum FdmV2CheckId {
     MissingWalls,
     UnsupportedIslands,
     BoundingEnvelope,
+    NozzleClearance,
 }
 
 /// CPU-certified deterministic witness for any `verify-fdm.v2` defect.
@@ -274,6 +549,16 @@ pub struct VerifyFdmTelemetryV2 {
     pub gpu_max_intrusion_10nm: u32,
     pub extrusion_volume_error_ppm: f64,
     pub gpu_field_volume_error_ppm: f64,
+    #[serde(default)]
+    pub nozzle_gpu_candidates: u32,
+    #[serde(default)]
+    pub nozzle_gpu_max_intrusion_10nm: u32,
+    #[serde(default)]
+    pub nozzle_slab_overflow: bool,
+    #[serde(default)]
+    pub nozzle_slab_overflow_cells: u32,
+    #[serde(default)]
+    pub nozzle_cpu_fallback_used: bool,
     pub verification_content_sha256: String,
 }
 
@@ -298,12 +583,38 @@ enum AxisMode {
     Relative,
 }
 
+/// Chronological motion segment (both extruding beads and non-extruding travels)
+/// used by GPU Split-Trust & CPU chronological nozzle-cone clearance verification.
+#[derive(Clone, Debug)]
+struct NozzleMotionSegment {
+    motion_id: u32,
+    dep_seg_id: Option<u32>,
+    line: usize,
+    layer_idx: u32,
+    is_extrude: bool,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    width_mm: f64,
+    height_mm: f64,
+}
+
 /// Decode depositing segments `(x0, y0, z0) -> (x1, y1, z1, width, height, extrusion_vol)`
 /// directly from raw G-code (`G0`/`G1`/`G2`/`G3`) using `verify::consume_retraction`.
 pub fn extract_deposition_segments(
     gcode: &str,
     policy: &VerifyPolicy,
 ) -> Result<Vec<DepositionSegment>> {
+    extract_toolpath_motions(gcode, policy).map(|(segs, _)| segs)
+}
+
+fn extract_toolpath_motions(
+    gcode: &str,
+    policy: &VerifyPolicy,
+) -> Result<(Vec<DepositionSegment>, Vec<NozzleMotionSegment>)> {
     policy.validate()?;
     let filament_area = policy.filament_area_mm2();
     let mut xyz_mode = AxisMode::Absolute;
@@ -317,10 +628,13 @@ pub fn extract_deposition_segments(
     let mut e = 0.0f64;
     let mut debt = 0.0f64;
     let mut seg_id = 0u32;
+    let mut motion_id = 0u32;
     let mut layer_z_um_map: BTreeMap<i64, u32> = BTreeMap::new();
     let mut prev_layer_z_mm = 0.0f64;
     let mut last_layer_um: Option<i64> = None;
+    let mut last_dep_layer_idx = 0u32;
     let mut out = Vec::new();
+    let mut motions = Vec::new();
 
     for (idx, raw) in gcode.lines().enumerate() {
         let line_no = idx + 1;
@@ -428,6 +742,7 @@ pub fn extract_deposition_segments(
                 }
 
                 let xy_len = cr_hypot(tx - x, ty - y);
+                let dz_abs = (tz - z).abs();
                 if deposited_e > 1e-12 && (xy_len > 1e-9 || is_arc) {
                     let z_mid = 0.5 * (z + tz);
                     let z_um = (z_mid * 1000.0).round() as i64;
@@ -438,6 +753,7 @@ pub fn extract_deposition_segments(
                         layer_z_um_map.insert(z_um, next_idx);
                         next_idx
                     };
+                    last_dep_layer_idx = layer_idx;
                     let layer_h = match last_layer_um {
                         Some(prev_um) if z_um > prev_um => {
                             let dz = (z_um - prev_um) as f64 / 1000.0;
@@ -489,8 +805,9 @@ pub fn extract_deposition_segments(
                                     (cx + r * cr_cos(ang), cy + r * cr_sin(ang))
                                 };
                                 let nz = z + frac * (tz - z);
+                                let cur_seg = seg_id;
                                 out.push(DepositionSegment {
-                                    seg_id,
+                                    seg_id: cur_seg,
                                     line: line_no,
                                     layer_idx,
                                     x0: norm_zero(px),
@@ -503,7 +820,23 @@ pub fn extract_deposition_segments(
                                     height_mm: layer_h,
                                     extrusion_vol_mm3: sub_vol,
                                 });
+                                motions.push(NozzleMotionSegment {
+                                    motion_id,
+                                    dep_seg_id: Some(cur_seg),
+                                    line: line_no,
+                                    layer_idx,
+                                    is_extrude: true,
+                                    x0: norm_zero(px),
+                                    y0: norm_zero(py),
+                                    z0: norm_zero(pz),
+                                    x1: norm_zero(nx),
+                                    y1: norm_zero(ny),
+                                    z1: norm_zero(nz),
+                                    width_mm: width,
+                                    height_mm: layer_h,
+                                });
                                 seg_id = seg_id.saturating_add(1);
+                                motion_id = motion_id.saturating_add(1);
                                 px = nx;
                                 py = ny;
                                 pz = nz;
@@ -511,8 +844,9 @@ pub fn extract_deposition_segments(
                         }
                     } else {
                         let width = infer_bead_width_mm(total_vol, xy_len, layer_h, policy.nozzle_diameter_mm);
+                        let cur_seg = seg_id;
                         out.push(DepositionSegment {
-                            seg_id,
+                            seg_id: cur_seg,
                             line: line_no,
                             layer_idx,
                             x0: norm_zero(x),
@@ -525,7 +859,94 @@ pub fn extract_deposition_segments(
                             height_mm: layer_h,
                             extrusion_vol_mm3: total_vol,
                         });
+                        motions.push(NozzleMotionSegment {
+                            motion_id,
+                            dep_seg_id: Some(cur_seg),
+                            line: line_no,
+                            layer_idx,
+                            is_extrude: true,
+                            x0: norm_zero(x),
+                            y0: norm_zero(y),
+                            z0: norm_zero(z),
+                            x1: norm_zero(tx),
+                            y1: norm_zero(ty),
+                            z1: norm_zero(tz),
+                            width_mm: width,
+                            height_mm: layer_h,
+                        });
                         seg_id = seg_id.saturating_add(1);
+                        motion_id = motion_id.saturating_add(1);
+                    }
+                } else if xy_len > 1e-9 || dz_abs > 1e-9 {
+                    let z_mid = 0.5 * (z + tz);
+                    let z_um = (z_mid * 1000.0).round() as i64;
+                    let layer_idx = layer_z_um_map
+                        .get(&z_um)
+                        .copied()
+                        .unwrap_or(last_dep_layer_idx);
+                    if is_arc {
+                        let cx = x + i_off;
+                        let cy = y + j_off;
+                        let r = cr_hypot(i_off, j_off);
+                        if r > 1e-6 {
+                            let a0 = cr_atan2(y - cy, x - cx);
+                            let a1 = cr_atan2(ty - cy, tx - cx);
+                            let mut sweep = if ccw { a1 - a0 } else { a0 - a1 };
+                            if sweep <= 1e-9 {
+                                sweep += TAU;
+                            }
+                            let steps = ((sweep / (PI / 16.0)).ceil() as usize).clamp(4, 128);
+                            let dir = if ccw { 1.0 } else { -1.0 };
+                            let mut px = x;
+                            let mut py = y;
+                            let mut pz = z;
+                            for k in 1..=steps {
+                                let frac = (k as f64) / (steps as f64);
+                                let (nx, ny) = if k == steps {
+                                    (tx, ty)
+                                } else {
+                                    let ang = a0 + dir * sweep * frac;
+                                    (cx + r * cr_cos(ang), cy + r * cr_sin(ang))
+                                };
+                                let nz = z + frac * (tz - z);
+                                motions.push(NozzleMotionSegment {
+                                    motion_id,
+                                    dep_seg_id: None,
+                                    line: line_no,
+                                    layer_idx,
+                                    is_extrude: false,
+                                    x0: norm_zero(px),
+                                    y0: norm_zero(py),
+                                    z0: norm_zero(pz),
+                                    x1: norm_zero(nx),
+                                    y1: norm_zero(ny),
+                                    z1: norm_zero(nz),
+                                    width_mm: 0.0,
+                                    height_mm: policy.nominal_layer_height_mm,
+                                });
+                                motion_id = motion_id.saturating_add(1);
+                                px = nx;
+                                py = ny;
+                                pz = nz;
+                            }
+                        }
+                    } else {
+                        motions.push(NozzleMotionSegment {
+                            motion_id,
+                            dep_seg_id: None,
+                            line: line_no,
+                            layer_idx,
+                            is_extrude: false,
+                            x0: norm_zero(x),
+                            y0: norm_zero(y),
+                            z0: norm_zero(z),
+                            x1: norm_zero(tx),
+                            y1: norm_zero(ty),
+                            z1: norm_zero(tz),
+                            width_mm: 0.0,
+                            height_mm: policy.nominal_layer_height_mm,
+                        });
+                        motion_id = motion_id.saturating_add(1);
                     }
                 }
 
@@ -537,7 +958,7 @@ pub fn extract_deposition_segments(
         }
     }
 
-    Ok(out)
+    Ok((out, motions))
 }
 
 fn infer_bead_width_mm(vol_mm3: f64, len_mm: f64, height_mm: f64, nozzle_mm: f64) -> f64 {
@@ -1526,11 +1947,1288 @@ fn check_bounding_envelope(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Split-Trust GPU Nozzle-Cone Screening & Chronological CPU `DepositInterval`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct NozzleGridSpec {
+    origin_x: f32,
+    origin_y: f32,
+    origin_z: f32,
+    pitch_xy_mm: f32,
+    nx: u32,
+    ny: u32,
+    has_gantry_bar: u32,
+    gantry_bar_z_clearance_mm: f32,
+    gantry_bar_dy_min: i32,
+    gantry_bar_dy_max: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WireSlabBead {
+    seg_id: u32,
+    step_id: u32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+    width_mm: f32,
+    height_mm: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WireNozzleSample {
+    seg_id: u32,
+    step_id: u32,
+    cutoff_step: u32,
+    flags: u32,
+    x_mm: f32,
+    y_mm: f32,
+    z_mm: f32,
+    tip_tol_z_mm: f32,
+    max_prior_z_mm: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WireNozzleOffset {
+    dx: i32,
+    dy: i32,
+    clear_z_mm: f32,
+    kind: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WireNozzleCandidate {
+    seg_id: u32,
+    sample_idx: u32,
+    intrusion_10nm: u32,
+    kind_flags: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RawNozzleScreenReply {
+    worst_collision_packed: u64,
+    slab_overflow_cells: u32,
+    collision_samples: u32,
+    max_intrusion_10nm: u32,
+    flags: u32,
+    candidates: Vec<WireNozzleCandidate>,
+}
+
+/// Multi-interval Z-occupancy entry for exact chronological CPU verification
+/// (preserves air cavities under arches and bridges without heightfield false positives).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DepositInterval {
+    z_lo: f64,
+    z_hi: f64,
+    step_id: u32,
+}
+
+#[derive(Clone, Debug)]
+struct MotionChunkPlan {
+    motion_idx: usize,
+    is_extrude: bool,
+    chunk_end_step: u32,
+    bead: Option<WireSlabBead>,
+    sample_range: (usize, usize),
+}
+
+struct NozzleScreenPlan {
+    grid: NozzleGridSpec,
+    offsets: Vec<WireNozzleOffset>,
+    beads: Vec<WireSlabBead>,
+    samples: Vec<WireNozzleSample>,
+    chunks: Vec<MotionChunkPlan>,
+    has_z_decrease: bool,
+}
+
+fn build_nozzle_grid(
+    motions: &[NozzleMotionSegment],
+    printhead: &PrintheadEnvelope,
+    requested_pitch_mm: f64,
+    margin_z_mm: f64,
+) -> Result<NozzleGridSpec> {
+    if !requested_pitch_mm.is_finite() || requested_pitch_mm <= 0.0 {
+        return Err("bad_nozzle_grid_pitch");
+    }
+    let pad = printhead.max_xy_reach_mm() + 4.0;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for m in motions {
+        min_x = min_x.min(m.x0.min(m.x1) - pad);
+        max_x = max_x.max(m.x0.max(m.x1) + pad);
+        min_y = min_y.min(m.y0.min(m.y1) - pad);
+        max_y = max_y.max(m.y0.max(m.y1) + pad);
+    }
+    if !min_x.is_finite() {
+        return Ok(NozzleGridSpec {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            origin_z: 0.0,
+            pitch_xy_mm: requested_pitch_mm as f32,
+            nx: 0,
+            ny: 0,
+            has_gantry_bar: 0,
+            gantry_bar_z_clearance_mm: 0.0,
+            gantry_bar_dy_min: 0,
+            gantry_bar_dy_max: 0,
+        });
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let mut cell = requested_pitch_mm;
+    if span_x.max(span_y) / cell > MAX_NOZZLE_GRID_DIM {
+        cell = span_x.max(span_y) / MAX_NOZZLE_GRID_DIM;
+    }
+    let nx = ((span_x / cell).ceil() as u32).saturating_add(2);
+    let ny = ((span_y / cell).ceil() as u32).saturating_add(2);
+
+    let (has_bar, bar_z_mm, bar_dy_min, bar_dy_max) = match printhead.gantry_bar_spec_mm() {
+        Some((bz, yf, yb)) => (
+            1u32,
+            (bz + margin_z_mm) as f32,
+            -((yf / cell).ceil() as i32),
+            (yb / cell).ceil() as i32,
+        ),
+        None => (0u32, 0.0f32, 0, 0),
+    };
+
+    Ok(NozzleGridSpec {
+        origin_x: min_x as f32,
+        origin_y: min_y as f32,
+        origin_z: 0.0,
+        pitch_xy_mm: cell as f32,
+        nx,
+        ny,
+        has_gantry_bar: has_bar,
+        gantry_bar_z_clearance_mm: bar_z_mm,
+        gantry_bar_dy_min: bar_dy_min,
+        gantry_bar_dy_max: bar_dy_max,
+    })
+}
+
+fn build_nozzle_kernel_offsets(
+    printhead: &PrintheadEnvelope,
+    cell_mm: f64,
+    margin_z_mm: f64,
+) -> Vec<WireNozzleOffset> {
+    let cell = cell_mm.max(1e-3);
+    let mut out = Vec::new();
+
+    // 1. Tip disk offsets (stride 1, r <= tip_radius_mm).
+    let tip_r_cells = (printhead.tip_radius_mm / cell).ceil().max(1.0) as i32;
+    for dy in -tip_r_cells..=tip_r_cells {
+        for dx in -tip_r_cells..=tip_r_cells {
+            let r = cr_hypot((dx as f64) * cell, (dy as f64) * cell);
+            if r <= printhead.tip_radius_mm + 1e-9 {
+                out.push(WireNozzleOffset {
+                    dx,
+                    dy,
+                    clear_z_mm: 0.0,
+                    kind: NOZZLE_OFFSET_KIND_TIP,
+                });
+            }
+        }
+    }
+
+    // 2. Tier 1 dense conical nozzle + near shroud (stride 1).
+    let tan_cone = printhead.cone_slope().max(1e-3);
+    let cone_outer_r = printhead.tip_radius_mm + printhead.shroud_clearance_z_mm / tan_cone;
+    let near_r = printhead
+        .shroud_radius_mm
+        .min((cone_outer_r + 1.5).max(6.0));
+    let near_cells = (near_r / cell).ceil().max(1.0) as i32;
+    for dy in -near_cells..=near_cells {
+        for dx in -near_cells..=near_cells {
+            let dx_mm = (dx as f64) * cell;
+            let dy_mm = (dy as f64) * cell;
+            let r = cr_hypot(dx_mm, dy_mm);
+            if r > printhead.tip_radius_mm + 1e-9 && r <= near_r + 1e-9 {
+                out.push(WireNozzleOffset {
+                    dx,
+                    dy,
+                    clear_z_mm: (printhead.clearance_z(dx_mm, dy_mm) + margin_z_mm) as f32,
+                    kind: NOZZLE_OFFSET_KIND_SHROUD,
+                });
+            }
+        }
+    }
+
+    // 3. Tier 2 coarse outer shroud + asymmetric 4-sided gantry box.
+    let (left_mm, right_mm, front_mm, back_mm, has_gantry) = match printhead.gantry {
+        Some(g) => (
+            (g.extruder_left_um.max(0) as f64) * 1e-3,
+            (g.extruder_right_um.max(0) as f64) * 1e-3,
+            (g.extruder_front_um.max(0) as f64) * 1e-3,
+            (g.extruder_back_um.max(0) as f64) * 1e-3,
+            true,
+        ),
+        None => (0.0, 0.0, 0.0, 0.0, false),
+    };
+    let x_min_mm = -printhead.shroud_radius_mm.max(left_mm);
+    let x_max_mm = printhead.shroud_radius_mm.max(right_mm);
+    let y_min_mm = -printhead.shroud_radius_mm.max(front_mm);
+    let y_max_mm = printhead.shroud_radius_mm.max(back_mm);
+    let stride_far = (1.0 / cell).round().max(2.0) as i32;
+
+    let dy_start = (y_min_mm / cell).floor() as i32;
+    let dy_end = (y_max_mm / cell).ceil() as i32;
+    let dx_start = (x_min_mm / cell).floor() as i32;
+    let dx_end = (x_max_mm / cell).ceil() as i32;
+
+    let mut dy = dy_start;
+    while dy <= dy_end {
+        let mut dx = dx_start;
+        while dx <= dx_end {
+            let dx_mm = (dx as f64) * cell;
+            let dy_mm = (dy as f64) * cell;
+            let r = cr_hypot(dx_mm, dy_mm);
+            if r > near_r + 1e-9 {
+                let in_shroud = r <= printhead.shroud_radius_mm + 1e-9;
+                let in_gantry = has_gantry
+                    && dx_mm >= -left_mm - 1e-9
+                    && dx_mm <= right_mm + 1e-9
+                    && dy_mm >= -front_mm - 1e-9
+                    && dy_mm <= back_mm + 1e-9;
+                if in_shroud || in_gantry {
+                    let kind = if in_shroud {
+                        NOZZLE_OFFSET_KIND_SHROUD
+                    } else {
+                        NOZZLE_OFFSET_KIND_GANTRY
+                    };
+                    out.push(WireNozzleOffset {
+                        dx,
+                        dy,
+                        clear_z_mm: (printhead.clearance_z(dx_mm, dy_mm) + margin_z_mm) as f32,
+                        kind,
+                    });
+                }
+            }
+            dx += stride_far;
+        }
+        dy += stride_far;
+    }
+
+    out
+}
+
+fn build_nozzle_screen_plan(
+    motions: &[NozzleMotionSegment],
+    policy: &VerifyPolicy,
+    config: &VerifyFdmV2Config,
+) -> Result<NozzleScreenPlan> {
+    let grid = build_nozzle_grid(
+        motions,
+        &config.printhead,
+        config.nozzle_grid_pitch_xy_mm,
+        config.nozzle_shroud_margin_mm,
+    )?;
+    let cell = f64::from(grid.pitch_xy_mm);
+    let offsets = build_nozzle_kernel_offsets(
+        &config.printhead,
+        cell,
+        config.nozzle_shroud_margin_mm,
+    );
+    let recent_steps = ((2.0 / cell).ceil() as u32).max(4);
+    let chunk_samples = ((1.6 / cell).round() as usize).max(4);
+
+    let mut beads = Vec::new();
+    let mut samples = Vec::new();
+    let mut chunks = Vec::new();
+    let mut global_step = 1u32;
+    let mut max_deposited_z = 0.0f64;
+    let mut has_z_decrease = false;
+
+    for (motion_idx, m) in motions.iter().enumerate() {
+        let xy_len = cr_hypot(m.x1 - m.x0, m.y1 - m.y0);
+        let dz = (m.z1 - m.z0).abs();
+        let len_3d = cr_hypot(xy_len, dz);
+        let n_steps = (len_3d / cell).ceil().clamp(1.0, 2048.0) as usize;
+
+        if max_deposited_z > 0.0 && m.z0.min(m.z1) < max_deposited_z - 1e-6 {
+            has_z_decrease = true;
+        }
+
+        if m.is_extrude {
+            let mut k_start = 0usize;
+            while k_start < n_steps {
+                let k_end = (k_start + chunk_samples).min(n_steps);
+                let samp_start = samples.len();
+                let chunk_start_step = global_step;
+
+                let frac_a = (k_start as f64) / (n_steps as f64);
+                let frac_b = (k_end as f64) / (n_steps as f64);
+                let ax = m.x0 + frac_a * (m.x1 - m.x0);
+                let ay = m.y0 + frac_a * (m.y1 - m.y0);
+                let az = m.z0 + frac_a * (m.z1 - m.z0);
+                let bx = m.x0 + frac_b * (m.x1 - m.x0);
+                let by = m.y0 + frac_b * (m.y1 - m.y0);
+                let bz = m.z0 + frac_b * (m.z1 - m.z0);
+
+                let prior_z_cap = max_deposited_z.max(az.max(bz)) as f32;
+                for k in (k_start + 1)..=k_end {
+                    let frac = (k as f64) / (n_steps as f64);
+                    let px = m.x0 + frac * (m.x1 - m.x0);
+                    let py = m.y0 + frac * (m.y1 - m.y0);
+                    let pz = m.z0 + frac * (m.z1 - m.z0);
+                    let step_id = global_step;
+                    let cutoff_step = step_id.saturating_sub(recent_steps);
+                    samples.push(WireNozzleSample {
+                        seg_id: m.motion_id,
+                        step_id,
+                        cutoff_step,
+                        flags: NOZZLE_SAMPLE_FLAG_EXTRUDE,
+                        x_mm: px as f32,
+                        y_mm: py as f32,
+                        z_mm: pz as f32,
+                        tip_tol_z_mm: (pz + 0.5 * m.height_mm) as f32,
+                        max_prior_z_mm: prior_z_cap,
+                    });
+                    global_step = global_step.saturating_add(1);
+                }
+
+                let chunk_end_step = global_step.saturating_sub(1);
+                let bead = WireSlabBead {
+                    seg_id: m.motion_id,
+                    step_id: chunk_start_step,
+                    ax: ax as f32,
+                    ay: ay as f32,
+                    az: az as f32,
+                    bx: bx as f32,
+                    by: by as f32,
+                    bz: bz as f32,
+                    width_mm: m.width_mm as f32,
+                    height_mm: m.height_mm as f32,
+                };
+                beads.push(bead);
+                chunks.push(MotionChunkPlan {
+                    motion_idx,
+                    is_extrude: true,
+                    chunk_end_step,
+                    bead: Some(bead),
+                    sample_range: (samp_start, samples.len()),
+                });
+                k_start = k_end;
+            }
+            max_deposited_z = max_deposited_z.max(m.z0.max(m.z1));
+        } else if max_deposited_z > 0.0 {
+            let samp_start = samples.len();
+            for k in 1..=n_steps {
+                let frac = (k as f64) / (n_steps as f64);
+                let px = m.x0 + frac * (m.x1 - m.x0);
+                let py = m.y0 + frac * (m.y1 - m.y0);
+                let pz = m.z0 + frac * (m.z1 - m.z0);
+                let step_id = global_step;
+                samples.push(WireNozzleSample {
+                    seg_id: m.motion_id,
+                    step_id,
+                    cutoff_step: step_id,
+                    flags: NOZZLE_SAMPLE_FLAG_TRAVEL,
+                    x_mm: px as f32,
+                    y_mm: py as f32,
+                    z_mm: pz as f32,
+                    tip_tol_z_mm: (pz + 0.5 * policy.nominal_layer_height_mm) as f32,
+                    max_prior_z_mm: max_deposited_z as f32,
+                });
+                global_step = global_step.saturating_add(1);
+            }
+            let chunk_end_step = global_step.saturating_sub(1);
+            chunks.push(MotionChunkPlan {
+                motion_idx,
+                is_extrude: false,
+                chunk_end_step,
+                bead: None,
+                sample_range: (samp_start, samples.len()),
+            });
+        }
+    }
+
+    Ok(NozzleScreenPlan {
+        grid,
+        offsets,
+        beads,
+        samples,
+        chunks,
+        has_z_decrease,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct LocalZSlab {
+    z_lo_mm: f32,
+    z_hi_mm: f32,
+    min_step_id: u32,
+    max_step_id: u32,
+}
+
+#[inline]
+fn encode_nozzle_z_hi_10nm_f32(z_mm: f32, origin_z: f32) -> u32 {
+    let delta = (z_mm - origin_z) * 100_000.0f32;
+    if !delta.is_finite() || delta <= 0.0f32 {
+        0
+    } else if delta >= 4_294_967_040.0f32 {
+        u32::MAX
+    } else {
+        delta.ceil() as u32
+    }
+}
+
+/// Pure-Rust in-process reference matching `fdm_slab_accumulate` + `fdm_nozzle_cone_screen` 1:1.
+fn run_in_process_cpu_nozzle_screen(
+    plan: &NozzleScreenPlan,
+    candidate_capacity: u32,
+) -> RawNozzleScreenReply {
+    let g = &plan.grid;
+    if g.nx == 0 || g.ny == 0 || plan.beads.is_empty() || plan.samples.is_empty() {
+        return RawNozzleScreenReply::default();
+    }
+    let total_cells = (g.nx as usize) * (g.ny as usize);
+    let mut z_slabs = vec![LocalZSlab::default(); total_cells * FDM_Z_SLAB_K_MAX];
+    let mut slab_counts = vec![0u32; total_cells];
+    let mut row_max_z_10nm = vec![0u32; g.ny as usize];
+    let mut slab_overflow_cells = 0u32;
+    let mut global_max_z_10nm = 0u32;
+
+    for b in &plan.beads {
+        let stamp_r = 0.5f32 * b.width_mm.max(0.0f32) + 0.25f32 * g.pitch_xy_mm;
+        let min_x = b.ax.min(b.bx) - stamp_r;
+        let max_x = b.ax.max(b.bx) + stamp_r;
+        let min_y = b.ay.min(b.by) - stamp_r;
+        let max_y = b.ay.max(b.by) + stamp_r;
+
+        let min_gx = (((min_x - g.origin_x) / g.pitch_xy_mm).floor() as i64 - 1)
+            .clamp(0, g.nx.saturating_sub(1) as i64) as u32;
+        let max_gx = (((max_x - g.origin_x) / g.pitch_xy_mm).ceil() as i64 + 1)
+            .clamp(0, g.nx.saturating_sub(1) as i64) as u32;
+        let min_gy = (((min_y - g.origin_y) / g.pitch_xy_mm).floor() as i64 - 1)
+            .clamp(0, g.ny.saturating_sub(1) as i64) as u32;
+        let max_gy = (((max_y - g.origin_y) / g.pitch_xy_mm).ceil() as i64 + 1)
+            .clamp(0, g.ny.saturating_sub(1) as i64) as u32;
+
+        let vx = b.bx - b.ax;
+        let vy = b.by - b.ay;
+        let vv = vx * vx + vy * vy;
+
+        for gy in min_gy..=max_gy {
+            let yc = g.origin_y + (gy as f32 + 0.5f32) * g.pitch_xy_mm;
+            if yc < min_y || yc > max_y {
+                continue;
+            }
+            for gx in min_gx..=max_gx {
+                let xc = g.origin_x + (gx as f32 + 0.5f32) * g.pitch_xy_mm;
+                if xc < min_x || xc > max_x {
+                    continue;
+                }
+                let (d_xy, z_at) = if vv > 1e-12f32 {
+                    let u = (((xc - b.ax) * vx + (yc - b.ay) * vy) / vv).clamp(0.0f32, 1.0f32);
+                    let dx = xc - (b.ax + u * vx);
+                    let dy = yc - (b.ay + u * vy);
+                    ((dx * dx + dy * dy).sqrt(), b.az + u * (b.bz - b.az))
+                } else {
+                    let dx = xc - b.ax;
+                    let dy = yc - b.ay;
+                    ((dx * dx + dy * dy).sqrt(), b.az.max(b.bz))
+                };
+                if d_xy > stamp_r {
+                    continue;
+                }
+
+                let mut lo = (z_at - b.height_mm.max(0.0f32)).max(0.0f32);
+                let mut hi = lo.max(z_at);
+                let mut min_st = b.step_id;
+                let mut max_st = b.step_id;
+
+                let z_q = encode_nozzle_z_hi_10nm_f32(hi, g.origin_z);
+                if z_q > row_max_z_10nm[gy as usize] {
+                    row_max_z_10nm[gy as usize] = z_q;
+                }
+                if z_q > global_max_z_10nm {
+                    global_max_z_10nm = z_q;
+                }
+
+                let gid = (gy as usize) * (g.nx as usize) + (gx as usize);
+                let raw_cnt = slab_counts[gid];
+                let count = (raw_cnt & 0x7FFF_FFFF) as usize;
+                let mut overflowed = (raw_cnt & 0x8000_0000) != 0;
+                let slab_base = gid * FDM_Z_SLAB_K_MAX;
+
+                let mut kept_slabs = [LocalZSlab::default(); FDM_Z_SLAB_K_MAX];
+                let mut kept = 0usize;
+                for k in 0..count {
+                    let s = z_slabs[slab_base + k];
+                    if s.z_lo_mm <= hi + 1e-5f32 && lo <= s.z_hi_mm + 1e-5f32 {
+                        lo = lo.min(s.z_lo_mm);
+                        hi = hi.max(s.z_hi_mm);
+                        min_st = min_st.min(s.min_step_id);
+                        max_st = max_st.max(s.max_step_id);
+                    } else {
+                        kept_slabs[kept] = s;
+                        kept += 1;
+                    }
+                }
+
+                let new_count = if kept < FDM_Z_SLAB_K_MAX {
+                    let mut pos = 0usize;
+                    while pos < kept && kept_slabs[pos].z_lo_mm < lo {
+                        z_slabs[slab_base + pos] = kept_slabs[pos];
+                        pos += 1;
+                    }
+                    z_slabs[slab_base + pos] = LocalZSlab {
+                        z_lo_mm: lo,
+                        z_hi_mm: hi,
+                        min_step_id: min_st,
+                        max_step_id: max_st,
+                    };
+                    for k in pos..kept {
+                        z_slabs[slab_base + k + 1] = kept_slabs[k];
+                    }
+                    kept + 1
+                } else {
+                    if !overflowed {
+                        overflowed = true;
+                        slab_overflow_cells = slab_overflow_cells.saturating_add(1);
+                    }
+                    let last = FDM_Z_SLAB_K_MAX - 1;
+                    kept_slabs[last].z_lo_mm = kept_slabs[last].z_lo_mm.min(lo);
+                    kept_slabs[last].z_hi_mm = kept_slabs[last].z_hi_mm.max(hi);
+                    kept_slabs[last].min_step_id = kept_slabs[last].min_step_id.min(min_st);
+                    kept_slabs[last].max_step_id = kept_slabs[last].max_step_id.max(max_st);
+                    for k in 0..FDM_Z_SLAB_K_MAX {
+                        z_slabs[slab_base + k] = kept_slabs[k];
+                    }
+                    FDM_Z_SLAB_K_MAX
+                };
+                slab_counts[gid] = (new_count as u32) | if overflowed { 0x8000_0000 } else { 0 };
+            }
+        }
+    }
+
+    let nx_i = g.nx as i32;
+    let ny_i = g.ny as i32;
+    let gmax_z = g.origin_z + (global_max_z_10nm as f32) * 1e-5f32;
+    let mut collision_samples = 0u32;
+    let mut tip_hits = 0u32;
+    let mut shroud_hits = 0u32;
+    let mut gantry_hits = 0u32;
+    let mut worst_packed = 0u64;
+    let mut ring_overflow = false;
+    let mut candidates = Vec::new();
+
+    for (sid, s) in plan.samples.iter().enumerate() {
+        let cx = ((s.x_mm - g.origin_x) / g.pitch_xy_mm).floor() as i32;
+        let cy = ((s.y_mm - g.origin_y) / g.pitch_xy_mm).floor() as i32;
+        let is_extrude = (s.flags & NOZZLE_SAMPLE_FLAG_EXTRUDE) != 0;
+        let tip_eps = if is_extrude { 0.02f32 } else { 0.0f32 };
+
+        let mut best_pen = 0.0f32;
+        let mut kind_flags = 0u32;
+
+        for off in &plan.offsets {
+            let xx = cx + off.dx;
+            let yy = cy + off.dy;
+            if xx < 0 || xx >= nx_i || yy < 0 || yy >= ny_i {
+                continue;
+            }
+            let cell_idx = (yy as usize) * (g.nx as usize) + (xx as usize);
+            let cnt = (slab_counts[cell_idx] & 0x7FFF_FFFF) as usize;
+            if cnt == 0 {
+                continue;
+            }
+            let slab_base = cell_idx * FDM_Z_SLAB_K_MAX;
+            if off.kind == NOZZLE_OFFSET_KIND_TIP {
+                for k in 0..cnt {
+                    let iv = z_slabs[slab_base + k];
+                    if iv.min_step_id < s.cutoff_step {
+                        let z_eff = if s.max_prior_z_mm > 0.0f32 {
+                            iv.z_hi_mm.min(s.max_prior_z_mm)
+                        } else {
+                            iv.z_hi_mm
+                        };
+                        if iv.z_lo_mm <= s.tip_tol_z_mm && z_eff > s.tip_tol_z_mm + tip_eps {
+                            let pen = z_eff - s.tip_tol_z_mm;
+                            kind_flags |= NOZZLE_RESULT_FLAG_TIP_COLLISION;
+                            if pen > best_pen {
+                                best_pen = pen;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for k in 0..cnt {
+                    let iv = z_slabs[slab_base + k];
+                    if iv.min_step_id < s.step_id {
+                        let z_eff = if s.max_prior_z_mm > 0.0f32 {
+                            iv.z_hi_mm.min(s.max_prior_z_mm)
+                        } else {
+                            iv.z_hi_mm
+                        };
+                        if iv.z_lo_mm <= z_eff {
+                            let pen = z_eff - (s.z_mm + off.clear_z_mm);
+                            if pen > 0.0f32 {
+                                if off.kind == NOZZLE_OFFSET_KIND_SHROUD {
+                                    kind_flags |= NOZZLE_RESULT_FLAG_SHROUD_COLLISION;
+                                } else {
+                                    kind_flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+                                }
+                                if pen > best_pen {
+                                    best_pen = pen;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if g.has_gantry_bar != 0 {
+            let gmax_eff = if s.max_prior_z_mm > 0.0f32 {
+                gmax_z.min(s.max_prior_z_mm)
+            } else {
+                gmax_z
+            };
+            if gmax_eff > s.z_mm + g.gantry_bar_z_clearance_mm {
+                for dy in g.gantry_bar_dy_min..=g.gantry_bar_dy_max {
+                    let yy = cy + dy;
+                    if yy < 0 || yy >= ny_i {
+                        continue;
+                    }
+                    let rmax_q = row_max_z_10nm[yy as usize];
+                    if rmax_q == 0 {
+                        continue;
+                    }
+                    let mut rmax_z = g.origin_z + (rmax_q as f32) * 1e-5f32;
+                    if s.max_prior_z_mm > 0.0f32 {
+                        rmax_z = rmax_z.min(s.max_prior_z_mm);
+                    }
+                    let pen = rmax_z - (s.z_mm + g.gantry_bar_z_clearance_mm);
+                    if pen > 0.0f32 {
+                        kind_flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+                        if pen > best_pen {
+                            best_pen = pen;
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_pen > 0.0f32 {
+            let mut pen_10nm = (best_pen * 100_000.0f32).ceil().max(0.0f32) as u32;
+            if pen_10nm == 0 {
+                pen_10nm = 1;
+            }
+            collision_samples = collision_samples.saturating_add(1);
+            if (kind_flags & NOZZLE_RESULT_FLAG_TIP_COLLISION) != 0 {
+                tip_hits = tip_hits.saturating_add(1);
+            }
+            if (kind_flags & NOZZLE_RESULT_FLAG_SHROUD_COLLISION) != 0 {
+                shroud_hits = shroud_hits.saturating_add(1);
+            }
+            if (kind_flags & NOZZLE_RESULT_FLAG_GANTRY_COLLISION) != 0 {
+                gantry_hits = gantry_hits.saturating_add(1);
+            }
+            let packed = ((pen_10nm as u64) << 32) | (s.seg_id as u64);
+            if packed > worst_packed {
+                worst_packed = packed;
+            }
+            if (candidates.len() as u32) < candidate_capacity {
+                candidates.push(WireNozzleCandidate {
+                    seg_id: s.seg_id,
+                    sample_idx: sid as u32,
+                    intrusion_10nm: pen_10nm,
+                    kind_flags,
+                });
+            } else {
+                ring_overflow = true;
+            }
+        }
+    }
+
+    candidates.sort_by_key(|c| (c.sample_idx, c.seg_id, c.intrusion_10nm, c.kind_flags));
+
+    let mut flags = 0u32;
+    if slab_overflow_cells > 0 {
+        flags |= NOZZLE_RESULT_FLAG_SLAB_OVERFLOW;
+    }
+    if ring_overflow {
+        flags |= NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW;
+    }
+    if tip_hits > 0 {
+        flags |= NOZZLE_RESULT_FLAG_TIP_COLLISION;
+    }
+    if shroud_hits > 0 {
+        flags |= NOZZLE_RESULT_FLAG_SHROUD_COLLISION;
+    }
+    if gantry_hits > 0 {
+        flags |= NOZZLE_RESULT_FLAG_GANTRY_COLLISION;
+    }
+
+    RawNozzleScreenReply {
+        worst_collision_packed: worst_packed,
+        slab_overflow_cells,
+        collision_samples,
+        max_intrusion_10nm: (worst_packed >> 32) as u32,
+        flags,
+        candidates,
+    }
+}
+
+/// Dispatch additive `OP_FDM_NOZZLE_SCREEN = 5` over length-framed stdio IPC (`HGPU` v1).
+fn dispatch_subprocess_nozzle_screen(
+    target: SubprocessTarget<'_>,
+    plan: &NozzleScreenPlan,
+    config: &VerifyFdmV2Config,
+    candidate_capacity: u32,
+) -> Result<RawNozzleScreenReply> {
+    let g = &plan.grid;
+    if g.nx == 0 || g.ny == 0 || plan.beads.is_empty() || plan.samples.is_empty() {
+        return Ok(RawNozzleScreenReply::default());
+    }
+    let SubprocessTarget {
+        binary_path,
+        mode,
+        cache_dir,
+        timeout_secs,
+    } = target;
+
+    let mut payload = Vec::with_capacity(
+        160 + plan.beads.len() * 48 + plan.samples.len() * 36 + plan.offsets.len() * 16,
+    );
+    payload.push(mode as u8);
+    payload.extend_from_slice(&[0u8; 24]); // FaultInjection::None
+    payload.extend_from_slice(&config.max_cb_ms.clamp(1, MAX_COMMAND_BUFFER_MS).to_le_bytes());
+    payload.extend_from_slice(
+        &config
+            .vram_budget_bytes
+            .min(MAX_VRAM_BUDGET_BYTES)
+            .to_le_bytes(),
+    );
+
+    for f in [g.origin_x, g.origin_y, g.origin_z, g.pitch_xy_mm] {
+        payload.extend_from_slice(&f.to_le_bytes());
+    }
+    for u in [
+        g.nx,
+        g.ny,
+        plan.beads.len() as u32,
+        plan.samples.len() as u32,
+        plan.offsets.len() as u32,
+        candidate_capacity,
+        g.has_gantry_bar,
+        0u32,
+    ] {
+        payload.extend_from_slice(&u.to_le_bytes());
+    }
+    payload.extend_from_slice(&g.gantry_bar_z_clearance_mm.to_le_bytes());
+    payload.extend_from_slice(&g.gantry_bar_dy_min.to_le_bytes());
+    payload.extend_from_slice(&g.gantry_bar_dy_max.to_le_bytes());
+    payload.extend_from_slice(&0.0f32.to_le_bytes());
+
+    payload.extend_from_slice(&(plan.beads.len() as u32).to_le_bytes());
+    for b in &plan.beads {
+        payload.extend_from_slice(&b.seg_id.to_le_bytes());
+        payload.extend_from_slice(&b.step_id.to_le_bytes());
+        for f in [
+            b.ax,
+            b.ay,
+            b.az,
+            b.bx,
+            b.by,
+            b.bz,
+            b.width_mm,
+            b.height_mm,
+            0.0f32,
+            0.0f32,
+        ] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    payload.extend_from_slice(&(plan.samples.len() as u32).to_le_bytes());
+    for s in &plan.samples {
+        payload.extend_from_slice(&s.seg_id.to_le_bytes());
+        payload.extend_from_slice(&s.step_id.to_le_bytes());
+        payload.extend_from_slice(&s.cutoff_step.to_le_bytes());
+        payload.extend_from_slice(&s.flags.to_le_bytes());
+        for f in [s.x_mm, s.y_mm, s.z_mm, s.tip_tol_z_mm, s.max_prior_z_mm] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    payload.extend_from_slice(&(plan.offsets.len() as u32).to_le_bytes());
+    for o in &plan.offsets {
+        payload.extend_from_slice(&o.dx.to_le_bytes());
+        payload.extend_from_slice(&o.dy.to_le_bytes());
+        payload.extend_from_slice(&o.clear_z_mm.to_le_bytes());
+        payload.extend_from_slice(&o.kind.to_le_bytes());
+    }
+
+    if payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err("ipc_frame_too_large");
+    }
+    let mut frame = Vec::with_capacity(12 + payload.len());
+    frame.extend_from_slice(&IPC_MAGIC);
+    frame.push(IPC_VERSION);
+    frame.push(OP_FDM_NOZZLE_SCREEN);
+    frame.extend_from_slice(&[0u8, 0u8]);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("exec");
+    if mode == FdmGpuExecMode::CpuOnly {
+        cmd.arg("--cpu-only");
+    } else if mode == FdmGpuExecMode::MetalOnly {
+        cmd.arg("--metal-only");
+    }
+    if let Some(dir) = cache_dir {
+        cmd.arg("--cache-dir").arg(dir);
+    }
+    cmd.env("VK_LOADER_DRIVERS_DISABLE", "*lvp*,*lavapipe*");
+
+    let run = run_monitored_with_options(
+        &mut cmd,
+        timeout_secs.max(1),
+        None,
+        None,
+        MonitorOptions {
+            limits: ProcessLimits {
+                max_file_bytes: 64 << 20,
+                max_cpu_secs: timeout_secs.saturating_add(5),
+            },
+            max_rss_bytes: Some(2 * 1024 * 1024 * 1024),
+            stdin_bytes: Some(frame),
+        },
+        OutputCapture::bounded_stdout(MAX_IPC_FRAME_BYTES),
+    )?;
+
+    if !run.status.success() {
+        return Err("gpu_exec_failed");
+    }
+    let reply = parse_ipc_frame(&run.stdout, OP_FDM_NOZZLE_SCREEN)?;
+    decode_nozzle_screen_reply(reply)
+}
+
+fn decode_nozzle_screen_reply(bytes: &[u8]) -> Result<RawNozzleScreenReply> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        let end = pos.checked_add(n).ok_or("gpu_invalid_reply")?;
+        if end > bytes.len() {
+            return Err("gpu_invalid_reply");
+        }
+        let s = &bytes[*pos..end];
+        *pos = end;
+        Ok(s)
+    };
+    let u8_r = |p: &mut usize| -> Result<u8> { Ok(take(p, 1)?[0]) };
+    let u32_r = |p: &mut usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(take(p, 4)?.try_into().unwrap()))
+    };
+    let u64_r = |p: &mut usize| -> Result<u64> {
+        Ok(u64::from_le_bytes(take(p, 8)?.try_into().unwrap()))
+    };
+    let skip_str = |p: &mut usize| -> Result<()> {
+        let n = u32_r(p)? as usize;
+        if n > 65_536 {
+            return Err("gpu_invalid_reply");
+        }
+        let _ = take(p, n)?;
+        Ok(())
+    };
+
+    let status = u32_r(&mut pos)?;
+    skip_str(&mut pos)?; // error
+    skip_str(&mut pos)?; // backend
+    skip_str(&mut pos)?; // device_name
+    let _registry = u64_r(&mut pos)?;
+    skip_str(&mut pos)?; // os_version
+    let _archive_hit = u8_r(&mut pos)?;
+    let _ring_overflow = u8_r(&mut pos)?;
+    let _cb_count = u32_r(&mut pos)?;
+    let _max_cb_us = u64_r(&mut pos)?;
+    let _total_us = u64_r(&mut pos)?;
+    let _peak_bytes = u64_r(&mut pos)?;
+    let _vram_budget = u64_r(&mut pos)?;
+
+    if status != GPU_STATUS_OK {
+        return Err("gpu_device_error");
+    }
+
+    let worst_collision_packed = u64_r(&mut pos)?;
+    let slab_overflow_cells = u32_r(&mut pos)?;
+    let collision_samples = u32_r(&mut pos)?;
+    let _tip_samples = u32_r(&mut pos)?;
+    let _shroud_samples = u32_r(&mut pos)?;
+    let _gantry_samples = u32_r(&mut pos)?;
+    let max_intrusion_10nm = u32_r(&mut pos)?;
+    let flags = u32_r(&mut pos)?;
+    let _cand_count = u32_r(&mut pos)?;
+
+    let nc = u32_r(&mut pos)? as usize;
+    if nc > 500_000 {
+        return Err("gpu_invalid_reply");
+    }
+    let mut candidates = Vec::with_capacity(nc);
+    for _ in 0..nc {
+        candidates.push(WireNozzleCandidate {
+            seg_id: u32_r(&mut pos)?,
+            sample_idx: u32_r(&mut pos)?,
+            intrusion_10nm: u32_r(&mut pos)?,
+            kind_flags: u32_r(&mut pos)?,
+        });
+    }
+
+    Ok(RawNozzleScreenReply {
+        worst_collision_packed,
+        slab_overflow_cells,
+        collision_samples,
+        max_intrusion_10nm,
+        flags,
+        candidates,
+    })
+}
+
+/// Insert `[z_lo, z_hi]` into a sorted non-overlapping `DepositInterval` list, returning the
+/// net delta in interval count (`+1`, `0`, or `-k` when bridging multiple intervals).
+fn stamp_deposit_interval(
+    cell: &mut Vec<DepositInterval>,
+    z_lo: f64,
+    z_hi: f64,
+    step_id: u32,
+) -> isize {
+    let before = cell.len() as isize;
+    let mut lo = z_lo;
+    let mut hi = z_hi;
+    let mut st = step_id;
+    let mut i = 0usize;
+    while i < cell.len() {
+        let iv = cell[i];
+        if iv.z_lo <= hi + 1e-5 && lo <= iv.z_hi + 1e-5 {
+            lo = lo.min(iv.z_lo);
+            hi = hi.max(iv.z_hi);
+            st = st.max(iv.step_id);
+            cell.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let pos = cell.partition_point(|iv| iv.z_lo < lo);
+    cell.insert(pos, DepositInterval { z_lo: lo, z_hi: hi, step_id: st });
+    (cell.len() as isize) - before
+}
+
+enum CpuNozzleVerdict {
+    Pass,
+    Fail(Vec<FdmV2Witness>),
+    UnknownMemoryLimit(FdmV2Witness),
+}
+
+/// Exact chronological CPU `DepositInterval` verification confirming every GPU-flagged
+/// candidate and taking over automatically on non-planar Z-decreases or GPU slab overflow.
+/// Fails closed to `Verdict::Unknown` if `max_intervals` bounded CPU memory cap is exceeded.
+fn verify_nozzle_chronological_cpu(
+    plan: &NozzleScreenPlan,
+    motions: &[NozzleMotionSegment],
+    max_intervals: usize,
+) -> CpuNozzleVerdict {
+    let g = &plan.grid;
+    if g.nx == 0 || g.ny == 0 || plan.chunks.is_empty() {
+        return CpuNozzleVerdict::Pass;
+    }
+
+    let nx = g.nx as usize;
+    let ny = g.ny as usize;
+    let nx_i = g.nx as i32;
+    let ny_i = g.ny as i32;
+    let cell = f64::from(g.pitch_xy_mm);
+    let origin_x = f64::from(g.origin_x);
+    let origin_y = f64::from(g.origin_y);
+
+    let mut z_grid: Vec<Vec<DepositInterval>> = vec![Vec::new(); nx * ny];
+    let mut row_max_z = vec![0.0f64; ny];
+    let mut max_deposited_z = 0.0f64;
+    let mut total_intervals = 0usize;
+
+    let min_shroud_clear = plan
+        .offsets
+        .iter()
+        .filter(|o| o.kind != NOZZLE_OFFSET_KIND_TIP)
+        .map(|o| f64::from(o.clear_z_mm))
+        .fold(f64::INFINITY, f64::min);
+
+    // Track worst confirmed collision per `(motion_id, code)` deterministically.
+    // Key = (motion_id, code_rank), Value = (pen_mm, limit_mm, pos_xyz, layer_idx, dep_seg_id, line, code, msg)
+    let mut best_by_key: BTreeMap<(u32, &'static str), (f64, f64, [f64; 3], u32, Option<u32>, usize, String)> =
+        BTreeMap::new();
+
+    let mut record_hit = |m: &NozzleMotionSegment,
+                          code: &'static str,
+                          pen: f64,
+                          limit: f64,
+                          pos: [f64; 3],
+                          msg: String| {
+        let entry = best_by_key.entry((m.motion_id, code)).or_insert((
+            -1.0,
+            limit,
+            pos,
+            m.layer_idx,
+            m.dep_seg_id,
+            m.line,
+            msg.clone(),
+        ));
+        if pen > entry.0 {
+            *entry = (pen, limit, pos, m.layer_idx, m.dep_seg_id, m.line, msg);
+        }
+    };
+
+    for chunk in &plan.chunks {
+        let m = &motions[chunk.motion_idx];
+        let (s_lo, s_hi) = chunk.sample_range;
+
+        // 1. Check chunk samples chronologically against strictly prior deposited material.
+        if max_deposited_z > 0.0 {
+            for s in &plan.samples[s_lo..s_hi] {
+                let px = f64::from(s.x_mm);
+                let py = f64::from(s.y_mm);
+                let pz = f64::from(s.z_mm);
+                let tip_tol = f64::from(s.tip_tol_z_mm);
+                let is_extrude = (s.flags & NOZZLE_SAMPLE_FLAG_EXTRUDE) != 0;
+                let tip_eps = if is_extrude { 0.02 } else { 0.0 };
+
+                let cx = ((px - origin_x) / cell).floor() as i32;
+                let cy = ((py - origin_y) / cell).floor() as i32;
+                let check_shroud = max_deposited_z > pz + min_shroud_clear;
+
+                for off in &plan.offsets {
+                    if off.kind != NOZZLE_OFFSET_KIND_TIP && !check_shroud {
+                        continue;
+                    }
+                    let xx = cx + off.dx;
+                    let yy = cy + off.dy;
+                    if xx < 0 || xx >= nx_i || yy < 0 || yy >= ny_i {
+                        continue;
+                    }
+                    let intervals = &z_grid[(yy as usize) * nx + (xx as usize)];
+                    if intervals.is_empty() {
+                        continue;
+                    }
+                    if off.kind == NOZZLE_OFFSET_KIND_TIP {
+                        for iv in intervals {
+                            if iv.step_id < s.cutoff_step
+                                && iv.z_lo <= tip_tol
+                                && iv.z_hi > tip_tol + tip_eps
+                            {
+                                let pen = iv.z_hi - tip_tol;
+                                let code = if is_extrude {
+                                    "nozzle_tip_collision"
+                                } else {
+                                    "travel_tip_collision"
+                                };
+                                record_hit(
+                                    m,
+                                    code,
+                                    pen,
+                                    0.0,
+                                    [px, py, pz],
+                                    format!(
+                                        "{} with previously deposited material (penetration {:.3} mm)",
+                                        if is_extrude {
+                                            "Nozzle tip collides"
+                                        } else {
+                                            "Travel move nozzle tip collides"
+                                        },
+                                        pen
+                                    ),
+                                );
+                            }
+                        }
+                    } else if let Some(top_iv) = intervals.last() {
+                        let clear_z = f64::from(off.clear_z_mm);
+                        let pen = top_iv.z_hi - (pz + clear_z);
+                        if pen > 0.0 {
+                            let code = if off.kind == NOZZLE_OFFSET_KIND_GANTRY {
+                                "gantry_shroud_collision"
+                            } else if is_extrude {
+                                "printhead_shroud_collision"
+                            } else {
+                                "travel_shroud_collision"
+                            };
+                            record_hit(
+                                m,
+                                code,
+                                pen,
+                                clear_z,
+                                [px, py, pz],
+                                format!(
+                                    "{} collides with previously deposited material at Z={:.3} mm (penetration {:.3} mm)",
+                                    if off.kind == NOZZLE_OFFSET_KIND_GANTRY {
+                                        "Asymmetric gantry shroud"
+                                    } else if is_extrude {
+                                        "Printhead cone/shroud"
+                                    } else {
+                                        "Travel move printhead cone/shroud"
+                                    },
+                                    top_iv.z_hi,
+                                    pen
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                // Full-width X-gantry bar check against chronologically deposited row maxima.
+                if g.has_gantry_bar != 0 {
+                    let bar_clear_z = f64::from(g.gantry_bar_z_clearance_mm);
+                    if max_deposited_z > pz + bar_clear_z {
+                        for dy in g.gantry_bar_dy_min..=g.gantry_bar_dy_max {
+                            let yy = cy + dy;
+                            if yy < 0 || yy >= ny_i {
+                                continue;
+                            }
+                            let rmax = row_max_z[yy as usize];
+                            let pen = rmax - (pz + bar_clear_z);
+                            if pen > 0.0 {
+                                record_hit(
+                                    m,
+                                    "gantry_bar_collision",
+                                    pen,
+                                    bar_clear_z,
+                                    [px, py, pz],
+                                    format!(
+                                        "Full-width X-gantry bar collides with deposited material at Z={:.3} mm (penetration {:.3} mm)",
+                                        rmax, pen
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Stamp extruding chunk into chronological multi-interval `DepositInterval` grid.
+        if chunk.is_extrude
+            && let Some(b) = chunk.bead
+        {
+            let ax = f64::from(b.ax);
+            let ay = f64::from(b.ay);
+            let az = f64::from(b.az);
+            let bx = f64::from(b.bx);
+            let by = f64::from(b.by);
+            let bz = f64::from(b.bz);
+            let width = f64::from(b.width_mm).max(0.0);
+            let height = f64::from(b.height_mm).max(0.0);
+            let stamp_r = 0.5 * width + 0.25 * cell;
+
+            let min_x = ax.min(bx) - stamp_r;
+            let max_x = ax.max(bx) + stamp_r;
+            let min_y = ay.min(by) - stamp_r;
+            let max_y = ay.max(by) + stamp_r;
+
+            let min_gx = (((min_x - origin_x) / cell).floor() as i64 - 1)
+                .clamp(0, g.nx.saturating_sub(1) as i64) as usize;
+            let max_gx = (((max_x - origin_x) / cell).ceil() as i64 + 1)
+                .clamp(0, g.nx.saturating_sub(1) as i64) as usize;
+            let min_gy = (((min_y - origin_y) / cell).floor() as i64 - 1)
+                .clamp(0, g.ny.saturating_sub(1) as i64) as usize;
+            let max_gy = (((max_y - origin_y) / cell).ceil() as i64 + 1)
+                .clamp(0, g.ny.saturating_sub(1) as i64) as usize;
+
+            let vx = bx - ax;
+            let vy = by - ay;
+            let vv = vx * vx + vy * vy;
+
+            for gy in min_gy..=max_gy {
+                let yc = origin_y + (gy as f64 + 0.5) * cell;
+                if yc < min_y || yc > max_y {
+                    continue;
+                }
+                for gx in min_gx..=max_gx {
+                    let xc = origin_x + (gx as f64 + 0.5) * cell;
+                    if xc < min_x || xc > max_x {
+                        continue;
+                    }
+                    let (d_xy, z_at) = if vv > 1e-12 {
+                        let u = (((xc - ax) * vx + (yc - ay) * vy) / vv).clamp(0.0, 1.0);
+                        (cr_hypot(xc - (ax + u * vx), yc - (ay + u * vy)), az + u * (bz - az))
+                    } else {
+                        (cr_hypot(xc - ax, yc - ay), az.max(bz))
+                    };
+                    if d_xy > stamp_r {
+                        continue;
+                    }
+                    let lo = (z_at - height).max(0.0);
+                    let hi = lo.max(z_at);
+                    let delta = stamp_deposit_interval(
+                        &mut z_grid[gy * nx + gx],
+                        lo,
+                        hi,
+                        chunk.chunk_end_step,
+                    );
+                    if delta >= 0 {
+                        total_intervals = total_intervals.saturating_add(delta as usize);
+                    } else {
+                        total_intervals = total_intervals.saturating_sub((-delta) as usize);
+                    }
+                    if total_intervals > max_intervals {
+                        return CpuNozzleVerdict::UnknownMemoryLimit(FdmV2Witness {
+                            check: FdmV2CheckId::NozzleClearance,
+                            code: "nozzle_occupancy_memory_limit".to_owned(),
+                            layer_idx: m.layer_idx,
+                            seg_id: m.dep_seg_id,
+                            line: Some(m.line),
+                            position_xyz_mm: Some([norm_zero(xc), norm_zero(yc), norm_zero(hi)]),
+                            measured: Some(total_intervals as f64),
+                            limit: Some(max_intervals as f64),
+                            message: format!(
+                                "Chronological CPU Z-occupancy pool exceeded bounded cap ({total_intervals} > {max_intervals} intervals); failing closed to Unknown"
+                            ),
+                        });
+                    }
+                    if hi > row_max_z[gy] {
+                        row_max_z[gy] = hi;
+                    }
+                    if hi > max_deposited_z {
+                        max_deposited_z = hi;
+                    }
+                }
+            }
+        }
+    }
+
+    if best_by_key.is_empty() {
+        CpuNozzleVerdict::Pass
+    } else {
+        let mut out = Vec::with_capacity(best_by_key.len().min(64));
+        for ((_, code), (pen, limit, pos, layer_idx, dep_seg_id, line, msg)) in
+            best_by_key.into_iter().take(64)
+        {
+            out.push(FdmV2Witness {
+                check: FdmV2CheckId::NozzleClearance,
+                code: code.to_owned(),
+                layer_idx,
+                seg_id: dep_seg_id,
+                line: Some(line),
+                position_xyz_mm: Some([norm_zero(pos[0]), norm_zero(pos[1]), norm_zero(pos[2])]),
+                measured: Some(norm_zero(pen)),
+                limit: Some(norm_zero(limit)),
+                message: msg,
+            });
+        }
+        CpuNozzleVerdict::Fail(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5. Public Entry Point: `verify_fdm_v2`
 // ---------------------------------------------------------------------------
 
-/// Execute full `verify-fdm.v2` GPU swept-bead + CAD SDF verification with CPU-authored
-/// canonical `verificationContentSha256` and separate `verify-fdm.telemetry.v2` sidecar.
+/// Execute full `verify-fdm.v2` GPU swept-bead + CAD SDF + Split-Trust nozzle-cone
+/// verification with CPU-authored canonical `verificationContentSha256` and separate
+/// `verify-fdm.telemetry.v2` sidecar.
 pub fn verify_fdm_v2(
     gcode: &str,
     policy: &VerifyPolicy,
@@ -1539,14 +3237,21 @@ pub fn verify_fdm_v2(
 ) -> Result<VerifyFdmV2Bundle> {
     let t0 = Instant::now();
     policy.validate()?;
-    if !config.max_volume_error_ppm.is_finite() || config.max_volume_error_ppm <= 0.0 {
+    config.printhead.validate()?;
+    if !config.max_volume_error_ppm.is_finite()
+        || config.max_volume_error_ppm <= 0.0
+        || !config.nozzle_grid_pitch_xy_mm.is_finite()
+        || config.nozzle_grid_pitch_xy_mm <= 0.0
+        || !config.nozzle_shroud_margin_mm.is_finite()
+        || config.nozzle_shroud_margin_mm < 0.0
+    {
         return Err("bad_v2_config");
     }
 
     let default_cad = CadSdfSpec::default();
     let cad = cad_spec.unwrap_or(&default_cad);
     let baseline = verify_gcode(gcode, policy, None);
-    let segments = extract_deposition_segments(gcode, policy)?;
+    let (segments, motions) = extract_toolpath_motions(gcode, policy)?;
 
     let mut all_bores = policy.keep_out_bores.clone();
     all_bores.extend(cad.keep_out_bores.iter().cloned());
@@ -1597,7 +3302,31 @@ pub fn verify_fdm_v2(
         )?,
     };
 
-    // CPU proof audit across all 6 checks.
+    // Split-Trust GPU multi-slab (K_MAX = 4) nozzle-cone / shroud / gantry screening pass.
+    let nozzle_plan = build_nozzle_screen_plan(&motions, policy, config)?;
+    let nozzle_reply = match &config.backend {
+        FdmGpuBackend::InProcessCpuReference => {
+            run_in_process_cpu_nozzle_screen(&nozzle_plan, DEFAULT_NOZZLE_CANDIDATE_CAPACITY)
+        }
+        FdmGpuBackend::Subprocess {
+            binary_path,
+            mode,
+            cache_dir,
+            timeout_secs,
+        } => dispatch_subprocess_nozzle_screen(
+            SubprocessTarget {
+                binary_path,
+                mode: *mode,
+                cache_dir: cache_dir.as_ref(),
+                timeout_secs: *timeout_secs,
+            },
+            &nozzle_plan,
+            config,
+            DEFAULT_NOZZLE_CANDIDATE_CAPACITY,
+        )?,
+    };
+
+    // CPU proof audit across all 7 checks.
     let audit = compute_cpu_field_audit(&grid, &segments);
     let gpu_vol_mm3 = (gpu_reply.total_volume_0_1_pl as f64) * 1e-7;
     let gpu_field_volume_error_ppm = if audit.stadium_field_f64_mm3 > 0.0 {
@@ -1727,6 +3456,34 @@ pub fn verify_fdm_v2(
         if env_bad { Verdict::Fail } else { Verdict::Pass },
     );
 
+    // Check 7: Split-Trust 3D Nozzle-Cone / Shroud / Gantry Clearance.
+    // Fast-path clean when GPU confirms zero candidates & zero overflow on monotonic-Z prints;
+    // otherwise exact chronological CPU `DepositInterval` confirms every candidate or takes over
+    // automatically on non-planar Z-decreases, slab overflow (>K_MAX=4), or ring overflow.
+    let nozzle_slab_overflow = (nozzle_reply.flags & NOZZLE_RESULT_FLAG_SLAB_OVERFLOW) != 0;
+    let nozzle_ring_overflow = (nozzle_reply.flags & NOZZLE_RESULT_FLAG_CANDIDATE_OVERFLOW) != 0;
+    let nozzle_needs_cpu = nozzle_slab_overflow
+        || nozzle_ring_overflow
+        || nozzle_plan.has_z_decrease
+        || nozzle_reply.collision_samples > 0
+        || !nozzle_reply.candidates.is_empty();
+    let nozzle_verdict = if !nozzle_needs_cpu {
+        Verdict::Pass
+    } else {
+        match verify_nozzle_chronological_cpu(&nozzle_plan, &motions, config.nozzle_cpu_max_intervals) {
+            CpuNozzleVerdict::Pass => Verdict::Pass,
+            CpuNozzleVerdict::Fail(mut nw) => {
+                witnesses.append(&mut nw);
+                Verdict::Fail
+            }
+            CpuNozzleVerdict::UnknownMemoryLimit(w) => {
+                witnesses.push(w);
+                Verdict::Unknown
+            }
+        }
+    };
+    checks.insert(FdmV2CheckId::NozzleClearance, nozzle_verdict);
+
     // Deterministically sort witnesses so canonical output is 100% backend-invariant.
     witnesses.sort_by(|a, b| {
         a.check
@@ -1792,6 +3549,13 @@ pub fn verify_fdm_v2(
         gpu_max_intrusion_10nm: gpu_reply.max_intrusion_10nm,
         extrusion_volume_error_ppm: norm_zero(audit.extrusion_error_ppm),
         gpu_field_volume_error_ppm: norm_zero(gpu_field_volume_error_ppm),
+        nozzle_gpu_candidates: nozzle_reply.collision_samples,
+        nozzle_gpu_max_intrusion_10nm: nozzle_reply
+            .max_intrusion_10nm
+            .max((nozzle_reply.worst_collision_packed >> 32) as u32),
+        nozzle_slab_overflow,
+        nozzle_slab_overflow_cells: nozzle_reply.slab_overflow_cells,
+        nozzle_cpu_fallback_used: nozzle_needs_cpu,
         verification_content_sha256: content_sha.clone(),
     };
 
@@ -1878,4 +3642,598 @@ pub fn canonicalize_json(value: &Value) -> Result<Value> {
 pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>> {
     let canon = canonicalize_json(value)?;
     serde_json::to_vec(&canon).map_err(|_| "invalid_output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    fn ensure_gpu_exec_bin() -> PathBuf {
+        static BIN: OnceLock<PathBuf> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "--frozen",
+                    "-p",
+                    "hiram-gpu-exec",
+                    "--bin",
+                    "hiram-gpu-exec",
+                ])
+                .current_dir(&repo_root)
+                .status()
+                .expect("failed to build hiram-gpu-exec");
+            assert!(status.success(), "cargo build hiram-gpu-exec failed");
+            let candidates = [
+                repo_root.join("target/debug/hiram-gpu-exec"),
+                repo_root.join("crates/gpu-exec/target/debug/hiram-gpu-exec"),
+            ];
+            for c in &candidates {
+                if c.is_file() {
+                    return c.clone();
+                }
+            }
+            panic!("hiram-gpu-exec binary not found");
+        })
+        .clone()
+    }
+
+    fn sequential_policy() -> VerifyPolicy {
+        let mut p = VerifyPolicy::a1_mini_pla();
+        p.planar_layers_only = false;
+        p.allow_z_decrease = true;
+        p
+    }
+
+    fn e_per_mm_for(policy: &VerifyPolicy) -> f64 {
+        (0.42 * 0.20) / policy.filament_area_mm2()
+    }
+
+    /// Build `b05`-style stepped 6 mm tower at `X=[98..108], Y=[85..95]` followed by a
+    /// Z=0.20 base square at `X=[83..93], Y=[85..95]` (5 mm gap < 22 mm A1 mini shroud).
+    fn make_b05_stepped_tower_gcode(policy: &VerifyPolicy) -> String {
+        let e10 = 10.0 * e_per_mm_for(policy);
+        let e985 = 9.85 * e_per_mm_for(policy);
+        let mut g = String::new();
+        let _ = writeln!(
+            g,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        for l in 1..=30usize {
+            let z = (l as f64) * 0.20;
+            let _ = writeln!(g, "G0 X98.000 Y85.000 Z{z:.3} F6000");
+            let _ = writeln!(g, "G1 X108.000 Y85.000 E{e10:.5} F3000");
+            let _ = writeln!(g, "G1 X108.000 Y95.000 E{e10:.5}");
+            let _ = writeln!(g, "G1 X98.000 Y95.000 E{e10:.5}");
+            let _ = writeln!(g, "G1 X98.000 Y85.150 E{e985:.5}");
+        }
+        let _ = writeln!(g, "G0 Z8.000 F6000");
+        let _ = writeln!(g, "G0 X83.000 Y85.000 F6000");
+        let _ = writeln!(g, "G0 X83.000 Y85.000 Z0.200 F6000");
+        let _ = writeln!(g, "G1 X93.000 Y85.000 E{e10:.5} F3000");
+        let _ = writeln!(g, "G1 X93.000 Y95.000 E{e10:.5}");
+        let _ = writeln!(g, "G1 X83.000 Y95.000 E{e10:.5}");
+        let _ = writeln!(g, "G1 X83.000 Y85.150 E{e985:.5}");
+        let _ = writeln!(g, "M104 S0\nM140 S0\nM84");
+        g
+    }
+
+    #[test]
+    fn printhead_envelope_presets_and_gantry_fusion_clearance_z() {
+        let a1 = PrintheadEnvelope::bambu_a1_mini();
+        let p1s = PrintheadEnvelope::bambu_p1s();
+        let voron = PrintheadEnvelope::voron_24();
+        let mk4 = PrintheadEnvelope::prusa_mk4();
+        let cc2 = PrintheadEnvelope::elegoo_cc2();
+
+        for env in [a1, p1s, voron, mk4, cc2] {
+            env.validate().expect("preset must validate");
+        }
+        assert_eq!(a1.shroud_clearance_z_mm, 2.6);
+        assert_eq!(a1.shroud_radius_mm, 22.0);
+        assert_eq!(p1s.shroud_radius_mm, 25.0);
+        assert_eq!(voron.tip_radius_mm, 0.6);
+        assert_eq!(voron.cone_angle_deg, 45.0);
+        assert_eq!(voron.shroud_clearance_z_mm, 3.5);
+        assert_eq!(voron.gantry_clearance_z_mm, 20.0);
+        assert_eq!(mk4, PrintheadEnvelope::default());
+        assert_eq!(cc2.shroud_radius_mm, 24.0);
+
+        // Conical ramp uses deterministic cr_sin / cr_cos.
+        assert_eq!(a1.clearance_z(0.0, 0.0), 0.0);
+        assert_eq!(a1.clearance_z(0.3, 0.4), 0.0); // r = 0.5 == tip_radius
+        let slope_45 = voron.clearance_z(1.6, 0.0);
+        assert!((slope_45 - 1.0).abs() < 1e-12, "45 deg slope at dr=1.0 must be 1.0, got {slope_45}");
+        assert_eq!(a1.clearance_z(10.0, 0.0), 2.6);
+        assert_eq!(a1.clearance_z(30.0, 0.0), 18.0);
+
+        // Fuse with asymmetric GantryEnvelopeUm (front=30mm > back=25mm > A1 mini 22mm).
+        let gantry = GantryEnvelopeUm::standard_desktop();
+        let fused = a1.with_gantry(gantry);
+        fused.validate().unwrap();
+        // Inside circular shroud: tighter conical shroud (2.6 mm) wins over gantry (10.0 mm).
+        assert_eq!(fused.clearance_z(10.0, 0.0), 2.6);
+        // At dy = -27 mm (inside front=30 mm, outside circular 22 mm): gantry tightens 18 -> 10 mm.
+        assert_eq!(fused.clearance_z(0.0, -27.0), 10.0);
+        // At dy = +27 mm (outside back=25 mm and outside X-bar ±20 mm): remains 18.0 mm.
+        assert_eq!(fused.clearance_z(0.0, 27.0), 18.0);
+
+        // Tighter X-gantry bar wins inside Y-band only.
+        let low_bar = GantryEnvelopeUm {
+            gantry_bar_z_clearance_um: 12_500,
+            ..gantry
+        };
+        let fused_bar = a1.with_gantry(low_bar);
+        assert_eq!(fused_bar.clearance_z(95.0, 0.0), 12.5);
+        assert_eq!(fused_bar.clearance_z(95.0, 25.0), 18.0);
+
+        // Clean bidirectional conversion with GantryEnvelopeUm.
+        let from_g = PrintheadEnvelope::from_gantry_envelope(gantry);
+        assert_eq!(from_g.shroud_clearance_z_mm, 10.0);
+        assert_eq!(from_g.shroud_radius_mm, 30.0);
+        assert_eq!(from_g.gantry_clearance_z_mm, 35.0);
+        let back_g = fused.to_gantry_envelope_um();
+        assert_eq!(back_g.extruder_front_um, 30_000);
+        assert_eq!(back_g.nozzle_cone_clearance_z_um, 2_600);
+        assert_eq!(back_g.gantry_bar_z_clearance_um, 18_000);
+
+        // Validation rejects invalid parameters.
+        let mut bad = a1;
+        bad.cone_angle_deg = 90.0;
+        assert!(bad.validate().is_err());
+        bad.cone_angle_deg = 42.0;
+        bad.tip_radius_mm = -0.1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn stepped_tower_b05_shroud_collision_fails_even_when_sequential_allow_z_decrease_true() {
+        let policy = sequential_policy();
+        let gcode = make_b05_stepped_tower_gcode(&policy);
+
+        // 1. In-process CPU reference.
+        let cpu_cfg = VerifyFdmV2Config {
+            printhead: PrintheadEnvelope::bambu_a1_mini(),
+            ..VerifyFdmV2Config::default()
+        };
+        let cpu_bundle = verify_fdm_v2(&gcode, &policy, None, &cpu_cfg)
+            .expect("verify_fdm_v2 succeeds on b05");
+
+        // Baseline modal check passes because sequential allow_z_decrease = true!
+        assert_eq!(
+            cpu_bundle.canonical.checks[&FdmV2CheckId::BaselineModal],
+            Verdict::Pass,
+            "baseline findings: {:?}",
+            cpu_bundle.baseline.findings
+        );
+        // NozzleClearance MUST catch the 6 mm tower crashing into the printhead shroud!
+        assert_eq!(
+            cpu_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Fail
+        );
+        assert_eq!(cpu_bundle.canonical.verdict, Verdict::Fail);
+        assert!(
+            cpu_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.check == FdmV2CheckId::NozzleClearance && w.code == "printhead_shroud_collision"),
+            "must report printhead_shroud_collision witness: {:?}",
+            cpu_bundle.canonical.witnesses
+        );
+        assert!(
+            cpu_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.check == FdmV2CheckId::NozzleClearance && w.code == "travel_shroud_collision"),
+            "must report travel_shroud_collision witness: {:?}",
+            cpu_bundle.canonical.witnesses
+        );
+        assert!(cpu_bundle.telemetry.nozzle_gpu_candidates > 0);
+        assert!(!cpu_bundle.telemetry.nozzle_slab_overflow);
+
+        // 2. Supervised `hiram-gpu-exec --cpu-only` IPC MUST agree bit-for-bit on canonical SHA-256!
+        let ipc_cfg = VerifyFdmV2Config {
+            backend: FdmGpuBackend::Subprocess {
+                binary_path: ensure_gpu_exec_bin(),
+                mode: FdmGpuExecMode::CpuOnly,
+                cache_dir: None,
+                timeout_secs: 15,
+            },
+            ..cpu_cfg
+        };
+        let ipc_bundle = verify_fdm_v2(&gcode, &policy, None, &ipc_cfg)
+            .expect("subprocess IPC verify_fdm_v2 succeeds on b05");
+        assert_eq!(
+            ipc_bundle.verification_content_sha256,
+            cpu_bundle.verification_content_sha256
+        );
+        assert_eq!(
+            ipc_bundle.telemetry.nozzle_gpu_candidates,
+            cpu_bundle.telemetry.nozzle_gpu_candidates
+        );
+        assert_eq!(
+            ipc_bundle.telemetry.nozzle_gpu_max_intrusion_10nm,
+            cpu_bundle.telemetry.nozzle_gpu_max_intrusion_10nm
+        );
+    }
+
+    #[test]
+    fn valid_arch_air_cavity_passes_without_solid_heightfield_false_positive() {
+        let policy = sequential_policy();
+        let epm = e_per_mm_for(&policy);
+        let mut g = String::new();
+        let _ = writeln!(
+            g,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        // Floor across X=[70..110], Y=90 at Z=0.20 (interval [0.00, 0.20]).
+        let _ = writeln!(g, "G0 X70.000 Y90.000 Z0.200 F6000");
+        let _ = writeln!(g, "G1 X110.000 Y90.000 E{:.5} F2400", 40.0 * epm);
+        // Left pillar (X=70..75) and right pillar (X=105..110) up to Z=1.20.
+        for l in 2..=6usize {
+            let z = (l as f64) * 0.20;
+            let _ = writeln!(g, "G0 X70.000 Y90.000 Z{z:.3} F6000");
+            let _ = writeln!(g, "G1 X75.000 Y90.000 E{:.5} F2400", 5.0 * epm);
+            let _ = writeln!(g, "G0 X105.000 Y90.000 Z{z:.3} F6000");
+            let _ = writeln!(g, "G1 X110.000 Y90.000 E{:.5} F2400", 5.0 * epm);
+        }
+        // Arch bridge roof connecting both pillars at Z=1.40 (interval [1.20, 1.40]),
+        // leaving a 1.00 mm air cavity (0.20, 1.20) across X=[76..104], Y=90!
+        let _ = writeln!(g, "G0 X70.000 Y90.000 Z1.400 F6000");
+        let _ = writeln!(g, "G1 X110.000 Y90.000 E{:.5} F2400", 40.0 * epm);
+        // Travel pass through the air cavity at Z=1.05 (z_tip_tol=1.15 < 1.20; shroud clears 1.40!).
+        let _ = writeln!(g, "G0 Z2.000 F6000");
+        let _ = writeln!(g, "G0 X80.000 Y90.000 F6000");
+        let _ = writeln!(g, "G0 X80.000 Y90.000 Z1.050 F6000");
+        let _ = writeln!(g, "G0 X100.000 Y90.000 Z1.050 F6000");
+        let _ = writeln!(g, "M104 S0\nM140 S0\nM84");
+
+        // Demonstrate explicitly that a naive solid 2.5D heightfield [0.0, z_max=1.40] at
+        // Z=1.05 (tip_tol=1.15) WOULD produce a false positive (1.40 > 1.15), whereas
+        // multi-interval DepositInterval ([0.0, 0.2] & [1.2, 1.4]) has zero intersection!
+        let solid_heightfield_false_pos = 0.0 <= 1.15 && 1.40 > 1.15;
+        assert!(solid_heightfield_false_pos);
+
+        let bundle = verify_fdm_v2(&g, &policy, None, &VerifyFdmV2Config::default())
+            .expect("arch air-cavity verify_fdm_v2 succeeds");
+        assert_eq!(
+            bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Pass,
+            "multi-interval DepositInterval must pass valid arch air cavity; witnesses={:?}",
+            bundle.canonical.witnesses
+        );
+        assert_eq!(bundle.telemetry.nozzle_gpu_candidates, 0);
+        assert!(!bundle.telemetry.nozzle_slab_overflow);
+        assert!(
+            bundle.telemetry.nozzle_cpu_fallback_used,
+            "non-planar Z decrease (1.40 -> 1.05) must automatically engage chronological CPU confirmation"
+        );
+    }
+
+    #[test]
+    fn slab_overflow_gt_kmax4_triggers_fail_closed_cpu_fallback_and_memory_cap_unknown() {
+        let policy = sequential_policy();
+        let epm = e_per_mm_for(&policy);
+
+        // Connected vertical spine at X=[80..85], Y=90 across all 13 planar layers (Z=0.20..2.60)
+        // with 5 horizontal cantilevered shelves extending over X=[85..90] on layers 1, 4, 7, 10, 13
+        // (Z=0.20, 0.80, 1.40, 2.00, 2.60 -> 5 disjoint Z slabs separated by 0.40 mm air gaps at X=88,
+        // overflowing K_MAX=4 while keeping 100% baseline & island support valid!).
+        let mut g = String::new();
+        let _ = writeln!(
+            g,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        for l in 1..=13usize {
+            let z = (l as f64) * 0.20;
+            let x_end = if matches!(l, 1 | 4 | 7 | 10 | 13) { 90.0 } else { 85.0 };
+            let len = x_end - 80.0;
+            let _ = writeln!(g, "G0 X80.000 Y90.000 Z{z:.3} F6000");
+            let _ = writeln!(g, "G1 X{x_end:.3} Y90.000 E{:.5} F2400", len * epm);
+        }
+        let _ = writeln!(g, "M104 S0\nM140 S0\nM84");
+
+        // 1. With bounded normal CPU cap: GPU detects >K_MAX=4 overflow -> CPU fallback verifies cleanly.
+        let bundle = verify_fdm_v2(&g, &policy, None, &VerifyFdmV2Config::default())
+            .expect("slab overflow verify_fdm_v2 succeeds");
+        assert!(
+            bundle.telemetry.nozzle_slab_overflow,
+            "5 disjoint Z intervals must overflow K_MAX=4"
+        );
+        assert!(bundle.telemetry.nozzle_slab_overflow_cells > 0);
+        assert!(bundle.telemetry.nozzle_cpu_fallback_used);
+        assert_eq!(bundle.canonical.verdict, Verdict::Pass, "checks={:?}", bundle.canonical.checks);
+        assert_eq!(
+            bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Pass
+        );
+
+        // Confirm subprocess `hiram-gpu-exec --cpu-only` IPC matches overflow & canonical SHA-256 bit-for-bit!
+        let ipc_cfg = VerifyFdmV2Config {
+            backend: FdmGpuBackend::Subprocess {
+                binary_path: ensure_gpu_exec_bin(),
+                mode: FdmGpuExecMode::CpuOnly,
+                cache_dir: None,
+                timeout_secs: 15,
+            },
+            ..VerifyFdmV2Config::default()
+        };
+        let ipc_bundle = verify_fdm_v2(&g, &policy, None, &ipc_cfg)
+            .expect("IPC slab overflow verify_fdm_v2 succeeds");
+        assert!(ipc_bundle.telemetry.nozzle_slab_overflow);
+        assert_eq!(
+            ipc_bundle.telemetry.nozzle_slab_overflow_cells,
+            bundle.telemetry.nozzle_slab_overflow_cells
+        );
+        assert_eq!(
+            ipc_bundle.verification_content_sha256,
+            bundle.verification_content_sha256
+        );
+
+        // 2. When bounded CPU interval cap is exceeded: MUST fail closed to Verdict::Unknown!
+        let tight_cfg = VerifyFdmV2Config {
+            nozzle_cpu_max_intervals: 2,
+            ..VerifyFdmV2Config::default()
+        };
+        let unk_bundle = verify_fdm_v2(&g, &policy, None, &tight_cfg)
+            .expect("tight CPU cap fails closed cleanly");
+        assert_eq!(
+            unk_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Unknown
+        );
+        assert_eq!(unk_bundle.canonical.verdict, Verdict::Unknown);
+        assert!(
+            unk_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.code == "nozzle_occupancy_memory_limit"),
+            "must emit bounded memory limit witness: {:?}",
+            unk_bundle.canonical.witnesses
+        );
+    }
+
+    #[test]
+    fn asymmetric_gantry_shroud_and_x_bar_collisions_caught_by_fused_envelope() {
+        let policy = sequential_policy();
+        let epm = e_per_mm_for(&policy);
+
+        // Asymmetric gantry: front reach 35 mm (-Y), back reach 22 mm (+Y), cone clearance 4 mm.
+        let asym_gantry = GantryEnvelopeUm {
+            extruder_left_um: 22_000,
+            extruder_right_um: 22_000,
+            extruder_front_um: 35_000,
+            extruder_back_um: 22_000,
+            nozzle_cone_clearance_z_um: 4_000,
+            gantry_bar_z_clearance_um: 35_000,
+            gantry_bar_y_front_um: 15_000,
+            gantry_bar_y_back_um: 15_000,
+        };
+        let cfg = VerifyFdmV2Config {
+            printhead: PrintheadEnvelope::bambu_a1_mini().with_gantry(asym_gantry),
+            ..VerifyFdmV2Config::default()
+        };
+
+        // Helper: 6 mm tower at `tower_y`, followed by Z=0.20 pass at `Y=90.0`.
+        let make_tower_at_y = |tower_y: f64| -> String {
+            let mut g = String::new();
+            let _ = writeln!(
+                g,
+                "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+            );
+            for l in 1..=30usize {
+                let z = (l as f64) * 0.20;
+                let _ = writeln!(g, "G0 X85.000 Y{tower_y:.3} Z{z:.3} F6000");
+                let _ = writeln!(g, "G1 X95.000 Y{tower_y:.3} E{:.5} F2400", 10.0 * epm);
+            }
+            let _ = writeln!(g, "G0 Z8.000 F6000");
+            let _ = writeln!(g, "G0 X85.000 Y90.000 F6000");
+            let _ = writeln!(g, "G0 X85.000 Y90.000 Z0.200 F6000");
+            let _ = writeln!(g, "G1 X95.000 Y90.000 E{:.5} F2400", 10.0 * epm);
+            let _ = writeln!(g, "M104 S0\nM140 S0\nM84");
+            g
+        };
+
+        // Tower at Y=62 (dy = -28 mm, outside 22 mm circle, INSIDE asymmetric 35 mm front box) -> FAIL!
+        let front_bundle = verify_fdm_v2(&make_tower_at_y(62.0), &policy, None, &cfg).unwrap();
+        assert_eq!(
+            front_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Fail
+        );
+        assert!(
+            front_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.code == "gantry_shroud_collision"),
+            "expected gantry_shroud_collision on front overhang: {:?}",
+            front_bundle.canonical.witnesses
+        );
+
+        // Tower mirrored to Y=118 (dy = +28 mm, outside 22 mm circle AND outside 22 mm back box) -> PASS!
+        let back_bundle = verify_fdm_v2(&make_tower_at_y(118.0), &policy, None, &cfg).unwrap();
+        assert_eq!(
+            back_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Pass,
+            "unexpected back collision: {:?}",
+            back_bundle.canonical.witnesses
+        );
+
+        // Full-width X-gantry bar collision: 10 mm tower at X=20, Y=90, then pass far away at X=140, Y=90, Z=0.20
+        // with gantry_bar_z_clearance_um = 7_000 (7 mm).
+        let bar_gantry = GantryEnvelopeUm {
+            gantry_bar_z_clearance_um: 7_000,
+            gantry_bar_y_front_um: 15_000,
+            gantry_bar_y_back_um: 15_000,
+            ..asym_gantry
+        };
+        let bar_cfg = VerifyFdmV2Config {
+            printhead: PrintheadEnvelope::bambu_a1_mini().with_gantry(bar_gantry),
+            ..VerifyFdmV2Config::default()
+        };
+        let mut g_bar = String::new();
+        let _ = writeln!(
+            g_bar,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        for l in 1..=50usize {
+            let z = (l as f64) * 0.20;
+            let _ = writeln!(g_bar, "G0 X20.000 Y90.000 Z{z:.3} F6000");
+            let _ = writeln!(g_bar, "G1 X28.000 Y90.000 E{:.5} F2400", 8.0 * epm);
+        }
+        let _ = writeln!(g_bar, "G0 Z12.000 F6000");
+        let _ = writeln!(g_bar, "G0 X140.000 Y90.000 F6000");
+        let _ = writeln!(g_bar, "G0 X140.000 Y90.000 Z0.200 F6000");
+        let _ = writeln!(g_bar, "G1 X148.000 Y90.000 E{:.5} F2400", 8.0 * epm);
+        let _ = writeln!(g_bar, "M104 S0\nM140 S0\nM84");
+
+        let bar_bundle = verify_fdm_v2(&g_bar, &policy, None, &bar_cfg).unwrap();
+        assert_eq!(
+            bar_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Fail
+        );
+        assert!(
+            bar_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.code == "gantry_bar_collision"),
+            "expected gantry_bar_collision: {:?}",
+            bar_bundle.canonical.witnesses
+        );
+    }
+
+    #[test]
+    fn gpu_cpu_ref_vs_chronological_cpu_agreement_and_future_tower_clearance() {
+        let policy = sequential_policy();
+        let e10 = 10.0 * e_per_mm_for(&policy);
+        let e985 = 9.85 * e_per_mm_for(&policy);
+
+        // Reverse of b05: print the low base square at X=[83..93], Z=0.20 FIRST,
+        // THEN build the 6 mm tower next to it at X=[98..108], Z=0.20..6.00!
+        // Chronologically 100% collision-free — even if cumulative GPU screening sees the
+        // future tower merged onto the Z=0.20 base, chronological CPU confirmation clears it!
+        let mut g_safe = String::new();
+        let _ = writeln!(
+            g_safe,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        let _ = writeln!(g_safe, "G0 X83.000 Y85.000 Z0.200 F6000");
+        let _ = writeln!(g_safe, "G1 X93.000 Y85.000 E{e10:.5} F3000");
+        let _ = writeln!(g_safe, "G1 X93.000 Y95.000 E{e10:.5}");
+        let _ = writeln!(g_safe, "G1 X83.000 Y95.000 E{e10:.5}");
+        let _ = writeln!(g_safe, "G1 X83.000 Y85.150 E{e985:.5}");
+        for l in 1..=30usize {
+            let z = (l as f64) * 0.20;
+            let _ = writeln!(g_safe, "G0 X98.000 Y85.000 Z{z:.3} F6000");
+            let _ = writeln!(g_safe, "G1 X108.000 Y85.000 E{e10:.5} F3000");
+            let _ = writeln!(g_safe, "G1 X108.000 Y95.000 E{e10:.5}");
+            let _ = writeln!(g_safe, "G1 X98.000 Y95.000 E{e10:.5}");
+            let _ = writeln!(g_safe, "G1 X98.000 Y85.150 E{e985:.5}");
+        }
+        let _ = writeln!(g_safe, "M104 S0\nM140 S0\nM84");
+
+        let safe_bundle = verify_fdm_v2(&g_safe, &policy, None, &VerifyFdmV2Config::default())
+            .expect("safe order verify_fdm_v2 succeeds");
+        assert_eq!(
+            safe_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Pass,
+            "chronological CPU confirmation must reject non-causal future-tower false positives: {:?}",
+            safe_bundle.canonical.witnesses
+        );
+
+        // Now verify exact worst intrusion agreement between GPU cpu_ref and chronological CPU on b05!
+        let g_crash = make_b05_stepped_tower_gcode(&policy);
+        let crash_bundle = verify_fdm_v2(&g_crash, &policy, None, &VerifyFdmV2Config::default())
+            .expect("crash order verify_fdm_v2 succeeds");
+        let gpu_worst_mm = (crash_bundle.telemetry.nozzle_gpu_max_intrusion_10nm as f64) * 1e-5;
+        let cpu_worst_mm = crash_bundle
+            .canonical
+            .witnesses
+            .iter()
+            .filter(|w| w.check == FdmV2CheckId::NozzleClearance)
+            .filter_map(|w| w.measured)
+            .fold(0.0f64, f64::max);
+        assert!(
+            (gpu_worst_mm - cpu_worst_mm).abs() < 1e-3,
+            "GPU worst intrusion ({gpu_worst_mm:.5} mm) and CPU chronological witness ({cpu_worst_mm:.5} mm) must agree"
+        );
+
+        // Also verify direct nozzle-tip collision through an existing solid wall at Z=0.60!
+        let epm = e_per_mm_for(&policy);
+        let mut g_tip = String::new();
+        let _ = writeln!(
+            g_tip,
+            "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000"
+        );
+        for l in 1..=10usize {
+            let z = (l as f64) * 0.20;
+            let _ = writeln!(g_tip, "G0 X90.000 Y80.000 Z{z:.3} F6000");
+            let _ = writeln!(g_tip, "G1 X90.000 Y100.000 E{:.5} F2400", 20.0 * epm);
+        }
+        // Travel straight through the 2.0 mm tall wall at Z=0.60 -> must fail travel_tip_collision!
+        let _ = writeln!(g_tip, "G0 Z3.000 F6000");
+        let _ = writeln!(g_tip, "G0 X80.000 Y90.000 F6000");
+        let _ = writeln!(g_tip, "G0 X80.000 Y90.000 Z0.600 F6000");
+        let _ = writeln!(g_tip, "G0 X100.000 Y90.000 Z0.600 F6000");
+        let _ = writeln!(g_tip, "M104 S0\nM140 S0\nM84");
+
+        let tip_bundle = verify_fdm_v2(&g_tip, &policy, None, &VerifyFdmV2Config::default()).unwrap();
+        assert_eq!(
+            tip_bundle.canonical.checks[&FdmV2CheckId::NozzleClearance],
+            Verdict::Fail
+        );
+        assert!(
+            tip_bundle
+                .canonical
+                .witnesses
+                .iter()
+                .any(|w| w.code == "travel_tip_collision"),
+            "expected travel_tip_collision witness: {:?}",
+            tip_bundle.canonical.witnesses
+        );
+    }
+
+    #[test]
+    fn canonical_v2_sha256_determinism_and_forbidden_telemetry_key_isolation() {
+        let policy = sequential_policy();
+        let gcode = make_b05_stepped_tower_gcode(&policy);
+        let cfg = VerifyFdmV2Config::default();
+
+        let first = verify_fdm_v2(&gcode, &policy, None, &cfg).unwrap();
+        let canon_val: Value = serde_json::from_slice(&first.canonical_bytes).unwrap();
+        validate_no_non_canonical_keys(&canon_val).expect("canonical JSON has zero forbidden keys");
+
+        for _ in 0..4 {
+            let next = verify_fdm_v2(&gcode, &policy, None, &cfg).unwrap();
+            assert_eq!(next.verification_content_sha256, first.verification_content_sha256);
+            assert_eq!(next.canonical_bytes, first.canonical_bytes);
+        }
+
+        // Verify every new nozzle telemetry key is actively blocked from canonical payloads.
+        for forbidden in [
+            "nozzleCpuFallbackUsed",
+            "nozzleGpuCandidates",
+            "nozzleGpuMaxIntrusion10nm",
+            "nozzleSlabOverflow",
+            "nozzleSlabOverflowCells",
+        ] {
+            let mut poisoned = canon_val.clone();
+            poisoned
+                .as_object_mut()
+                .unwrap()
+                .insert(forbidden.to_owned(), Value::Bool(true));
+            assert_eq!(
+                validate_no_non_canonical_keys(&poisoned),
+                Err("non_canonical_key_present"),
+                "forbidden key {forbidden} must be rejected"
+            );
+        }
+    }
 }
