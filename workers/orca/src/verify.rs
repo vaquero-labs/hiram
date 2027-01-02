@@ -171,6 +171,18 @@ pub struct KeepOutBore {
     pub z_max_mm: f64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct VerifyPolicy {
@@ -220,6 +232,20 @@ pub struct VerifyPolicy {
     pub expected_gcode_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_effective_settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_multi_tool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_retract_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_volumetric_e: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_bambu_ams: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ams_max_retraction_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_conditional_m622: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub require_bgcode_crc32: bool,
 }
 
 impl Default for VerifyPolicy {
@@ -280,6 +306,13 @@ impl VerifyPolicy {
             slice_receipt_sha256: None,
             expected_gcode_sha256: None,
             expected_effective_settings_sha256: None,
+            allow_multi_tool: false,
+            firmware_retract_mm: None,
+            allow_volumetric_e: false,
+            allow_bambu_ams: false,
+            ams_max_retraction_mm: None,
+            allow_conditional_m622: false,
+            require_bgcode_crc32: true,
         }
     }
 
@@ -364,6 +397,8 @@ impl VerifyPolicy {
             || !nonneg(self.min_island_support_ratio)
             || self.min_island_support_ratio > 1.0
             || !(1..=1024).contains(&self.max_findings)
+            || self.firmware_retract_mm.is_some_and(|v| !pos(v) || v > 100.0)
+            || self.ams_max_retraction_mm.is_some_and(|v| !pos(v) || v > 500.0)
         {
             return Err("bad_policy");
         }
@@ -969,10 +1004,34 @@ pub fn verify_gcode_checked(
     Ok(verify_gcode(gcode, policy, reference))
 }
 
+/// Independently verify a Prusa Binary G-code (`.bgcode` v1) file using our
+/// `#![forbid(unsafe_code)]` pure-Rust decoder, enforcing CRC32 policy and
+/// provenance expectations (`expectedGcodeSha256`) against the decoded G-code text.
+pub fn verify_bgcode(
+    data: &[u8],
+    policy: &VerifyPolicy,
+    reference: Option<&ReferenceField>,
+) -> Result<VerifyReport> {
+    policy.validate()?;
+    let decoded = crate::bgcode::decode_with_options(
+        data,
+        crate::bgcode::DecodeOptions {
+            max_uncompressed_bytes: crate::verify_service::VERIFY_FDM_MAX_INPUT,
+            max_blocks: crate::bgcode::DEFAULT_MAX_BLOCKS,
+            require_crc32: policy.require_bgcode_crc32,
+        },
+    )?;
+    let text = decoded.gcode();
+    let mut report = verify_gcode_checked(&text, policy, reference)?;
+    report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
+    Ok(report)
+}
+
 /// Independently verify a `.gcode.3mf` package using our zero-unsafe bounded ZIP reader,
 /// cross-checking `expected_gcode_sha256` (argument and/or policy) against
-/// `Metadata/plate_1.gcode` and `policy.expected_effective_settings_sha256` against
-/// `Metadata/project_settings.config` (failing closed with `digest_mismatch` on tamper).
+/// `Metadata/plate_1.gcode` (or `Metadata/plate_1.bgcode`) and
+/// `policy.expected_effective_settings_sha256` against `Metadata/project_settings.config`
+/// (failing closed with `digest_mismatch` on tamper).
 pub fn verify_package(
     package: &[u8],
     expected_gcode_sha256: Option<&str>,
@@ -989,11 +1048,34 @@ pub fn verify_package(
     {
         return Err("invalid_output");
     }
-    let gcode_bytes = files.get("metadata/plate_1.gcode").ok_or("invalid_output")?;
-    if gcode_bytes.contains(&0) {
-        return Err("invalid_output");
-    }
-    let actual_gcode_sha = sha256(gcode_bytes);
+    let decoded_bgcode_text;
+    let (raw_member_bytes, md5_key, text): (&[u8], &str, &str) =
+        if let Some(gcode_bytes) = files.get("metadata/plate_1.gcode") {
+            if gcode_bytes.contains(&0) {
+                return Err("invalid_output");
+            }
+            let text = std::str::from_utf8(gcode_bytes).map_err(|_| "invalid_output")?;
+            (gcode_bytes.as_slice(), "metadata/plate_1.gcode.md5", text)
+        } else if let Some(bgcode_bytes) = files.get("metadata/plate_1.bgcode") {
+            let decoded = crate::bgcode::decode_with_options(
+                bgcode_bytes,
+                crate::bgcode::DecodeOptions {
+                    max_uncompressed_bytes: crate::verify_service::VERIFY_FDM_MAX_INPUT,
+                    max_blocks: crate::bgcode::DEFAULT_MAX_BLOCKS,
+                    require_crc32: policy.require_bgcode_crc32,
+                },
+            )?;
+            decoded_bgcode_text = decoded.gcode();
+            (
+                bgcode_bytes.as_slice(),
+                "metadata/plate_1.bgcode.md5",
+                decoded_bgcode_text.as_str(),
+            )
+        } else {
+            return Err("invalid_output");
+        };
+
+    let actual_gcode_sha = sha256(text.as_bytes());
     if let Some(expected) = expected_gcode_sha256
         && actual_gcode_sha != expected
     {
@@ -1010,16 +1092,15 @@ pub fn verify_package(
     {
         return Err("digest_mismatch");
     }
-    if let Some(md5_bytes) = files.get("metadata/plate_1.gcode.md5") {
+    if let Some(md5_bytes) = files.get(md5_key) {
         let declared = std::str::from_utf8(md5_bytes).map_err(|_| "invalid_output")?.trim();
         if declared.len() != 32 || !declared.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_output");
         }
-        if !declared.eq_ignore_ascii_case(&archive::md5_hex(gcode_bytes)) {
+        if !declared.eq_ignore_ascii_case(&archive::md5_hex(raw_member_bytes)) {
             return Err("digest_mismatch");
         }
     }
-    let text = std::str::from_utf8(gcode_bytes).map_err(|_| "invalid_output")?;
     let mut report = verify_gcode(text, policy, reference);
     report.effective_settings_sha256 = actual_settings_sha;
     report.slice_receipt_sha256 = policy.slice_receipt_sha256.clone();
@@ -1097,6 +1178,7 @@ enum AxisMode {
 #[derive(Clone, Copy, Debug)]
 struct CellAccum {
     volume_mm3: f64,
+    first_seg_id: u32,
     last_seg_id: u32,
     first_line: u32,
     has_non_adjacent_overlap: bool,
@@ -1115,11 +1197,19 @@ struct ModalState {
     e_mode_switched_mid_print: bool,
     e_reset_after_mode_switch: bool,
     debt_mm: f64,
-    nozzle_target_c: Option<f64>,
-    nozzle_waited_c: Option<f64>,
+    active_tool: usize,
+    tool_nozzle_target_c: [Option<f64>; 8],
+    tool_nozzle_waited_c: [Option<f64>; 8],
     bed_target_c: Option<f64>,
     bed_waited_c: Option<f64>,
+    /// Part-cooling fan PWM (`P0` / omitted `P`, or Bambu part fan `P1`).
     fan_pwm: f64,
+    /// Auxiliary cooling fan PWM (`P2`). Never overwrites `fan_pwm`.
+    aux_fan_pwm: f64,
+    /// Chamber/exhaust fan PWM (`P3`). Never overwrites `fan_pwm`.
+    chamber_fan_pwm: f64,
+    /// Any additional explicitly indexed fans (`P4+`).
+    other_fans_pwm: BTreeMap<u32, f64>,
     annotated_z_mm: Option<f64>,
     has_deposited: bool,
     first_layer_z: Option<f64>,
@@ -1135,6 +1225,80 @@ struct ModalState {
     saw_intrinsic_deficit: bool,
     first_excess_line: Option<usize>,
     first_deficit_line: Option<usize>,
+    /// Mid-print `G28` after deposition awaiting `M420 S1` / `BED_MESH_PROFILE LOAD=...`.
+    mid_print_g28_unrestored: Option<(usize, [f64; 3])>,
+    /// Mid-print `G91` entered after deposition awaiting matching `G90`.
+    mid_print_g91_open: Option<(usize, [f64; 3])>,
+    mid_print_g91_reported: bool,
+    /// Volumetric extrusion diameter (`M200 D<dia>`), `None` when linear filament mm mode active.
+    volumetric_e_diameter_mm: Option<f64>,
+    /// Bambu AMS toolchange sequence (`M620 S...` .. `M621 S...`).
+    in_ams_toolchange: bool,
+    ams_toolchange_line: Option<usize>,
+    ams_pre_debt_mm: f64,
+    ams_retract_total_mm: f64,
+    /// Bambu conditional branch (`M622` .. `M623`, fail-closed unless policy explicitly permits).
+    in_conditional_m622: bool,
+    conditional_m622_line: Option<usize>,
+    /// Count of `M400 U1` user-scheduled pause commands observed.
+    pause_events: usize,
+    /// Advisory comment-only wipe flag (`;WIPE_START`..`;WIPE_END`); NEVER waives physical checks.
+    in_wipe_comment: bool,
+    /// Continuous depositing chain tracking so closing a valid loop at its own start corner
+    /// does not falsely trip `overlapping_bead_collision`.
+    chain_active: bool,
+    chain_layer_z_um: i64,
+    chain_first_seg_id: u32,
+    chain_start_xy: [f64; 2],
+    chain_last_end_xy: [f64; 2],
+}
+
+impl ModalState {
+    #[inline]
+    fn begin_or_continue_chain(
+        &mut self,
+        layer_z_um: i64,
+        seg_id: u32,
+        dep_start: [f64; 2],
+        dep_end: [f64; 2],
+        pitch: f64,
+    ) -> Option<(u32, i32, i32)> {
+        let continues = self.chain_active
+            && self.chain_layer_z_um == layer_z_um
+            && (dep_start == self.chain_last_end_xy
+                || ((dep_start[0] - self.chain_last_end_xy[0]).abs() <= 1e-3
+                    && (dep_start[1] - self.chain_last_end_xy[1]).abs() <= 1e-3
+                    && cr_hypot(
+                        dep_start[0] - self.chain_last_end_xy[0],
+                        dep_start[1] - self.chain_last_end_xy[1],
+                    ) <= 1e-3));
+        if !continues {
+            self.chain_active = true;
+            self.chain_layer_z_um = layer_z_um;
+            self.chain_first_seg_id = seg_id;
+            self.chain_start_xy = dep_start;
+        }
+        self.chain_last_end_xy = dep_end;
+        let close_tol = pitch + 1e-6;
+        if seg_id > self.chain_first_seg_id.saturating_add(1)
+            && (dep_end[0] - self.chain_start_xy[0]).abs() <= close_tol
+            && (dep_end[1] - self.chain_start_xy[1]).abs() <= close_tol
+            && cr_hypot(
+                dep_end[0] - self.chain_start_xy[0],
+                dep_end[1] - self.chain_start_xy[1],
+            ) <= close_tol
+        {
+            let inv_pitch = 1.0 / pitch;
+            let sx = (self.chain_start_xy[0] * inv_pitch).floor() as i32;
+            let sy = (self.chain_start_xy[1] * inv_pitch).floor() as i32;
+            let first_seg = self.chain_first_seg_id;
+            // Loop is now closed; any subsequent segment starts a fresh chain.
+            self.chain_active = false;
+            Some((first_seg, sx, sy))
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for ModalState {
@@ -1152,11 +1316,15 @@ impl Default for ModalState {
             e_mode_switched_mid_print: false,
             e_reset_after_mode_switch: false,
             debt_mm: 0.0,
-            nozzle_target_c: None,
-            nozzle_waited_c: None,
+            active_tool: 0,
+            tool_nozzle_target_c: [None; 8],
+            tool_nozzle_waited_c: [None; 8],
             bed_target_c: None,
             bed_waited_c: None,
             fan_pwm: 0.0,
+            aux_fan_pwm: 0.0,
+            chamber_fan_pwm: 0.0,
+            other_fans_pwm: BTreeMap::new(),
             annotated_z_mm: None,
             has_deposited: false,
             first_layer_z: None,
@@ -1172,6 +1340,23 @@ impl Default for ModalState {
             saw_intrinsic_deficit: false,
             first_excess_line: None,
             first_deficit_line: None,
+            mid_print_g28_unrestored: None,
+            mid_print_g91_open: None,
+            mid_print_g91_reported: false,
+            volumetric_e_diameter_mm: None,
+            in_ams_toolchange: false,
+            ams_toolchange_line: None,
+            ams_pre_debt_mm: 0.0,
+            ams_retract_total_mm: 0.0,
+            in_conditional_m622: false,
+            conditional_m622_line: None,
+            pause_events: 0,
+            in_wipe_comment: false,
+            chain_active: false,
+            chain_layer_z_um: 0,
+            chain_first_seg_id: 0,
+            chain_start_xy: [0.0, 0.0],
+            chain_last_end_xy: [0.0, 0.0],
         }
     }
 }
@@ -1241,6 +1426,7 @@ impl<'a> VerifierCtx<'a> {
                                 {
                                     c.has_non_adjacent_overlap = true;
                                 }
+                                c.first_seg_id = c.first_seg_id.min(v.first_seg_id);
                                 c.last_seg_id = c.last_seg_id.max(v.last_seg_id);
                                 c.first_line = c.first_line.min(v.first_line);
                             })
@@ -1713,6 +1899,12 @@ fn run_verifier(
             if let Some(z) = parse_comment_z(cm) {
                 state.annotated_z_mm = Some(z);
             }
+            let cm_trim = cm.trim();
+            if cm_trim.eq_ignore_ascii_case("WIPE_START") {
+                state.in_wipe_comment = true;
+            } else if cm_trim.eq_ignore_ascii_case("WIPE_END") {
+                state.in_wipe_comment = false;
+            }
         }
         let clean = match strip_checksum_and_line_num(code_part) {
             Ok(s) => s,
@@ -1740,22 +1932,10 @@ fn run_verifier(
         let b0 = cmd.as_bytes()[0].to_ascii_uppercase();
         match b0 {
             b'G' => handle_g_command(cmd, words, line_no, filament_area, &mut state, &mut ctx),
-            b'M' => handle_m_command(cmd, words, line_no, &mut state, &mut ctx),
-            b'T' => {
-                if cmd_eq(cmd, "T0") {
-                    // Single active extruder T0 supported.
-                } else {
-                    ctx.record(Finding {
-                        check: CheckId::ModalCoverage,
-                        severity: Verdict::Unknown,
-                        code: "unsupported_tool".to_owned(),
-                        line: line_no,
-                        message: format!("Unsupported tool selection '{cmd}'"),
-                        position_xyz_mm: Some([state.x, state.y, state.z]),
-                        observed: None,
-                        limit: None,
-                    });
-                }
+            b'M' => handle_m_command(cmd, words, line_no, filament_area, &mut state, &mut ctx),
+            b'T' => handle_t_command(cmd, line_no, &mut state, &mut ctx),
+            _ if cmd_eq(cmd, "BED_MESH_PROFILE") => {
+                handle_bed_mesh_profile(words, line_no, &mut state, &mut ctx);
             }
             _ => {
                 ctx.record(Finding {
@@ -1770,6 +1950,58 @@ fn run_verifier(
                 });
             }
         }
+    }
+
+    // End-of-program modal & safety hazard checks:
+    if let Some((g28_line, pos)) = state.mid_print_g28_unrestored.take() {
+        ctx.record(Finding {
+            check: CheckId::ZHeightIntegrity,
+            severity: Verdict::Fail,
+            code: "mid_print_g28_mesh_wipe".to_owned(),
+            line: g28_line,
+            message: "Mid-print G28 homing executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
+            position_xyz_mm: Some(pos),
+            observed: None,
+            limit: None,
+        });
+    }
+    if let Some((g91_line, pos)) = state.mid_print_g91_open
+        && !state.mid_print_g91_reported
+    {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "unclosed_g91_modal_leak".to_owned(),
+            line: g91_line,
+            message: "Mid-print G91 relative positioning remained unclosed at end of program without matching G90".to_owned(),
+            position_xyz_mm: Some(pos),
+            observed: None,
+            limit: None,
+        });
+    }
+    if state.in_ams_toolchange {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "unclosed_ams_toolchange".to_owned(),
+            line: state.ams_toolchange_line.unwrap_or(lines_parsed),
+            message: "Bambu AMS M620 toolchange block remained unclosed without matching M621".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+    }
+    if state.in_conditional_m622 {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "unclosed_conditional_m622".to_owned(),
+            line: state.conditional_m622_line.unwrap_or(lines_parsed),
+            message: "Conditional M622 block remained unclosed without matching M623".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
     }
 
     // Flush final active layer.
@@ -1890,6 +2122,426 @@ fn run_verifier(
     Ok((report, retained_layers))
 }
 
+#[inline]
+fn raw_delta_e_to_linear_mm(raw_delta_e: f64, state: &ModalState) -> f64 {
+    if let Some(d_vol) = state.volumetric_e_diameter_mm {
+        let r = 0.5 * d_vol;
+        let vol_area = PI * r * r;
+        raw_delta_e / vol_area
+    } else {
+        raw_delta_e
+    }
+}
+
+fn parse_tool_index(word: &str) -> std::result::Result<usize, (&'static str, Verdict)> {
+    let val = parse_word_f64(word).map_err(|code| (code, Verdict::Fail))?;
+    if val >= 0.0 && val <= 7.0 && (val - val.round()).abs() < 1e-9 {
+        Ok(val.round() as usize)
+    } else {
+        Err(("unsupported_tool", Verdict::Unknown))
+    }
+}
+
+fn handle_t_command(
+    cmd: &str,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    match parse_tool_index(cmd) {
+        Ok(0) => {
+            state.active_tool = 0;
+            state.chain_active = false;
+        }
+        Ok(idx) if ctx.policy.allow_multi_tool => {
+            state.active_tool = idx;
+            state.chain_active = false;
+        }
+        Ok(_) => {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_tool".to_owned(),
+                line: line_no,
+                message: format!("Unsupported tool selection '{cmd}' (allowMultiTool is false)"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+        }
+        Err((code, severity)) => {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity,
+                code: code.to_owned(),
+                line: line_no,
+                message: format!("Unsupported tool selection '{cmd}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+        }
+    }
+}
+
+fn handle_bed_mesh_profile<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    let mut recognized = false;
+    let mut loaded = false;
+    for w in words {
+        if let Some((k, v)) = w.split_once('=') {
+            if k.eq_ignore_ascii_case("LOAD") && !v.is_empty() {
+                recognized = true;
+                loaded = true;
+            } else if (k.eq_ignore_ascii_case("SAVE") || k.eq_ignore_ascii_case("REMOVE"))
+                && !v.is_empty()
+            {
+                recognized = true;
+            } else {
+                recognized = false;
+                break;
+            }
+        } else if w.eq_ignore_ascii_case("CLEAR") {
+            recognized = true;
+        } else {
+            recognized = false;
+            break;
+        }
+    }
+    if !recognized {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unsupported_macro".to_owned(),
+            line: line_no,
+            message: "Unsupported BED_MESH_PROFILE parameter".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+    if loaded {
+        state.mid_print_g28_unrestored = None;
+    }
+}
+
+#[inline]
+fn check_depositing_modal_hazards(
+    line_no: usize,
+    pos_xyz: [f64; 3],
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    if state.mid_print_g28_unrestored.is_none()
+        && state.mid_print_g91_open.is_none()
+        && !state.in_conditional_m622
+    {
+        return;
+    }
+    if let Some((g28_line, _)) = state.mid_print_g28_unrestored.take() {
+        ctx.record(Finding {
+            check: CheckId::ZHeightIntegrity,
+            severity: Verdict::Fail,
+            code: "mid_print_g28_mesh_wipe".to_owned(),
+            line: g28_line,
+            message: format!(
+                "Mid-print G28 homing at line {g28_line} wiped bed mesh before deposition resumed at line {line_no} without M420 S1 / BED_MESH_PROFILE restore"
+            ),
+            position_xyz_mm: Some(pos_xyz),
+            observed: None,
+            limit: None,
+        });
+    }
+    if let Some((g91_line, _)) = state.mid_print_g91_open
+        && !state.mid_print_g91_reported
+    {
+        state.mid_print_g91_reported = true;
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "unclosed_g91_modal_leak".to_owned(),
+            line: g91_line,
+            message: format!(
+                "Mid-print G91 relative positioning at line {g91_line} remained unclosed during deposition at line {line_no} without matching G90"
+            ),
+            position_xyz_mm: Some(pos_xyz),
+            observed: None,
+            limit: None,
+        });
+    }
+    if state.in_conditional_m622 {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "conditional_branch_deposition".to_owned(),
+            line: line_no,
+            message: "Material deposition inside conditional M622..M623 branch is forbidden".to_owned(),
+            position_xyz_mm: Some(pos_xyz),
+            observed: None,
+            limit: None,
+        });
+    }
+}
+
+fn handle_g10<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    let mut p_word: Option<&'a str> = None;
+    let mut s_arg: Option<f64> = None;
+    let mut r_arg: Option<f64> = None;
+    let mut l_arg: Option<f64> = None;
+    let mut unsupported: Option<&'a str> = None;
+
+    for w in words {
+        let ch = w.as_bytes()[0].to_ascii_uppercase();
+        if ch == b'P' {
+            p_word = Some(w);
+            continue;
+        }
+        let val = match parse_word_f64(w) {
+            Ok(v) => v,
+            Err(code) => {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: format!("Malformed G10 parameter '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        };
+        match ch {
+            b'S' => s_arg = Some(val),
+            b'R' => r_arg = Some(val),
+            b'L' => l_arg = Some(val),
+            _ => unsupported = Some(w),
+        }
+    }
+
+    // CNC work-offset G10 L2 / L20 is always fail-closed Unknown.
+    if l_arg.is_some() {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unsupported_gcode".to_owned(),
+            line: line_no,
+            message: "Unsupported CNC work-offset G10 L command".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+
+    if let Some(bad) = unsupported {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unsupported_g10_param".to_owned(),
+            line: line_no,
+            message: format!("Unsupported G10 parameter '{bad}'"),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+
+    // RepRapFirmware `G10 P<tool> [S<active>] [R<standby>]` or `G10 R<standby>`:
+    // sets per-tool target temperature and is NEVER treated as firmware retraction.
+    if p_word.is_some() || r_arg.is_some() {
+        let target_tool = if let Some(pw) = p_word {
+            match parse_tool_index(pw) {
+                Ok(idx) => {
+                    if idx > 0 && !ctx.policy.allow_multi_tool {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Unknown,
+                            code: "unsupported_tool".to_owned(),
+                            line: line_no,
+                            message: format!("Unsupported multi-extruder G10 tool '{pw}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                    }
+                    idx
+                }
+                Err((code, severity)) => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity,
+                        code: code.to_owned(),
+                        line: line_no,
+                        message: format!("Invalid G10 tool parameter '{pw}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+            }
+        } else {
+            state.active_tool
+        };
+        if let Some(s) = s_arg {
+            // RRF uses S-273.15 / S-274 (absolute zero) to turn a tool heater off.
+            let effective_c = if s < 0.0 { 0.0 } else { s };
+            state.tool_nozzle_target_c[target_tool] = Some(effective_c);
+            if effective_c < ctx.policy.min_extrusion_temp_c {
+                state.tool_nozzle_waited_c[target_tool] = Some(effective_c);
+            } else if let Some(waited) = state.tool_nozzle_waited_c[target_tool] {
+                state.tool_nozzle_waited_c[target_tool] = Some(waited.min(effective_c));
+            }
+        }
+        return;
+    }
+
+    // Marlin firmware retraction `G10` (or `G10 S0`/`G10 S1`):
+    let Some(retract_mm) = ctx.policy.firmware_retract_mm else {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unconfigured_firmware_retract".to_owned(),
+            line: line_no,
+            message: "Firmware retraction G10 requires explicit policy firmwareRetractMm".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    };
+    let (new_debt, _) = match consume_retraction(state.debt_mm, -retract_mm) {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    state.debt_mm = new_debt;
+    if state.in_ams_toolchange {
+        state.ams_retract_total_mm += retract_mm;
+        let ams_limit = ctx.policy.ams_max_retraction_mm.unwrap_or(50.0);
+        if state.ams_retract_total_mm > ams_limit + 1e-6 {
+            ctx.record(Finding {
+                check: CheckId::RetractionReset,
+                severity: Verdict::Fail,
+                code: "excessive_retraction".to_owned(),
+                line: line_no,
+                message: format!(
+                    "AMS retraction {:.3} mm exceeds limit {:.3} mm",
+                    state.ams_retract_total_mm, ams_limit
+                ),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(state.ams_retract_total_mm),
+                limit: Some(ams_limit),
+            });
+        }
+    } else if state.debt_mm > ctx.policy.max_retraction_mm + 1e-6 {
+        ctx.record(Finding {
+            check: CheckId::RetractionReset,
+            severity: Verdict::Fail,
+            code: "excessive_retraction".to_owned(),
+            line: line_no,
+            message: format!(
+                "Firmware retraction debt {:.3} mm exceeds limit {:.3} mm",
+                state.debt_mm, ctx.policy.max_retraction_mm
+            ),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: Some(state.debt_mm),
+            limit: Some(ctx.policy.max_retraction_mm),
+        });
+    }
+}
+
+fn handle_g11<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    filament_area: f64,
+    state: &mut ModalState,
+    ctx: &mut VerifierCtx<'_>,
+) {
+    for w in words {
+        if w.as_bytes()[0].to_ascii_uppercase() == b'S' {
+            if let Err(code) = parse_word_f64(w) {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: code.to_owned(),
+                    line: line_no,
+                    message: format!("Malformed G11 parameter '{w}'"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+        } else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_g11_param".to_owned(),
+                line: line_no,
+                message: format!("Unsupported G11 parameter '{w}'"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        }
+    }
+
+    let Some(retract_mm) = ctx.policy.firmware_retract_mm else {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Unknown,
+            code: "unconfigured_firmware_retract".to_owned(),
+            line: line_no,
+            message: "Firmware unretraction G11 requires explicit policy firmwareRetractMm".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    };
+
+    let (new_debt, deposited_e) = match consume_retraction(state.debt_mm, retract_mm) {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    state.debt_mm = new_debt;
+    if deposited_e > 1e-6 {
+        check_extrusion_mode_and_thermal(line_no, deposited_e, false, state, ctx);
+        let vol = filament_area * deposited_e;
+        if state.has_deposited && deposited_e > ctx.policy.max_stationary_extrusion_mm + 1e-6 {
+            ctx.record(Finding {
+                check: CheckId::RetractionReset,
+                severity: Verdict::Fail,
+                code: "stationary_over_unretraction".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Firmware unretraction G11 deposited {deposited_e:.3} mm beyond debt (limit {:.3} mm)",
+                    ctx.policy.max_stationary_extrusion_mm
+                ),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(deposited_e),
+                limit: Some(ctx.policy.max_stationary_extrusion_mm),
+            });
+        }
+        state.total_deposited_e += deposited_e;
+        state.total_volume_mm3 += vol;
+    }
+}
+
 fn handle_g_command<'a>(
     cmd: &str,
     words: impl Iterator<Item = &'a str>,
@@ -1903,8 +2555,14 @@ fn handle_g_command<'a>(
     } else if cmd_eq(cmd, "G2") || cmd_eq(cmd, "G3") || cmd_eq(cmd, "G02") || cmd_eq(cmd, "G03") {
         let ccw = cmd_eq(cmd, "G3") || cmd_eq(cmd, "G03");
         handle_arc_move(ccw, words, line_no, filament_area, state, ctx);
+    } else if cmd_eq(cmd, "G10") {
+        handle_g10(words, line_no, state, ctx);
+    } else if cmd_eq(cmd, "G11") {
+        handle_g11(words, line_no, filament_area, state, ctx);
     } else if cmd_eq(cmd, "G90") {
         state.xyz_mode = AxisMode::Absolute;
+        state.mid_print_g91_open = None;
+        state.mid_print_g91_reported = false;
         if ctx.policy.dialect == Dialect::Marlin {
             // Marlin G90 switches ALL axes including E to absolute. If M83 was previously
             // explicitly active, flag drift unless M82/M83 is re-issued before next E move.
@@ -1913,6 +2571,10 @@ fn handle_g_command<'a>(
         }
     } else if cmd_eq(cmd, "G91") {
         state.xyz_mode = AxisMode::Relative;
+        if state.has_deposited && state.mid_print_g91_open.is_none() {
+            state.mid_print_g91_open = Some((line_no, [state.x, state.y, state.z]));
+            state.mid_print_g91_reported = false;
+        }
         if ctx.policy.dialect == Dialect::Marlin {
             state.e_mode_drifted_by_g90_g91 = state.explicit_e_mode == Some(AxisMode::Absolute);
             state.e_mode = Some(AxisMode::Relative);
@@ -1947,11 +2609,27 @@ fn handle_g_command<'a>(
                 }
             }
         }
+        state.chain_active = false;
+        if state.has_deposited {
+            if let Some((prev_line, prev_pos)) = state.mid_print_g28_unrestored.take() {
+                ctx.record(Finding {
+                    check: CheckId::ZHeightIntegrity,
+                    severity: Verdict::Fail,
+                    code: "mid_print_g28_mesh_wipe".to_owned(),
+                    line: prev_line,
+                    message: "Mid-print G28 homing executed after deposition without subsequent bed-mesh restore (M420 S1 / BED_MESH_PROFILE)".to_owned(),
+                    position_xyz_mm: Some(prev_pos),
+                    observed: None,
+                    limit: None,
+                });
+            }
+            state.mid_print_g28_unrestored = Some((line_no, [state.x, state.y, state.z]));
+        }
         if !any_axis || saw_x { state.x = 0.0; }
         if !any_axis || saw_y { state.y = 0.0; }
         if !any_axis || saw_z { state.z = 0.0; }
     } else {
-        // G20 (inches), G18/G19 (non-XY), G10/G11 (firmware retract), G90.1, G29, etc.
+        // G20 (inches), G18/G19 (non-XY), G90.1, G29, etc.
         ctx.record(Finding {
             check: CheckId::ModalCoverage,
             severity: Verdict::Unknown,
@@ -1969,6 +2647,7 @@ fn handle_m_command<'a>(
     cmd: &str,
     words: impl Iterator<Item = &'a str>,
     line_no: usize,
+    _filament_area: f64,
     state: &mut ModalState,
     ctx: &mut VerifierCtx<'_>,
 ) {
@@ -1983,6 +2662,7 @@ fn handle_m_command<'a>(
         state.e_mode_drifted_by_g90_g91 = false;
     } else if cmd_eq(cmd, "M104") || cmd_eq(cmd, "M109") || cmd_eq(cmd, "M140") || cmd_eq(cmd, "M190") {
         let mut temp = None;
+        let mut tool_opt: Option<usize> = None;
         for w in words {
             match w.as_bytes()[0].to_ascii_uppercase() {
                 b'S' | b'R' => match parse_word_f64(w) {
@@ -2001,34 +2681,51 @@ fn handle_m_command<'a>(
                         return;
                     }
                 },
-                b'T' if w.eq_ignore_ascii_case("T0") => {}
-                b'T' => {
-                    ctx.record(Finding {
-                        check: CheckId::ModalCoverage,
-                        severity: Verdict::Unknown,
-                        code: "unsupported_tool".to_owned(),
-                        line: line_no,
-                        message: format!("Unsupported multi-extruder heater '{w}'"),
-                        position_xyz_mm: Some([state.x, state.y, state.z]),
-                        observed: None,
-                        limit: None,
-                    });
-                    return;
-                }
+                b'T' => match parse_tool_index(w) {
+                    Ok(idx) => {
+                        tool_opt = Some(idx);
+                        if idx > 0 && !ctx.policy.allow_multi_tool {
+                            ctx.record(Finding {
+                                check: CheckId::ModalCoverage,
+                                severity: Verdict::Unknown,
+                                code: "unsupported_tool".to_owned(),
+                                line: line_no,
+                                message: format!("Unsupported multi-extruder heater '{w}'"),
+                                position_xyz_mm: Some([state.x, state.y, state.z]),
+                                observed: None,
+                                limit: None,
+                            });
+                        }
+                    }
+                    Err((code, severity)) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Unsupported multi-extruder heater '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
                 _ => {}
             }
         }
         let Some(t) = temp else { return };
+        let target_tool = tool_opt.unwrap_or(state.active_tool);
         if cmd_eq(cmd, "M104") {
-            state.nozzle_target_c = Some(t);
+            state.tool_nozzle_target_c[target_tool] = Some(t);
             if t < ctx.policy.min_extrusion_temp_c {
-                state.nozzle_waited_c = Some(t);
-            } else if let Some(waited) = state.nozzle_waited_c {
-                state.nozzle_waited_c = Some(waited.min(t));
+                state.tool_nozzle_waited_c[target_tool] = Some(t);
+            } else if let Some(waited) = state.tool_nozzle_waited_c[target_tool] {
+                state.tool_nozzle_waited_c[target_tool] = Some(waited.min(t));
             }
         } else if cmd_eq(cmd, "M109") {
-            state.nozzle_target_c = Some(t);
-            state.nozzle_waited_c = Some(t);
+            state.tool_nozzle_target_c[target_tool] = Some(t);
+            state.tool_nozzle_waited_c[target_tool] = Some(t);
         } else if cmd_eq(cmd, "M140") {
             state.bed_target_c = Some(t);
             if let Some(waited) = state.bed_waited_c {
@@ -2038,16 +2735,542 @@ fn handle_m_command<'a>(
             state.bed_target_c = Some(t);
             state.bed_waited_c = Some(t);
         }
-    } else if cmd_eq(cmd, "M106") {
+    } else if cmd_eq(cmd, "M116") {
+        // RepRapFirmware wait for configured temperatures to be reached.
+        let mut p_tool: Option<usize> = None;
         for w in words {
-            if w.as_bytes()[0].to_ascii_uppercase() == b'S' {
-                if let Ok(v) = parse_word_f64(w) {
-                    state.fan_pwm = v;
+            match w.as_bytes()[0].to_ascii_uppercase() {
+                b'P' => match parse_tool_index(w) {
+                    Ok(idx) => {
+                        if idx > 0 && !ctx.policy.allow_multi_tool {
+                            ctx.record(Finding {
+                                check: CheckId::ModalCoverage,
+                                severity: Verdict::Unknown,
+                                code: "unsupported_tool".to_owned(),
+                                line: line_no,
+                                message: format!("Unsupported multi-extruder M116 tool '{w}'"),
+                                position_xyz_mm: Some([state.x, state.y, state.z]),
+                                observed: None,
+                                limit: None,
+                            });
+                        }
+                        p_tool = Some(idx);
+                    }
+                    Err((code, severity)) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Invalid M116 tool parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                b'S' | b'H' | b'C' => {
+                    if let Err(code) = parse_word_f64(w) {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M116 parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                }
+                _ => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_mcode".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported M116 parameter '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
                 }
             }
         }
+        if let Some(idx) = p_tool {
+            if let Some(t) = state.tool_nozzle_target_c[idx] {
+                state.tool_nozzle_waited_c[idx] = Some(t);
+            }
+        } else {
+            for idx in 0..8 {
+                if let Some(t) = state.tool_nozzle_target_c[idx] {
+                    state.tool_nozzle_waited_c[idx] = Some(t);
+                }
+            }
+            if let Some(b) = state.bed_target_c {
+                state.bed_waited_c = Some(b);
+            }
+        }
+    } else if cmd_eq(cmd, "M106") {
+        let mut p_idx: Option<u32> = None;
+        let mut s_val: Option<f64> = None;
+        for w in words {
+            match w.as_bytes()[0].to_ascii_uppercase() {
+                b'P' => match parse_word_f64(w) {
+                    Ok(v) if v >= 0.0 && v <= 255.0 && (v - v.round()).abs() < 1e-9 => {
+                        p_idx = Some(v.round() as u32);
+                    }
+                    Ok(_) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: "invalid_fan_index".to_owned(),
+                            line: line_no,
+                            message: format!("Invalid M106 fan index '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                    Err(code) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M106 fan index '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                b'S' => match parse_word_f64(w) {
+                    Ok(v) if v >= 0.0 => s_val = Some(v),
+                    Ok(_) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: "invalid_fan_speed".to_owned(),
+                            line: line_no,
+                            message: format!("Negative M106 fan speed '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                    Err(code) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M106 fan speed '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                _ => {}
+            }
+        }
+        let pwm = s_val.unwrap_or(255.0);
+        // Isolate part-cooling fan (P0 / omitted P; Bambu P1) from aux (P2) and chamber (P3).
+        match p_idx {
+            None | Some(0) | Some(1) => state.fan_pwm = pwm,
+            Some(2) => state.aux_fan_pwm = pwm,
+            Some(3) => state.chamber_fan_pwm = pwm,
+            Some(other) => {
+                state.other_fans_pwm.insert(other, pwm);
+            }
+        }
     } else if cmd_eq(cmd, "M107") {
-        state.fan_pwm = 0.0;
+        let mut p_idx: Option<u32> = None;
+        for w in words {
+            if w.as_bytes()[0].to_ascii_uppercase() == b'P' {
+                match parse_word_f64(w) {
+                    Ok(v) if v >= 0.0 && v <= 255.0 && (v - v.round()).abs() < 1e-9 => {
+                        p_idx = Some(v.round() as u32);
+                    }
+                    Ok(_) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: "invalid_fan_index".to_owned(),
+                            line: line_no,
+                            message: format!("Invalid M107 fan index '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                    Err(code) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M107 fan index '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        match p_idx {
+            None | Some(0) | Some(1) => state.fan_pwm = 0.0,
+            Some(2) => state.aux_fan_pwm = 0.0,
+            Some(3) => state.chamber_fan_pwm = 0.0,
+            Some(other) => {
+                state.other_fans_pwm.insert(other, 0.0);
+            }
+        }
+    } else if cmd_eq(cmd, "M200") {
+        let mut d_arg: Option<f64> = None;
+        let mut s_arg: Option<f64> = None;
+        for w in words {
+            let ch = w.as_bytes()[0].to_ascii_uppercase();
+            match ch {
+                b'D' | b'S' => {
+                    let val = match parse_word_f64(w) {
+                        Ok(v) => v,
+                        Err(code) => {
+                            ctx.record(Finding {
+                                check: CheckId::ModalCoverage,
+                                severity: Verdict::Fail,
+                                code: code.to_owned(),
+                                line: line_no,
+                                message: format!("Malformed M200 parameter '{w}'"),
+                                position_xyz_mm: Some([state.x, state.y, state.z]),
+                                observed: None,
+                                limit: None,
+                            });
+                            return;
+                        }
+                    };
+                    if ch == b'D' {
+                        d_arg = Some(val);
+                    } else {
+                        s_arg = Some(val);
+                    }
+                }
+                b'T' => match parse_tool_index(w) {
+                    Ok(idx) if idx == 0 || ctx.policy.allow_multi_tool => {}
+                    Ok(_) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Unknown,
+                            code: "unsupported_tool".to_owned(),
+                            line: line_no,
+                            message: format!("Unsupported M200 tool '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                    Err((code, severity)) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Unsupported M200 tool '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                _ => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_mcode".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported M200 parameter '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+            }
+        }
+        if let Some(d) = d_arg
+            && (d < 0.0 || d > 10.0)
+        {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "invalid_volumetric_diameter".to_owned(),
+                line: line_no,
+                message: format!("Invalid M200 volumetric filament diameter D={d}"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: Some(d),
+                limit: Some(10.0),
+            });
+            return;
+        }
+        if d_arg == Some(0.0) || s_arg == Some(0.0) {
+            if let Some(old_d) = state.volumetric_e_diameter_mm.take()
+                && state.e_mode == Some(AxisMode::Absolute)
+            {
+                let old_area = PI * (0.5 * old_d) * (0.5 * old_d);
+                state.e /= old_area;
+            }
+        } else if let Some(d) = d_arg {
+            if !ctx.policy.allow_volumetric_e {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Unknown,
+                    code: "volumetric_extrusion_not_allowed".to_owned(),
+                    line: line_no,
+                    message: format!("Volumetric extrusion M200 D{d} requires policy allowVolumetricE"),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: Some(d),
+                    limit: None,
+                });
+                return;
+            }
+            if state.volumetric_e_diameter_mm.is_none() && state.e_mode == Some(AxisMode::Absolute) {
+                let new_area = PI * (0.5 * d) * (0.5 * d);
+                state.e *= new_area;
+            }
+            state.volumetric_e_diameter_mm = Some(d);
+        } else {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_mcode".to_owned(),
+                line: line_no,
+                message: "M200 requires explicit D<diameter> or S0".to_owned(),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+        }
+    } else if cmd_eq(cmd, "M400") {
+        for w in words {
+            match w.as_bytes()[0].to_ascii_uppercase() {
+                b'U' => match parse_word_f64(w) {
+                    Ok(u) if (u - 1.0).abs() < 1e-6 => {
+                        // BambuStudio user-scheduled print pause (`M400 U1`).
+                        state.pause_events += 1;
+                        state.chain_active = false;
+                    }
+                    Ok(u) if u.abs() < 1e-6 => {}
+                    Ok(_) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Unknown,
+                            code: "unsupported_mcode".to_owned(),
+                            line: line_no,
+                            message: format!("Unsupported M400 parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                    Err(code) => {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M400 parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                },
+                b'S' | b'P' => {
+                    if let Err(code) = parse_word_f64(w) {
+                        ctx.record(Finding {
+                            check: CheckId::ModalCoverage,
+                            severity: Verdict::Fail,
+                            code: code.to_owned(),
+                            line: line_no,
+                            message: format!("Malformed M400 parameter '{w}'"),
+                            position_xyz_mm: Some([state.x, state.y, state.z]),
+                            observed: None,
+                            limit: None,
+                        });
+                        return;
+                    }
+                }
+                _ => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_mcode".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported M400 parameter '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+            }
+        }
+    } else if cmd_eq(cmd, "M420") {
+        // Marlin bed-leveling state / mesh restore (`M420 S1` / `M420 L<slot>`).
+        let mut s_arg: Option<f64> = None;
+        let mut l_arg: Option<f64> = None;
+        for w in words {
+            let ch = w.as_bytes()[0].to_ascii_uppercase();
+            match ch {
+                b'S' | b'Z' | b'L' | b'T' | b'V' | b'C' | b'E' => {
+                    if w.len() > 1 {
+                        let val = match parse_word_f64(w) {
+                            Ok(v) => v,
+                            Err(code) => {
+                                ctx.record(Finding {
+                                    check: CheckId::ModalCoverage,
+                                    severity: Verdict::Fail,
+                                    code: code.to_owned(),
+                                    line: line_no,
+                                    message: format!("Malformed M420 parameter '{w}'"),
+                                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                                    observed: None,
+                                    limit: None,
+                                });
+                                return;
+                            }
+                        };
+                        if ch == b'S' {
+                            s_arg = Some(val);
+                        } else if ch == b'L' {
+                            l_arg = Some(val);
+                        }
+                    }
+                }
+                _ => {
+                    ctx.record(Finding {
+                        check: CheckId::ModalCoverage,
+                        severity: Verdict::Unknown,
+                        code: "unsupported_mcode".to_owned(),
+                        line: line_no,
+                        message: format!("Unsupported M420 parameter '{w}'"),
+                        position_xyz_mm: Some([state.x, state.y, state.z]),
+                        observed: None,
+                        limit: None,
+                    });
+                    return;
+                }
+            }
+        }
+        if s_arg.is_some_and(|s| s >= 1.0) || l_arg.is_some() {
+            state.mid_print_g28_unrestored = None;
+        }
+    } else if cmd_eq(cmd, "M620")
+        || cmd_eq(cmd, "M620.1")
+        || cmd_eq(cmd, "M620.3")
+        || cmd_eq(cmd, "M620.11")
+        || cmd_eq(cmd, "M621")
+    {
+        if !ctx.policy.allow_bambu_ams {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "unsupported_mcode".to_owned(),
+                line: line_no,
+                message: format!("Bambu AMS command '{cmd}' requires policy allowBambuAms"),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        }
+        if cmd_eq(cmd, "M620") {
+            let has_slot = words.into_iter().any(|w| {
+                matches!(w.as_bytes().first(), Some(b'S' | b's'))
+            });
+            if has_slot {
+                if !state.in_ams_toolchange {
+                    state.ams_pre_debt_mm = state.debt_mm;
+                    state.ams_retract_total_mm = 0.0;
+                }
+                state.in_ams_toolchange = true;
+                state.ams_toolchange_line = Some(line_no);
+                state.chain_active = false;
+            }
+        } else if cmd_eq(cmd, "M621") {
+            if !state.in_ams_toolchange {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: "unmatched_ams_m621".to_owned(),
+                    line: line_no,
+                    message: "Bambu AMS M621 without matching M620 toolchange start".to_owned(),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+            state.in_ams_toolchange = false;
+            state.ams_toolchange_line = None;
+            // New AMS filament is reloaded to hotend; cap any AMS unload debt back to pre-AMS state.
+            state.debt_mm = state.debt_mm.min(state.ams_pre_debt_mm);
+            state.ams_retract_total_mm = 0.0;
+            state.chain_active = false;
+        }
+    } else if cmd_eq(cmd, "M622") || cmd_eq(cmd, "M622.1") || cmd_eq(cmd, "M623") {
+        if !ctx.policy.allow_conditional_m622 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Unknown,
+                code: "conditional_gcode_branch".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Conditional G-code branch '{cmd}' fails closed unless policy allowConditionalM622 is enabled"
+                ),
+                position_xyz_mm: Some([state.x, state.y, state.z]),
+                observed: None,
+                limit: None,
+            });
+            return;
+        }
+        if cmd_eq(cmd, "M622") {
+            state.in_conditional_m622 = true;
+            state.conditional_m622_line = Some(line_no);
+            state.chain_active = false;
+        } else if cmd_eq(cmd, "M623") {
+            if !state.in_conditional_m622 {
+                ctx.record(Finding {
+                    check: CheckId::ModalCoverage,
+                    severity: Verdict::Fail,
+                    code: "unmatched_m623".to_owned(),
+                    line: line_no,
+                    message: "Conditional M623 end without matching M622 start".to_owned(),
+                    position_xyz_mm: Some([state.x, state.y, state.z]),
+                    observed: None,
+                    limit: None,
+                });
+                return;
+            }
+            state.in_conditional_m622 = false;
+            state.conditional_m622_line = None;
+            state.chain_active = false;
+        }
     } else if cmd_eq(cmd, "M84")
         || cmd_eq(cmd, "M18")
         || cmd_eq(cmd, "M73")
@@ -2055,12 +3278,11 @@ fn handle_m_command<'a>(
         || cmd_eq(cmd, "M203")
         || cmd_eq(cmd, "M204")
         || cmd_eq(cmd, "M205")
-        || cmd_eq(cmd, "M400")
         || cmd_eq(cmd, "M900")
     {
         // Supported planner / sync / progress metadata commands.
     } else {
-        // M200 (volumetric), M220 (feed override), M221 (flow override), M207/M208, M600, etc.
+        // M220 (feed override), M221 (flow override), M207/M208, M600, etc. MUST stay Unknown!
         ctx.record(Finding {
             check: CheckId::ModalCoverage,
             severity: Verdict::Unknown,
@@ -2099,9 +3321,18 @@ fn handle_g92<'a>(
             }
         };
         match w.as_bytes()[0].to_ascii_uppercase() {
-            b'X' => state.x = val,
-            b'Y' => state.y = val,
-            b'Z' => state.z = val,
+            b'X' => {
+                state.x = val;
+                state.chain_active = false;
+            }
+            b'Y' => {
+                state.y = val;
+                state.chain_active = false;
+            }
+            b'Z' => {
+                state.z = val;
+                state.chain_active = false;
+            }
             b'E' => {
                 state.e = val;
                 if state.e_mode_switched_mid_print {
@@ -2185,7 +3416,8 @@ fn check_extrusion_mode_and_thermal(
     if delta_e > 1e-6 {
         let min_t = ctx.policy.min_extrusion_temp_c;
         let max_t = ctx.policy.max_nozzle_temp_c;
-        match (state.nozzle_target_c, state.nozzle_waited_c) {
+        let tool = state.active_tool;
+        match (state.tool_nozzle_target_c[tool], state.tool_nozzle_waited_c[tool]) {
             (Some(target), Some(waited)) if target >= min_t && waited >= min_t && target <= max_t => {}
             (Some(target), Some(waited)) if target > max_t => {
                 ctx.record(Finding {
@@ -2193,7 +3425,7 @@ fn check_extrusion_mode_and_thermal(
                     severity: Verdict::Fail,
                     code: "nozzle_overtemp".to_owned(),
                     line: line_no,
-                    message: format!("Nozzle target {target:.1} C exceeds limit {max_t:.1} C (waited {waited:.1} C)"),
+                    message: format!("Nozzle T{tool} target {target:.1} C exceeds limit {max_t:.1} C (waited {waited:.1} C)"),
                     position_xyz_mm: Some([state.x, state.y, state.z]),
                     observed: Some(target),
                     limit: Some(max_t),
@@ -2206,7 +3438,7 @@ fn check_extrusion_mode_and_thermal(
                     code: "cold_extrusion".to_owned(),
                     line: line_no,
                     message: format!(
-                        "Extrusion commanded without waiting for >= {min_t:.1} C (target={target:?}, waited={waited:?})"
+                        "Extrusion on T{tool} commanded without waiting for >= {min_t:.1} C (target={target:?}, waited={waited:?})"
                     ),
                     position_xyz_mm: Some([state.x, state.y, state.z]),
                     observed: waited.or(target),
@@ -2451,6 +3683,7 @@ fn deposit_chord_into_layer(
     volume_mm3: f64,
     seg_id: u32,
     line_no: usize,
+    closing_seam_cell: Option<(u32, i32, i32)>,
     ctx: &mut VerifierCtx<'_>,
 ) {
     let pitch = ctx.policy.cell_pitch_mm;
@@ -2463,13 +3696,20 @@ fn deposit_chord_into_layer(
             .entry(key)
             .and_modify(|cell| {
                 cell.volume_mm3 += vol;
-                if seg_id > cell.last_seg_id.saturating_add(1) {
+                let is_closing_seam = closing_seam_cell.is_some_and(|(first_seg, sx, sy)| {
+                    cell.first_seg_id == first_seg
+                        && cell.last_seg_id <= first_seg.saturating_add(1)
+                        && (ix - sx).abs() <= 1
+                        && (iy - sy).abs() <= 1
+                });
+                if !is_closing_seam && seg_id > cell.last_seg_id.saturating_add(1) {
                     cell.has_non_adjacent_overlap = true;
                 }
                 cell.last_seg_id = seg_id;
             })
             .or_insert(CellAccum {
                 volume_mm3: vol,
+                first_seg_id: seg_id,
                 last_seg_id: seg_id,
                 first_line: line_no as u32,
                 has_non_adjacent_overlap: false,
@@ -2582,7 +3822,7 @@ fn handle_linear_move<'a>(
 
     let xy_dist = cr_hypot(x1 - x0, y1 - y0);
     let dist_3d = if z1 == z0 { xy_dist } else { cr_hypot(xy_dist, z1 - z0) };
-    let delta_e = e1 - e0;
+    let delta_e = raw_delta_e_to_linear_mm(e1 - e0, state);
 
     if e_arg.is_some() {
         check_extrusion_mode_and_thermal(line_no, delta_e, xy_dist > 1e-6, state, ctx);
@@ -2611,40 +3851,64 @@ fn handle_linear_move<'a>(
     };
     state.debt_mm = new_debt;
 
-    if delta_e < -1e-6 && state.debt_mm > ctx.policy.max_retraction_mm + 1e-6 {
-        ctx.record(Finding {
-            check: CheckId::RetractionReset,
-            severity: Verdict::Fail,
-            code: "excessive_retraction".to_owned(),
-            line: line_no,
-            message: format!(
-                "Retraction debt {:.3} mm exceeds limit {:.3} mm",
-                state.debt_mm, ctx.policy.max_retraction_mm
-            ),
-            position_xyz_mm: Some([x1, y1, z1]),
-            observed: Some(state.debt_mm),
-            limit: Some(ctx.policy.max_retraction_mm),
-        });
+    if delta_e < -1e-6 {
+        if state.in_ams_toolchange && xy_dist <= 1e-6 {
+            state.ams_retract_total_mm += -delta_e;
+            let ams_limit = ctx.policy.ams_max_retraction_mm.unwrap_or(50.0);
+            if state.ams_retract_total_mm > ams_limit + 1e-6 {
+                ctx.record(Finding {
+                    check: CheckId::RetractionReset,
+                    severity: Verdict::Fail,
+                    code: "excessive_retraction".to_owned(),
+                    line: line_no,
+                    message: format!(
+                        "AMS unload retraction {:.3} mm exceeds limit {:.3} mm",
+                        state.ams_retract_total_mm, ams_limit
+                    ),
+                    position_xyz_mm: Some([x1, y1, z1]),
+                    observed: Some(state.ams_retract_total_mm),
+                    limit: Some(ams_limit),
+                });
+            }
+        } else if state.debt_mm > ctx.policy.max_retraction_mm + 1e-6 {
+            ctx.record(Finding {
+                check: CheckId::RetractionReset,
+                severity: Verdict::Fail,
+                code: "excessive_retraction".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Retraction debt {:.3} mm exceeds limit {:.3} mm",
+                    state.debt_mm, ctx.policy.max_retraction_mm
+                ),
+                position_xyz_mm: Some([x1, y1, z1]),
+                observed: Some(state.debt_mm),
+                limit: Some(ctx.policy.max_retraction_mm),
+            });
+        }
     }
 
-    // Stationary extrusion (deretract or prime blob)
+    // Stationary extrusion (deretract or prime/AMS purge)
     if xy_dist <= 1e-6 {
         if deposited_e > 1e-6 {
             let vol = filament_area * deposited_e;
             check_flow_and_bead_area(line_no, 0.0, deposited_e, vol, [x1, y1, z1], state, ctx);
-            if state.has_deposited && deposited_e > ctx.policy.max_stationary_extrusion_mm + 1e-6 {
+            let stat_limit = if state.in_ams_toolchange {
+                ctx.policy.ams_max_retraction_mm.unwrap_or(50.0)
+            } else {
+                ctx.policy.max_stationary_extrusion_mm
+            };
+            if state.has_deposited && deposited_e > stat_limit + 1e-6 {
                 ctx.record(Finding {
                     check: CheckId::RetractionReset,
                     severity: Verdict::Fail,
                     code: "stationary_over_unretraction".to_owned(),
                     line: line_no,
                     message: format!(
-                        "Stationary extrusion {deposited_e:.3} mm exceeds limit {:.3} mm (double-deretract / reset blob)",
-                        ctx.policy.max_stationary_extrusion_mm
+                        "Stationary extrusion {deposited_e:.3} mm exceeds limit {stat_limit:.3} mm (double-deretract / reset blob)"
                     ),
                     position_xyz_mm: Some([x1, y1, z1]),
                     observed: Some(deposited_e),
-                    limit: Some(ctx.policy.max_stationary_extrusion_mm),
+                    limit: Some(stat_limit),
                 });
             }
             state.total_deposited_e += deposited_e;
@@ -2677,6 +3941,8 @@ fn handle_linear_move<'a>(
     }
 
     if deposited_e <= 1e-7 {
+        // Non-depositing XY travel breaks any active continuous depositing chain.
+        state.chain_active = false;
         if let Some(f) = state.feed_mm_min {
             if f > 0.0 {
                 state.modeled_time_s += dist_3d / (f / 60.0);
@@ -2704,6 +3970,7 @@ fn handle_linear_move<'a>(
         return;
     }
 
+    check_depositing_modal_hazards(line_no, [x1, y1, z1], state, ctx);
     state.has_deposited = true;
     state.extruding_seg_id = state.extruding_seg_id.saturating_add(1);
     let seg_id = state.extruding_seg_id;
@@ -2712,10 +3979,17 @@ fn handle_linear_move<'a>(
     state.total_volume_mm3 += vol;
 
     let z_um = check_z_layer_transition(line_no, dep_z0, z1, dep_end, state, ctx);
+    let closing_seam = state.begin_or_continue_chain(
+        z_um,
+        seg_id,
+        dep_start,
+        dep_end,
+        ctx.policy.cell_pitch_mm,
+    );
     ctx.check_point_in_build_volume(line_no, [dep_start[0], dep_start[1], dep_z0]);
     ctx.check_line_bores(line_no, dep_start, dep_end, dep_z0, z1);
     check_flow_and_bead_area(line_no, dep_len, deposited_e, vol, [x1, y1, z1], state, ctx);
-    deposit_chord_into_layer(z_um, dep_start, dep_end, vol, seg_id, line_no, ctx);
+    deposit_chord_into_layer(z_um, dep_start, dep_end, vol, seg_id, line_no, closing_seam, ctx);
 }
 
 fn handle_arc_move<'a>(
@@ -2733,6 +4007,7 @@ fn handle_arc_move<'a>(
     let mut f_arg = None;
     let mut i_arg = None;
     let mut j_arg = None;
+    let mut r_arg = None;
 
     for w in words {
         let val = match parse_word_f64(w) {
@@ -2759,13 +4034,14 @@ fn handle_arc_move<'a>(
             b'F' => f_arg = Some(val),
             b'I' => i_arg = Some(val),
             b'J' => j_arg = Some(val),
+            b'R' => r_arg = Some(val),
             _ => {
                 ctx.record(Finding {
                     check: CheckId::ModalCoverage,
                     severity: Verdict::Unknown,
                     code: "unsupported_arc_word".to_owned(),
                     line: line_no,
-                    message: format!("Unsupported arc parameter '{w}' (only incremental I/J XY arcs supported)"),
+                    message: format!("Unsupported arc parameter '{w}' (only incremental I/J or signed R XY arcs supported)"),
                     position_xyz_mm: Some([state.x, state.y, state.z]),
                     observed: None,
                     limit: None,
@@ -2775,13 +4051,27 @@ fn handle_arc_move<'a>(
         }
     }
 
-    if i_arg.is_none() && j_arg.is_none() {
+    let has_ij = i_arg.is_some() || j_arg.is_some();
+    if has_ij && r_arg.is_some() {
+        ctx.record(Finding {
+            check: CheckId::ModalCoverage,
+            severity: Verdict::Fail,
+            code: "ambiguous_arc_parameters".to_owned(),
+            line: line_no,
+            message: "Arc move specifies both I/J center offsets and R radius".to_owned(),
+            position_xyz_mm: Some([state.x, state.y, state.z]),
+            observed: None,
+            limit: None,
+        });
+        return;
+    }
+    if !has_ij && r_arg.is_none() {
         ctx.record(Finding {
             check: CheckId::ModalCoverage,
             severity: Verdict::Fail,
             code: "missing_arc_center".to_owned(),
             line: line_no,
-            message: "Arc move missing I/J center offsets".to_owned(),
+            message: "Arc move missing I/J center offsets or R radius".to_owned(),
             position_xyz_mm: Some([state.x, state.y, state.z]),
             observed: None,
             limit: None,
@@ -2814,8 +4104,65 @@ fn handle_arc_move<'a>(
     let rel_e = state.e_mode == Some(AxisMode::Relative);
     let e1 = e_arg.map_or(e0, |v| if rel_e { e0 + v } else { v });
 
-    let cx = x0 + i_arg.unwrap_or(0.0);
-    let cy = y0 + j_arg.unwrap_or(0.0);
+    let (cx, cy) = if let Some(r_signed) = r_arg {
+        let r_abs = r_signed.abs();
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let chord = cr_hypot(dx, dy);
+        if !r_abs.is_finite() || r_abs <= 1e-6 || r_abs >= 10_000.0 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "invalid_arc_geometry".to_owned(),
+                line: line_no,
+                message: format!("Invalid signed R-arc radius R={r_signed:.4} mm"),
+                position_xyz_mm: Some([x0, y0, z0]),
+                observed: Some(r_abs),
+                limit: Some(10_000.0),
+            });
+            return;
+        }
+        if chord <= 1e-6 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "ambiguous_r_arc_full_circle".to_owned(),
+                line: line_no,
+                message: "Zero-chord R-format full-circle arc is geometrically ambiguous; use I/J offsets".to_owned(),
+                position_xyz_mm: Some([x0, y0, z0]),
+                observed: Some(chord),
+                limit: Some(1e-6),
+            });
+            return;
+        }
+        if 2.0 * r_abs < chord - 1e-4 {
+            ctx.record(Finding {
+                check: CheckId::ModalCoverage,
+                severity: Verdict::Fail,
+                code: "invalid_arc_geometry".to_owned(),
+                line: line_no,
+                message: format!(
+                    "Degenerate R-arc diameter 2*|R|={:.4} mm < chord {chord:.4} mm",
+                    2.0 * r_abs
+                ),
+                position_xyz_mm: Some([x0, y0, z0]),
+                observed: Some(2.0 * r_abs),
+                limit: Some(chord),
+            });
+            return;
+        }
+        let h = (r_abs * r_abs - 0.25 * chord * chord).max(0.0).sqrt();
+        let mx = 0.5 * (x0 + x1);
+        let my = 0.5 * (y0 + y1);
+        let px = -dy / chord;
+        let py = dx / chord;
+        // R > 0 selects the minor arc (<= 180 deg); R < 0 selects the major arc (>= 180 deg).
+        let side = if ccw == (r_signed > 0.0) { 1.0 } else { -1.0 };
+        (mx + side * h * px, my + side * h * py)
+    } else {
+        (x0 + i_arg.unwrap_or(0.0), y0 + j_arg.unwrap_or(0.0))
+    };
+
     let r0 = cr_hypot(x0 - cx, y0 - cy);
     let r1 = cr_hypot(x1 - cx, y1 - cy);
     if !r0.is_finite() || r0 <= 1e-6 || r0 >= 10_000.0 || (r0 - r1).abs() >= 0.05 {
@@ -2839,7 +4186,7 @@ fn handle_arc_move<'a>(
     let sweep = sign * if raw_sweep <= 1e-12 { TAU } else { raw_sweep };
     let arc_xy_len = r0 * sweep.abs();
     let arc_3d_len = if z1 == z0 { arc_xy_len } else { cr_hypot(arc_xy_len, z1 - z0) };
-    let delta_e = e1 - e0;
+    let delta_e = raw_delta_e_to_linear_mm(e1 - e0, state);
 
     if e_arg.is_some() {
         check_extrusion_mode_and_thermal(line_no, delta_e, true, state, ctx);
@@ -2890,6 +4237,7 @@ fn handle_arc_move<'a>(
     }
 
     if deposited_e <= 1e-7 {
+        state.chain_active = false;
         if let Some(f) = state.feed_mm_min {
             if f > 0.0 {
                 state.modeled_time_s += arc_3d_len / (f / 60.0);
@@ -2898,6 +4246,7 @@ fn handle_arc_move<'a>(
         return;
     }
 
+    check_depositing_modal_hazards(line_no, [x1, y1, z1], state, ctx);
     state.has_deposited = true;
     state.extruding_seg_id = state.extruding_seg_id.saturating_add(1);
     let seg_id = state.extruding_seg_id;
@@ -2924,6 +4273,13 @@ fn handle_arc_move<'a>(
         cx + r0 * cr_cos(start_angle),
         cy + r0 * cr_sin(start_angle),
     ];
+    let closing_seam = state.begin_or_continue_chain(
+        z_um,
+        seg_id,
+        prev,
+        [x1, y1],
+        ctx.policy.cell_pitch_mm,
+    );
     let chord_vol = vol / steps as f64;
     for s in 1..=steps {
         let theta = start_angle + rem_sweep * (s as f64 / steps as f64);
@@ -2933,7 +4289,7 @@ fn handle_arc_move<'a>(
             [cx + r0 * cr_cos(theta), cy + r0 * cr_sin(theta)]
         };
         if prev != next {
-            deposit_chord_into_layer(z_um, prev, next, chord_vol, seg_id, line_no, ctx);
+            deposit_chord_into_layer(z_um, prev, next, chord_vol, seg_id, line_no, closing_seam, ctx);
         }
         prev = next;
     }
@@ -3415,5 +4771,75 @@ mod tests {
         let (exc, def) = field_deviations(&nominal, &changed);
         assert!((exc - 1.0).abs() < 1e-12);
         assert!((def - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn m106_m107_isolates_part_aux_and_chamber_fan_indices() {
+        let policy = VerifyPolicy::a1_mini_pla();
+        let filament_area = policy.filament_area_mm2();
+        let mut state = ModalState::default();
+        let mut ctx = VerifierCtx::new(&policy, true);
+
+        // Omitted P sets part-cooling fan P0
+        handle_m_command("M106", ["S200"].into_iter(), 1, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 200.0);
+        assert_eq!(state.aux_fan_pwm, 0.0);
+        assert_eq!(state.chamber_fan_pwm, 0.0);
+
+        // Aux (P2) and chamber (P3) MUST NOT overwrite state.fan_pwm
+        handle_m_command("M106", ["P2", "S128"].into_iter(), 2, filament_area, &mut state, &mut ctx);
+        handle_m_command("M106", ["P3", "S64"].into_iter(), 3, filament_area, &mut state, &mut ctx);
+        handle_m_command("M106", ["P4", "S32"].into_iter(), 4, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 200.0);
+        assert_eq!(state.aux_fan_pwm, 128.0);
+        assert_eq!(state.chamber_fan_pwm, 64.0);
+        assert_eq!(state.other_fans_pwm.get(&4), Some(&32.0));
+
+        // M107 P2 / P3 only turn off aux / chamber, preserving part-cooling fan_pwm
+        handle_m_command("M107", ["P2"].into_iter(), 5, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 200.0);
+        assert_eq!(state.aux_fan_pwm, 0.0);
+        assert_eq!(state.chamber_fan_pwm, 64.0);
+
+        handle_m_command("M107", ["P3"].into_iter(), 6, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 200.0);
+        assert_eq!(state.chamber_fan_pwm, 0.0);
+
+        // Explicit P0 and Bambu P1 control part-cooling fan_pwm
+        handle_m_command("M106", ["P0", "S150"].into_iter(), 7, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 150.0);
+        handle_m_command("M106", ["P1", "S255"].into_iter(), 8, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 255.0);
+        handle_m_command("M107", ["P0"].into_iter(), 9, filament_area, &mut state, &mut ctx);
+        assert_eq!(state.fan_pwm, 0.0);
+        assert!(ctx.findings.is_empty());
+
+        // Invalid fan index fails closed
+        handle_m_command("M106", ["P-1", "S100"].into_iter(), 10, filament_area, &mut state, &mut ctx);
+        assert_eq!(ctx.checks[&CheckId::ModalCoverage], Verdict::Fail);
+    }
+
+    #[test]
+    fn policy_serialization_preserves_frozen_v1_defaults_and_validates_new_fields() {
+        let base = VerifyPolicy::a1_mini_pla();
+        let raw = serde_json::to_vec(&base).unwrap();
+        let parsed = VerifyPolicy::parse(&raw).unwrap();
+        assert_eq!(parsed, base);
+        let obj: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        // Default v1 policy omits new optional/default fields so v1 JSON stays unchanged.
+        assert!(obj.get("allowMultiTool").is_none());
+        assert!(obj.get("firmwareRetractMm").is_none());
+        assert!(obj.get("allowVolumetricE").is_none());
+        assert!(obj.get("allowBambuAms").is_none());
+        assert!(obj.get("amsMaxRetractionMm").is_none());
+        assert!(obj.get("allowConditionalM622").is_none());
+        assert!(obj.get("requireBgcodeCrc32").is_none());
+
+        // Invalid new policy bounds fail closed.
+        assert_eq!(VerifyPolicy::parse(br#"{"firmwareRetractMm": 0.0}"#), Err("bad_policy"));
+        assert_eq!(VerifyPolicy::parse(br#"{"firmwareRetractMm": -1.0}"#), Err("bad_policy"));
+        assert_eq!(VerifyPolicy::parse(br#"{"amsMaxRetractionMm": 0.0}"#), Err("bad_policy"));
+        assert_eq!(VerifyPolicy::parse(br#"{"amsMaxRetractionMm": -5.0}"#), Err("bad_policy"));
+        assert!(VerifyPolicy::parse(br#"{"firmwareRetractMm": 0.8, "allowMultiTool": true}"#).is_ok());
     }
 }

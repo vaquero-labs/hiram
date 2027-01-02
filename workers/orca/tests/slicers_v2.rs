@@ -289,6 +289,112 @@ fn bgcode_v1_rejects_crc_tamper_adler_tamper_and_expansion_bombs_fail_closed() {
 }
 
 #[test]
+fn bgcode_v1_spec_meatpack_golden_vectors_and_lab_fixtures() {
+    use std::path::Path;
+
+    // Hand-assembled Scott Mudge / Prusa `libbgcode` spec MeatPack byte stream
+    // (`EnablePacking = 0xFB`, `DisablePacking = 0xFA`, `ResetAll = 0xF9`, `QueryConfig = 0xF8`)
+    // encoding a complete, valid FDM G-code program without calling `encode_meatpack`:
+    let raw_preamble = b"G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM104 S210\nM109 S210\nG0 X80.000 Y80.000 Z0.200 F6000\n";
+    let mut spec_mp_stream = Vec::new();
+    // QueryConfig (0xF8) + raw preamble with packing disabled
+    spec_mp_stream.extend_from_slice(&[0xFF, 0xFF, 0xF8]);
+    spec_mp_stream.extend_from_slice(raw_preamble);
+    // EnablePacking (0xFB) and pack "G1 X100.000 " via exact nibbles:
+    // G=13, 1=1 -> 0x1D; ' '=11, X=14 -> 0xEB; 1=1, 0=0 -> 0x01; 0=0, '.'=10 -> 0xA0;
+    // 0=0, 0=0 -> 0x00; 0=0, ' '=11 -> 0xB0
+    spec_mp_stream.extend_from_slice(&[0xFF, 0xFF, 0xFB, 0x1D, 0xEB, 0x01, 0xA0, 0x00, 0xB0]);
+    // DisablePacking (0xFA) for remainder of move + ResetAll (0xF9)
+    spec_mp_stream.extend_from_slice(&[0xFF, 0xFF, 0xFA]);
+    spec_mp_stream.extend_from_slice(b"Y80.000 E0.69846 F3600 ; spec comment\n");
+    spec_mp_stream.extend_from_slice(&[0xFF, 0xFF, 0xF9]);
+    spec_mp_stream.extend_from_slice(
+        b"G1 X100.000 Y100.000 E0.69846\nG1 X80.000 Y100.000 E0.69846\nG1 X80.000 Y80.000 E0.69846\n",
+    );
+
+    let expected_gcode = format!(
+        "{}G1 X100.000 Y80.000 E0.69846 F3600 ; spec comment\n\
+G1 X100.000 Y100.000 E0.69846\nG1 X80.000 Y100.000 E0.69846\nG1 X80.000 Y80.000 E0.69846\n",
+        std::str::from_utf8(raw_preamble).unwrap()
+    );
+
+    fn test_crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            }
+        }
+        !crc
+    }
+
+    // Build both raw MeatPack and Deflate+MeatPack .bgcode v1 containers manually.
+    let build_container = |compression: Compression| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GCDE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // CRC32
+        let block_start = out.len();
+        let stored = match compression {
+            Compression::None => spec_mp_stream.clone(),
+            Compression::Deflate => bgcode::encode_deflate_zlib(&spec_mp_stream),
+            _ => unreachable!(),
+        };
+        out.extend_from_slice(&1u16.to_le_bytes()); // BlockType::GCode
+        out.extend_from_slice(&(compression as u16).to_le_bytes());
+        out.extend_from_slice(&(spec_mp_stream.len() as u32).to_le_bytes());
+        if compression != Compression::None {
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&1u16.to_le_bytes()); // GCodeEncoding::MeatPack
+        out.extend_from_slice(&stored);
+        let crc = test_crc32(&out[block_start..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    };
+
+    let policy = VerifyPolicy::a1_mini_pla();
+    for compression in [Compression::None, Compression::Deflate] {
+        let container = build_container(compression);
+        let decoded = bgcode::decode_with_options(
+            &container,
+            DecodeOptions { max_uncompressed_bytes: 1 << 20, max_blocks: 16, require_crc32: true },
+        )
+        .unwrap();
+        assert_eq!(decoded.gcode(), expected_gcode);
+        let report = decoded.verify_with_policy(&policy, None);
+        assert_eq!(report.verdict, Verdict::Pass, "{:#?}", report.findings);
+    }
+
+    // Cross-check compatibility against external spec-compliant lab fixtures when present.
+    for fixture in [
+        "/tmp/verge-hiram-lab/fixtures/suite_c/bgcode/bg_spec_meatpack.bgcode",
+        "/tmp/verge-hiram-lab/fixtures/suite_c/bgcode/bg_spec_deflate_meatpack.bgcode",
+    ] {
+        if Path::new(fixture).is_file() {
+            let bytes = fs::read(fixture).unwrap();
+            let decoded = bgcode::decode_with_options(
+                &bytes,
+                DecodeOptions {
+                    max_uncompressed_bytes: 4 << 20,
+                    max_blocks: 1024,
+                    require_crc32: true,
+                },
+            )
+            .unwrap_or_else(|e| panic!("spec fixture {fixture} must decode: {e}"));
+            let report = decoded.verify_with_policy(&policy, None);
+            assert_eq!(
+                report.verdict,
+                Verdict::Pass,
+                "spec fixture {fixture} must pass verify_gcode: {:#?}",
+                report.findings
+            );
+        }
+    }
+}
+
+#[test]
 fn ornl_doctor_isolation_and_out_of_process_cas_reproducibility() {
     let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
     let ornl_home = scratch.path().join("ornl");

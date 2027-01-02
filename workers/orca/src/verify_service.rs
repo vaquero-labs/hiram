@@ -34,6 +34,7 @@ pub const VERIFY_FDM: Wire = Wire {
     uploads: &[
         ("gcode", VERIFY_FDM_MAX_INPUT),
         ("package", VERIFY_FDM_MAX_INPUT),
+        ("bgcode", VERIFY_FDM_MAX_INPUT),
         ("policy", MAX_HEADER),
         ("reference", VERIFY_FDM_MAX_INPUT),
     ],
@@ -88,6 +89,8 @@ pub struct VerifyFdmManifest {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
     pub package: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
+    pub bgcode: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_blob")]
     pub reference: Option<BlobRef>,
 }
 
@@ -100,10 +103,11 @@ impl VerifyFdmManifest {
         if m.kind != "verify-fdm.v1" || !m.pins.valid() {
             return Err("bad_manifest");
         }
-        // Strict XOR: exactly one of `gcode` or `package` must be supplied.
-        let primary = match (&m.gcode, &m.package) {
-            (Some(g), None) => g,
-            (None, Some(p)) => p,
+        // Strict 3-way XOR: exactly one of `gcode`, `package`, or `bgcode` must be supplied.
+        let primary = match (&m.gcode, &m.package, &m.bgcode) {
+            (Some(g), None, None) => g,
+            (None, Some(p), None) => p,
+            (None, None, Some(b)) => b,
             _ => return Err("bad_manifest"),
         };
         if !digest(&m.policy.sha256)
@@ -135,8 +139,10 @@ impl VerifyFdmManifest {
             ("gcode", g)
         } else if let Some(ref p) = self.package {
             ("package", p)
+        } else if let Some(ref b) = self.bgcode {
+            ("bgcode", b)
         } else {
-            unreachable!("validated manifest enforces gcode XOR package")
+            unreachable!("validated manifest enforces gcode XOR package XOR bgcode")
         }
     }
 
@@ -265,8 +271,8 @@ impl Adapter for VerifyFdmAdapter {
                 }
                 Ok(())
             }
-            "package" => {
-                // Defer all ZIP/XML archive parsing strictly to the isolated `__verify_fdm` child.
+            "package" | "bgcode" => {
+                // Defer all ZIP/XML/bgcode binary parsing strictly to the isolated `__verify_fdm` child.
                 if data.is_empty() || data.len() > VERIFY_FDM_MAX_INPUT {
                     return Err("bad_request");
                 }
@@ -614,6 +620,12 @@ fn run_child(pin: &str) -> Result<()> {
             verify::verify_gcode_checked(text, &policy, reference_field.as_ref())?
         }
         "package" => verify::verify_package(&input_bytes, None, &policy, reference_field.as_ref())?,
+        "bgcode" => {
+            if !input_bytes.starts_with(&crate::bgcode::MAGIC) {
+                return Err("invalid_bgcode");
+            }
+            verify::verify_bgcode(&input_bytes, &policy, reference_field.as_ref())?
+        }
         _ => return Err("bad_request"),
     };
 
@@ -637,7 +649,13 @@ fn child_exit_code(pin: &str) -> u8 {
         Ok(()) => 0,
         Err("worker_mismatch" | "pin_mismatch" | "invalid_pack") => EXIT_PIN_MISMATCH,
         Err("digest_mismatch") => EXIT_DIGEST_MISMATCH,
-        Err("invalid_archive") => EXIT_INVALID_ARCHIVE,
+        Err(
+            "invalid_archive"
+            | "invalid_bgcode"
+            | "unsupported_bgcode_version"
+            | "checksum_mismatch"
+            | "checksum_required",
+        ) => EXIT_INVALID_ARCHIVE,
         Err("invalid_output") => EXIT_INVALID_OUTPUT,
         Err("bad_policy") => EXIT_BAD_POLICY,
         Err("bad_request") => EXIT_BAD_REQUEST,
@@ -692,6 +710,7 @@ pub fn run_verify_cli(hiram_root: &Path, args: &[String]) -> Result<Value> {
                 "profile": "orca-verify",
                 "pins": engine.pins,
                 "jobKinds": ["verify-fdm.v1"],
+                "inputKinds": ["gcode", "package", "bgcode"],
                 "dialects": ["marlin", "klipper"],
                 "independentOfOrcaSlicer": true,
             }))
@@ -717,6 +736,7 @@ pub fn serve(home: &Path, pipes: bool) -> Result<()> {
         "protocol": 1,
         "profile": "orca-verify",
         "jobKinds": ["verify-fdm.v1"],
+        "inputKinds": ["gcode", "package", "bgcode"],
         "dialects": ["marlin", "klipper"],
         "ready": engine.is_ok(),
         "blocked": engine.as_ref().err(),
@@ -800,6 +820,40 @@ mod tests {
         }))
         .unwrap();
         assert!(VerifyFdmManifest::parse(&ok).is_ok());
+
+        // Valid bgcode manifest
+        let ok_bg = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": pins,
+            "bgcode": blob(100),
+            "policy": blob(50),
+        }))
+        .unwrap();
+        assert_eq!(
+            VerifyFdmManifest::parse(&ok_bg).unwrap().primary_input().0,
+            "bgcode"
+        );
+
+        // Reject gcode + bgcode or package + bgcode
+        let gcode_and_bg = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": pins,
+            "gcode": blob(100),
+            "bgcode": blob(100),
+            "policy": blob(50),
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmManifest::parse(&gcode_and_bg), Err("bad_manifest"));
+
+        let pkg_and_bg = serde_json::to_vec(&json!({
+            "kind": "verify-fdm.v1",
+            "pins": pins,
+            "package": blob(100),
+            "bgcode": blob(100),
+            "policy": blob(50),
+        }))
+        .unwrap();
+        assert_eq!(VerifyFdmManifest::parse(&pkg_and_bg), Err("bad_manifest"));
 
         // Reject both gcode and package
         let both = serde_json::to_vec(&json!({
@@ -935,5 +989,120 @@ G1 X80.000 Y80.000 E0.69847\n";
         assert_eq!(findings.verdict, Verdict::Pass);
         assert!(!findings.authorizes_production);
         assert_eq!(db.accounting().unwrap(), db.recount().unwrap());
+    }
+
+    #[test]
+    fn adapter_executes_isolated_child_for_bgcode_and_rejects_corrupt_crc() {
+        use crate::bgcode::{self, ChecksumType, Compression, EncodeBlock, GCodeEncoding};
+
+        let dir = Scratch::new(&env::temp_dir()).unwrap();
+        let home = dir.path().join("orca-verify");
+        private_dir(&home).unwrap();
+        let db = VerifyFdmJournal::open(&home.join("data"), DEFAULT_QUEUE).unwrap();
+        let engine = VerifyFdmEngine::load(&home, false).unwrap();
+
+        let gcode = "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM104 S210\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G1 X100.000 Y80.000 E0.69847 F3600\n\
+G1 X100.000 Y100.000 E0.69847\n\
+G1 X80.000 Y100.000 E0.69847\n\
+G1 X80.000 Y80.000 E0.69847\n";
+        let bgcode_bytes = bgcode::encode_bgcode(
+            ChecksumType::Crc32,
+            &[EncodeBlock::GCode {
+                compression: Compression::Deflate,
+                encoding: GCodeEncoding::MeatPack,
+                no_spaces: false,
+                text: gcode,
+            }],
+        );
+        let policy = serde_json::to_vec(&VerifyPolicy::a1_mini_pla()).unwrap();
+
+        let run_bg = |key: &str, bg: &[u8], pol: &[u8]| -> (Value, Vec<u8>) {
+            let manifest = serde_json::to_vec(&json!({
+                "kind": "verify-fdm.v1",
+                "pins": engine.pins,
+                "bgcode": {"sha256": sha256(bg), "bytes": bg.len()},
+                "policy": {"sha256": sha256(pol), "bytes": pol.len()},
+            }))
+            .unwrap();
+            let mh = sha256(&manifest);
+            db.handle(upload("bgcode", bg), None, &Value::Null).unwrap();
+            db.handle(upload("policy", pol), None, &Value::Null).unwrap();
+            db.handle(upload("manifest", &manifest), None, &Value::Null).unwrap();
+            db.handle(
+                Op::Submit(key.into(), mh, Labels::default()),
+                Some(&engine.pins),
+                &Value::Null,
+            )
+            .unwrap();
+            let claim = db.claim(&engine.pins).unwrap().unwrap();
+            let lock = db.active_lock().unwrap();
+            let out = engine.run(
+                claim.inputs,
+                claim.manifest,
+                DEFAULT_TIMEOUT_SECS,
+                &AtomicBool::new(false),
+                lock,
+            );
+            db.finish(&claim.key, &claim.token, out).unwrap();
+            let snap = db.handle(Op::Lookup(key.into()), None, &Value::Null).unwrap().0;
+            (snap, manifest)
+        };
+
+        // 1. Valid Deflate+MeatPack bgcode passes with input_kind="bgcode" and decoded gcode_sha256
+        let (snap_ok, manifest_ok) = run_bg("bg-unit-pass", &bgcode_bytes, &policy);
+        assert_eq!(snap_ok["state"], "succeeded");
+        let rhash = snap_ok["receiptSha256"].as_str().unwrap();
+        let rbytes = db
+            .handle(Op::Get("bg-unit-pass".into(), rhash.into(), "receipt".into()), None, &Value::Null)
+            .unwrap()
+            .1;
+        VerifyFdmManifest::parse(&manifest_ok)
+            .unwrap()
+            .verify_terminal(&rbytes, &snap_ok)
+            .unwrap();
+        let fbytes = db
+            .handle(Op::Get("bg-unit-pass".into(), rhash.into(), "findings".into()), None, &Value::Null)
+            .unwrap()
+            .1;
+        let findings: VerifyFdmFindings = serde_json::from_slice(&fbytes).unwrap();
+        assert_eq!(findings.verdict, Verdict::Pass);
+        assert_eq!(findings.input_kind, "bgcode");
+        assert_eq!(findings.input_sha256, sha256(&bgcode_bytes));
+        assert_eq!(findings.gcode_sha256, sha256(gcode.as_bytes()));
+
+        // 2. Corrupt CRC maps cleanly to `invalid_archive` (EXIT_INVALID_ARCHIVE)
+        let mut corrupt = bgcode_bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 0xFF;
+        let (snap_corrupt, _) = run_bg("bg-unit-corrupt", &corrupt, &policy);
+        assert_eq!(snap_corrupt["state"], "failed");
+        assert_eq!(snap_corrupt["code"], "invalid_archive");
+
+        // 3. Non-GCDE garbage fails closed with `invalid_archive`
+        let (snap_bad, _) = run_bg("bg-unit-bad-magic", b"NOT_BGCODE_AT_ALL", &policy);
+        assert_eq!(snap_bad["state"], "failed");
+        assert_eq!(snap_bad["code"], "invalid_archive");
+
+        // 4. CRC32 policy enforcement: ChecksumType::None fails under default requireBgcodeCrc32=true,
+        //    and succeeds when requireBgcodeCrc32=false.
+        let no_crc_bg = bgcode::encode_bgcode(
+            ChecksumType::None,
+            &[EncodeBlock::GCode {
+                compression: Compression::Deflate,
+                encoding: GCodeEncoding::None,
+                no_spaces: false,
+                text: gcode,
+            }],
+        );
+        let (snap_nocrc_strict, _) = run_bg("bg-unit-nocrc-strict", &no_crc_bg, &policy);
+        assert_eq!(snap_nocrc_strict["state"], "failed");
+        assert_eq!(snap_nocrc_strict["code"], "invalid_archive");
+
+        let mut lax_policy = VerifyPolicy::a1_mini_pla();
+        lax_policy.require_bgcode_crc32 = false;
+        let lax_policy_bytes = serde_json::to_vec(&lax_policy).unwrap();
+        let (snap_nocrc_lax, _) = run_bg("bg-unit-nocrc-lax", &no_crc_bg, &lax_policy_bytes);
+        assert_eq!(snap_nocrc_lax["state"], "succeeded");
     }
 }

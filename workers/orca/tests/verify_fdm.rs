@@ -574,6 +574,455 @@ fn verify_package_checks_gcode_provenance_and_defects_inside_3mf() {
     assert_eq!(bad_report.checks[&CheckId::VolumetricFlow], Verdict::Fail);
 }
 
+#[test]
+fn multi_loop_closed_seam_passes_while_true_overlapping_bead_collision_fails() {
+    let policy = VerifyPolicy::a1_mini_pla();
+    let e_mm = nominal_e_per_mm();
+
+    // Build a 3-layer multi-loop closed print with 0.00 mm seam gap:
+    // 3 concentric closed 90-degree square loops + 2 separate closed islands on EVERY layer!
+    let mut multi_loop = String::from(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM104 S215\nM109 S215\nM106 P1 S0\nG0 F6000\n",
+    );
+    let squares: &[(f64, f64, f64, f64)] = &[
+        (60.0, 60.0, 100.0, 100.0), // outer wall
+        (60.6, 60.6, 99.4, 99.4),   // inner wall 1
+        (61.2, 61.2, 98.8, 98.8),   // inner wall 2
+        (120.0, 60.0, 135.0, 75.0), // island 1
+        (120.0, 90.0, 135.0, 105.0), // island 2
+    ];
+    for layer in 1..=3 {
+        let z = layer as f64 * 0.20;
+        for &(x0, y0, x1, y1) in squares {
+            let side_x = (x1 - x0) * e_mm;
+            let side_y = (y1 - y0) * e_mm;
+            writeln!(multi_loop, "G0 X{x0:.3} Y{y0:.3} Z{z:.3} F6000").unwrap();
+            writeln!(multi_loop, "G1 X{x1:.3} Y{y0:.3} E{side_x:.5} F2400").unwrap();
+            writeln!(multi_loop, "G1 X{x1:.3} Y{y1:.3} E{side_y:.5}").unwrap();
+            writeln!(multi_loop, "G1 X{x0:.3} Y{y1:.3} E{side_x:.5}").unwrap();
+            writeln!(multi_loop, "G1 X{x0:.3} Y{y0:.3} E{side_y:.5}").unwrap();
+            multi_loop.push_str("G1 E-0.80000 F2400\nG1 E0.80000 F2400\n");
+        }
+    }
+    multi_loop.push_str("M104 S0\nM140 S0\nM84\n");
+
+    // 1. Streaming mode (reference = None) MUST Pass with zero false positives!
+    let r_stream = verify::verify_gcode(&multi_loop, &policy, None);
+    assert_eq!(r_stream.verdict, Verdict::Pass, "{:#?}", r_stream.findings);
+
+    // 2. Non-streaming mode (ReferenceField + allow_z_decrease) MUST also Pass!
+    let ref_field = ReferenceField::from_gcode(&multi_loop, &policy).unwrap();
+    let r_ref = verify::verify_gcode(&multi_loop, &policy, Some(&ref_field));
+    assert_eq!(r_ref.verdict, Verdict::Pass, "{:#?}", r_ref.findings);
+
+    // 3. Cross-check lab multi-wall 0.00 mm closed-seam fixture when present.
+    let lab_fixture = std::path::Path::new(
+        "/tmp/verge-hiram-lab/fixtures/suite_c/a1_mini_orca_closed_0gap.gcode",
+    );
+    if lab_fixture.is_file() {
+        let g = std::fs::read_to_string(lab_fixture).unwrap();
+        let rep = verify::verify_gcode(&g, &policy, None);
+        assert_eq!(rep.verdict, Verdict::Pass, "0gap multi-wall must Pass: {:#?}", rep.findings);
+    }
+
+    // 4. Negative control A: true same-layer double-pass re-deposition MUST still Fail!
+    let double_pass = format!(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM109 S210\n\
+G0 X70.000 Y70.000 Z0.200 F6000\n\
+G1 X90.000 Y70.000 E{:.5} F2400\n\
+G1 X90.000 Y90.000 E{:.5}\n\
+G1 X70.000 Y90.000 E{:.5}\n\
+G1 X70.000 Y70.000 E{:.5}\n\
+G0 X70.000 Y70.000 F6000\n\
+G1 X90.000 Y70.000 E{:.5} F2400\n\
+M104 S0\nM84\n",
+        20.0 * e_mm,
+        20.0 * e_mm,
+        20.0 * e_mm,
+        20.0 * e_mm,
+        20.0 * e_mm
+    );
+    let r_dp = verify::verify_gcode(&double_pass, &policy, None);
+    assert_eq!(r_dp.verdict, Verdict::Fail);
+    assert!(
+        r_dp.findings.iter().any(|f| f.code == "overlapping_bead_collision"),
+        "{:#?}",
+        r_dp.findings
+    );
+
+    // 5. Negative control B: closing segment retracing 5 mm back over segment 1 MUST Fail!
+    let retrace_close = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X70.000 Y70.000 Z0.200 F6000\n\
+G1 X90.000 Y70.000 E{:.5} F2400\n\
+G1 X90.000 Y72.000 E{:.5}\n\
+G1 X75.000 Y70.000 E{:.5}\n\
+G1 X70.000 Y70.000 E{:.5}\n\
+M104 S0\nM84\n",
+        20.0 * e_mm,
+        2.0 * e_mm,
+        (15.0_f64.hypot(2.0)) * e_mm,
+        5.0 * e_mm
+    );
+    let r_retrace = verify::verify_gcode(&retrace_close, &policy, None);
+    assert_eq!(r_retrace.verdict, Verdict::Fail);
+    assert!(
+        r_retrace.findings.iter().any(|f| f.code == "overlapping_bead_collision"),
+        "{:#?}",
+        r_retrace.findings
+    );
+}
+
+#[test]
+fn safety_hazards_midprint_g28_unclosed_g91_and_signed_r_arcs() {
+    let policy = VerifyPolicy::a1_mini_pla_annulus_fixture();
+    let e_mm = nominal_e_per_mm();
+    let seg_e = 20.0 * e_mm;
+
+    // -------------------------------------------------------------------------
+    // 1. Mid-print G28 mesh-wipe hazard
+    // -------------------------------------------------------------------------
+    let g28_unrestored = format!(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM109 S210\n\
+G28\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G1 X100.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y80.000 E{seg_e:.5}\n\
+G28\n\
+G0 X80.000 Y80.000 Z0.400 F6000\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G1 X100.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y80.000 E{seg_e:.5}\n\
+M104 S0\nM84\n"
+    );
+    let r_g28 = verify::verify_gcode(&g28_unrestored, &policy, None);
+    assert_eq!(r_g28.verdict, Verdict::Fail);
+    assert_eq!(r_g28.checks[&CheckId::ZHeightIntegrity], Verdict::Fail);
+    assert!(
+        r_g28.findings.iter().any(|f| f.code == "mid_print_g28_mesh_wipe"),
+        "{:#?}",
+        r_g28.findings
+    );
+
+    // M420 S0 disables mesh and MUST NOT clear the hazard!
+    let g28_m420_off = g28_unrestored.replace("G28\nG0 X80.000 Y80.000 Z0.400", "G28\nM420 S0\nG0 X80.000 Y80.000 Z0.400");
+    assert_eq!(verify::verify_gcode(&g28_m420_off, &policy, None).verdict, Verdict::Fail);
+
+    // Restoring bed mesh with M420 S1 passes cleanly!
+    let g28_m420_on = g28_unrestored.replace("G28\nG0 X80.000 Y80.000 Z0.400", "G28\nM420 S1\nG0 X80.000 Y80.000 Z0.400");
+    let r_m420 = verify::verify_gcode(&g28_m420_on, &policy, None);
+    assert_eq!(r_m420.verdict, Verdict::Pass, "{:#?}", r_m420.findings);
+
+    // Restoring bed mesh with Klipper BED_MESH_PROFILE LOAD=default passes cleanly!
+    let g28_klipper_mesh = g28_unrestored.replace(
+        "G28\nG0 X80.000 Y80.000 Z0.400",
+        "G28\nBED_MESH_PROFILE LOAD=default\nG0 X80.000 Y80.000 Z0.400",
+    );
+    let r_kmesh = verify::verify_gcode(&g28_klipper_mesh, &policy, None);
+    assert_eq!(r_kmesh.verdict, Verdict::Pass, "{:#?}", r_kmesh.findings);
+
+    // -------------------------------------------------------------------------
+    // 2. Unclosed mid-print G91 modal leak (EOF and across deposition)
+    // -------------------------------------------------------------------------
+    let g91_eof = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G91\n\
+G0 Z1.000 F600\n"
+    );
+    let r_g91_eof = verify::verify_gcode(&g91_eof, &policy, None);
+    assert_eq!(r_g91_eof.verdict, Verdict::Fail);
+    assert!(
+        r_g91_eof.findings.iter().any(|f| f.code == "unclosed_g91_modal_leak"),
+        "{:#?}",
+        r_g91_eof.findings
+    );
+
+    // Unclosed G91 across deposition even in Klipper dialect (where G91 doesn't drift M83) MUST Fail!
+    let mut klipper = policy.clone();
+    klipper.dialect = Dialect::Klipper;
+    let g91_dep = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G91\n\
+G1 X0.000 Y20.000 E{seg_e:.5} F2400\n\
+G90\n"
+    );
+    let r_g91_dep = verify::verify_gcode(&g91_dep, &klipper, None);
+    assert_eq!(r_g91_dep.verdict, Verdict::Fail);
+    assert!(
+        r_g91_dep.findings.iter().any(|f| f.code == "unclosed_g91_modal_leak"),
+        "{:#?}",
+        r_g91_dep.findings
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Signed R-arcs on G2/G3 (minor R>0, major R<0, bore intrusion, volume escape, degenerates)
+    // -------------------------------------------------------------------------
+    // 3a. Valid minor (R+10, 90 deg) and major (R-10, 270 deg) arcs well outside central bore:
+    let minor_len = 0.5 * PI * 10.0;
+    let major_len = 1.5 * PI * 10.0;
+    let valid_r_arcs = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X30.000 Y40.000 Z0.200 F6000\n\
+G3 X40.000 Y50.000 R10.000 E{:.5} F2400\n\
+G0 X130.000 Y40.000 F6000\n\
+G2 X140.000 Y50.000 R-10.000 E{:.5} F2400\n\
+M104 S0\nM84\n",
+        minor_len * e_mm,
+        major_len * e_mm
+    );
+    let r_arcs_ok = verify::verify_gcode(&valid_r_arcs, &policy, None);
+    assert_eq!(r_arcs_ok.verdict, Verdict::Pass, "{:#?}", r_arcs_ok.findings);
+    assert_eq!(r_arcs_ok.summary.arc_segments, 2);
+
+    // 3b. Signed R-arc intruding into central_bore (90, 90), r=3.8 mm:
+    // Start (94, 91) -> End (94, 89), G3 R1.0 (semicircle curving LEFT to apex (93, 90) -> dist 3.0 < 3.8!)
+    let r_arc_bore = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X94.000 Y91.000 Z0.200 F6000\n\
+G3 X94.000 Y89.000 R1.000 E{:.5} F2400\n",
+        PI * 1.0 * e_mm
+    );
+    let r_bore = verify::verify_gcode(&r_arc_bore, &policy, None);
+    assert_eq!(r_bore.verdict, Verdict::Fail);
+    assert_eq!(r_bore.checks[&CheckId::BoreClearance], Verdict::Fail);
+
+    // 3c. Signed R-arc escaping build volume ONLY at cardinal extremum X=180.05 > 180.0:
+    let r_arc_escape = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X179.850 Y89.800 Z0.200 F6000\n\
+G3 X179.850 Y90.200 R0.200 E{:.5} F2400\n",
+        PI * 0.2 * e_mm
+    );
+    let r_esc = verify::verify_gcode(&r_arc_escape, &policy, None);
+    assert_eq!(r_esc.verdict, Verdict::Fail);
+    assert_eq!(r_esc.checks[&CheckId::BuildVolume], Verdict::Fail);
+
+    // 3d. Degenerate 2*|R| < chord MUST fail closed!
+    let r_arc_degen = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G3 X100.000 Y80.000 R5.000 E{seg_e:.5} F2400\n"
+    );
+    let r_deg = verify::verify_gcode(&r_arc_degen, &policy, None);
+    assert_eq!(r_deg.verdict, Verdict::Fail);
+    assert!(r_deg.findings.iter().any(|f| f.code == "invalid_arc_geometry"));
+
+    // 3e. Zero-chord R full-circle ambiguity MUST fail closed!
+    let r_arc_zero = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G3 X80.000 Y80.000 R10.000 E{seg_e:.5} F2400\n"
+    );
+    let r_zero = verify::verify_gcode(&r_arc_zero, &policy, None);
+    assert_eq!(r_zero.verdict, Verdict::Fail);
+    assert!(r_zero.findings.iter().any(|f| f.code == "ambiguous_r_arc_full_circle"));
+
+    // 3f. Mixing I/J with R MUST fail closed!
+    let r_arc_mixed = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G3 X100.000 Y80.000 I10.000 J0.000 R10.000 E{seg_e:.5} F2400\n"
+    );
+    let r_mix = verify::verify_gcode(&r_arc_mixed, &policy, None);
+    assert_eq!(r_mix.verdict, Verdict::Fail);
+    assert!(r_mix.findings.iter().any(|f| f.code == "ambiguous_arc_parameters"));
+}
+
+#[test]
+fn fail_closed_multi_slicer_dialect_expansion() {
+    let base_policy = VerifyPolicy::a1_mini_pla();
+    let e_mm = nominal_e_per_mm();
+    let seg_e = 20.0 * e_mm;
+
+    // -------------------------------------------------------------------------
+    // 1. Multi-tool T0..T7 per-tool temp tracking & standby isolation
+    // -------------------------------------------------------------------------
+    let multitool_gcode = format!(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\n\
+T0\nM104 T0 S210\nM109 T0 S210\n\
+G0 X70.000 Y80.000 Z0.200 F6000\n\
+G1 X90.000 Y80.000 E{seg_e:.5} F2400\n\
+T1\nM104 T1 S215\nM109 T1 S215\n\
+M104 T0 S125\n\
+G0 X100.000 Y80.000 Z0.200 F6000\n\
+G1 X120.000 Y80.000 E{seg_e:.5} F2400\n\
+M104 T0 S0\nM104 T1 S0\nM140 S0\nM84\n"
+    );
+    // Default v1 policy: T1+ fails closed Unknown.
+    let r_mt_v1 = verify::verify_gcode(&multitool_gcode, &base_policy, None);
+    assert_eq!(r_mt_v1.checks[&CheckId::ModalCoverage], Verdict::Unknown);
+
+    // Inactive M104 T1 S125 while T0 is active NEVER falsely triggers cold_extrusion on T0!
+    let inactive_standby = format!(
+        "G21\nG17\nG90\nM83\nM109 T0 S210\nM104 T1 S125\n\
+G0 X70.000 Y80.000 Z0.200 F6000\n\
+G1 X90.000 Y80.000 E{seg_e:.5} F2400\n"
+    );
+    let r_standby_v1 = verify::verify_gcode(&inactive_standby, &base_policy, None);
+    assert_eq!(r_standby_v1.verdict, Verdict::Unknown);
+    assert_eq!(r_standby_v1.checks[&CheckId::ThermalSequence], Verdict::Pass);
+
+    // With allowMultiTool enabled: T0..T7 + standby M104 T0 S125 while T1 prints -> Pass!
+    let mut mt_policy = base_policy.clone();
+    mt_policy.allow_multi_tool = true;
+    let r_mt_ok = verify::verify_gcode(&multitool_gcode, &mt_policy, None);
+    assert_eq!(r_mt_ok.verdict, Verdict::Pass, "{:#?}", r_mt_ok.findings);
+
+    // Cold T1 extrusion under allowMultiTool STILL fails ThermalSequence!
+    let cold_t1 = multitool_gcode.replace("M104 T1 S215\nM109 T1 S215\n", "");
+    let r_mt_cold = verify::verify_gcode(&cold_t1, &mt_policy, None);
+    assert_eq!(r_mt_cold.verdict, Verdict::Fail);
+    assert_eq!(r_mt_cold.checks[&CheckId::ThermalSequence], Verdict::Fail);
+
+    // -------------------------------------------------------------------------
+    // 2. G10/G11 (RRF tool temp vs Marlin firmware retract)
+    // -------------------------------------------------------------------------
+    let marlin_fw_retract = format!(
+        "G21\nG17\nG90\nM83\nM109 S210\n\
+G0 X70.000 Y80.000 Z0.200 F6000\n\
+G1 X90.000 Y80.000 E{seg_e:.5} F2400\n\
+G10\n\
+G0 X110.000 Y80.000 F6000\n\
+G11\n\
+G1 X130.000 Y80.000 E{seg_e:.5} F2400\n"
+    );
+    // Unconfigured firmware_retract_mm fails closed Unknown
+    let r_fw_unk = verify::verify_gcode(&marlin_fw_retract, &base_policy, None);
+    assert_eq!(r_fw_unk.verdict, Verdict::Unknown);
+
+    // Configured firmware_retract_mm passes cleanly when G10 paired with G11
+    let mut fw_policy = base_policy.clone();
+    fw_policy.firmware_retract_mm = Some(0.8);
+    let r_fw_ok = verify::verify_gcode(&marlin_fw_retract, &fw_policy, None);
+    assert_eq!(r_fw_ok.verdict, Verdict::Pass, "{:#?}", r_fw_ok.findings);
+    assert!((r_fw_ok.summary.final_retraction_debt_mm - 0.0).abs() < 1e-9);
+
+    // Missing G11 leaves uncompensated retraction debt -> Fail!
+    let r_fw_unrepaid = verify::verify_gcode(&marlin_fw_retract.replace("G11\n", ""), &fw_policy, None);
+    assert_eq!(r_fw_unrepaid.verdict, Verdict::Fail);
+    assert_eq!(r_fw_unrepaid.checks[&CheckId::RetractionReset], Verdict::Fail);
+
+    // RRF `G10 P0 S210 R160` + `M116` sets target temp (NEVER treated as retract)
+    let rrf_g10_and_m200 = format!(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\n\
+G10 P0 S210 R160\n\
+M116\n\
+M200 D1.75\n\
+G0 X70.000 Y80.000 Z0.200 F6000\n\
+G1 X90.000 Y80.000 E1.68000 F2400\n\
+M200 D0\n\
+G0 X100.000 Y80.000 F6000\n\
+G1 X120.000 Y80.000 E{seg_e:.5} F2400\n\
+G10 P0 S-274 R-274\nM140 S0\nM84\n"
+    );
+    let mut vol_policy = base_policy.clone();
+    vol_policy.allow_volumetric_e = true;
+    let r_rrf_ok = verify::verify_gcode(&rrf_g10_and_m200, &vol_policy, None);
+    assert_eq!(r_rrf_ok.verdict, Verdict::Pass, "{:#?}", r_rrf_ok.findings);
+    assert!((r_rrf_ok.summary.final_retraction_debt_mm - 0.0).abs() < 1e-9);
+
+    // Without M116/M109 wait, RRF G10 still enforces unwaited thermal sequence (Fail),
+    // while NOT treating G10 P0 S210 R160 as a retract!
+    let r_rrf_nowait = verify::verify_gcode(&rrf_g10_and_m200.replace("M116\n", ""), &vol_policy, None);
+    assert_eq!(r_rrf_nowait.verdict, Verdict::Fail);
+    assert_eq!(r_rrf_nowait.checks[&CheckId::ThermalSequence], Verdict::Fail);
+    assert_eq!(r_rrf_nowait.checks[&CheckId::RetractionReset], Verdict::Pass);
+    assert_eq!(r_rrf_nowait.checks[&CheckId::ModalCoverage], Verdict::Pass);
+
+    // Negative M200 diameter fails closed!
+    let bad_m200 = rrf_g10_and_m200.replace("M200 D1.75", "M200 D-1.75");
+    let r_bad_m200 = verify::verify_gcode(&bad_m200, &vol_policy, None);
+    assert_eq!(r_bad_m200.verdict, Verdict::Fail);
+    assert!(r_bad_m200.findings.iter().any(|f| f.code == "invalid_volumetric_diameter"));
+
+    // -------------------------------------------------------------------------
+    // 3. Bambu AMS (M620..M623), M400 U1, ;WIPE_START..;WIPE_END, and M220/M221
+    // -------------------------------------------------------------------------
+    let bambu_ams = format!(
+        "G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM109 S215\n\
+M106 P1 S255\nM106 P2 S128\nM106 P3 S64\n\
+G0 X80.000 Y80.000 Z0.200 F6000\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G1 X100.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y80.000 E{seg_e:.5}\n\
+;WIPE_START\n\
+G1 X82.000 Y80.000 E-0.80000 F1800\n\
+;WIPE_END\n\
+M620 S1A\n\
+G1 E-18.00000 F1800\n\
+M621 S1A\n\
+M400 U1\n\
+G0 X80.000 Y80.000 Z0.400 F6000\n\
+G1 E0.80000 F1800\n\
+G1 X100.000 Y80.000 E{seg_e:.5} F2400\n\
+G1 X100.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y100.000 E{seg_e:.5}\n\
+G1 X80.000 Y80.000 E{seg_e:.5}\n\
+M107 P2\nM107 P3\nM107 P1\nM104 S0\nM140 S0\nM84\n"
+    );
+    // Default policy fails closed on M620/M621
+    assert_eq!(
+        verify::verify_gcode(&bambu_ams, &base_policy, None).checks[&CheckId::ModalCoverage],
+        Verdict::Unknown
+    );
+
+    // With allowBambuAms enabled: AMS unload + M400 U1 + wipe pass cleanly!
+    let mut ams_policy = base_policy.clone();
+    ams_policy.allow_bambu_ams = true;
+    let r_ams_ok = verify::verify_gcode(&bambu_ams, &ams_policy, None);
+    assert_eq!(r_ams_ok.verdict, Verdict::Pass, "{:#?}", r_ams_ok.findings);
+
+    // Tight AMS purge-retract budget (10 mm < 18 mm) MUST still fail RetractionReset!
+    let mut tight_ams = ams_policy.clone();
+    tight_ams.ams_max_retraction_mm = Some(10.0);
+    let r_ams_tight = verify::verify_gcode(&bambu_ams, &tight_ams, None);
+    assert_eq!(r_ams_tight.verdict, Verdict::Fail);
+    assert_eq!(r_ams_tight.checks[&CheckId::RetractionReset], Verdict::Fail);
+
+    // Conditional M622..M623 stays fail-closed Unknown unless allowConditionalM622 = true!
+    let bambu_with_m622 = bambu_ams.replace(
+        "M400 U1\n",
+        "M622 J1\nG1 X15.000 F3000\nM623\nM400 U1\n",
+    );
+    let r_m622_unk = verify::verify_gcode(&bambu_with_m622, &ams_policy, None);
+    assert_eq!(r_m622_unk.verdict, Verdict::Unknown);
+    assert!(r_m622_unk.findings.iter().any(|f| f.code == "conditional_gcode_branch"));
+
+    let mut ams_m622_policy = ams_policy.clone();
+    ams_m622_policy.allow_conditional_m622 = true;
+    let r_m622_ok = verify::verify_gcode(&bambu_with_m622, &ams_m622_policy, None);
+    assert_eq!(r_m622_ok.verdict, Verdict::Pass, "{:#?}", r_m622_ok.findings);
+
+    // `;WIPE_START` MUST NEVER waive physical checks (build volume escape inside wipe fails!)
+    let wipe_escape = bambu_ams.replace(
+        "G1 X82.000 Y80.000 E-0.80000 F1800\n",
+        "G1 X190.000 Y80.000 E-0.80000 F1800\n",
+    );
+    let r_wipe_fail = verify::verify_gcode(&wipe_escape, &ams_policy, None);
+    assert_eq!(r_wipe_fail.verdict, Verdict::Fail);
+    assert_eq!(r_wipe_fail.checks[&CheckId::BuildVolume], Verdict::Fail);
+
+    // M220 / M221 MUST ALWAYS remain Unknown even when every dialect flag is enabled!
+    let mut all_enabled = ams_m622_policy;
+    all_enabled.allow_multi_tool = true;
+    all_enabled.allow_volumetric_e = true;
+    all_enabled.firmware_retract_mm = Some(0.8);
+    for mutator in ["M220 S150", "M221 S150"] {
+        let injected = bambu_ams.replace("M400 U1\n", &format!("{mutator}\nM400 U1\n"));
+        let rep = verify::verify_gcode(&injected, &all_enabled, None);
+        assert_eq!(rep.verdict, Verdict::Unknown, "{mutator} must stay Unknown!");
+        assert_eq!(rep.checks[&CheckId::ModalCoverage], Verdict::Unknown);
+    }
+}
+
 // =========================================================================
 // Frozen Corpus (`spec/v1/verify-fdm/`), Live `verify {doctor|serve}`,
 // Package Provenance Tamper, Worker Restart Recovery, and ZIP Child Dispatch
@@ -1574,5 +2023,320 @@ mod live_plate {
             inspect::report_via_subprocess(&pkg, b"; altered\n", BASELINE, 42, &inspect_boundary),
             Err("invalid_output")
         );
+    }
+
+    #[test]
+    fn live_verify_serve_stdio_verifies_bgcode_encodings_and_rejects_corrupt_crc() {
+        use hiram_orca::bgcode::{self, ChecksumType, Compression, EncodeBlock, GCodeEncoding};
+
+        let exe = env!("CARGO_BIN_EXE_hiram-orca");
+        let home = TempHome::new("bgstdio");
+        let mut child = Command::new(exe)
+            .env_clear()
+            .env("HIRAM_HOME", &home.0)
+            .args(["verify", "serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut guard = ChildGuard::new(child);
+
+        let caps = stdio_rpc(&mut stdin, &mut stdout, "c0", None, "capabilities", json!({}), &[]);
+        assert_eq!(caps.0["ok"], true);
+        let body = &caps.0["body"];
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["inputKinds"], json!(["gcode", "package", "bgcode"]));
+        let authority = body["authority"].as_str().unwrap().to_owned();
+        let pins = body["pins"].clone();
+
+        let corpus = repo_root().join("spec/v1/verify-fdm");
+        let clean_gcode = fs::read_to_string(corpus.join("clean_annulus.gcode")).unwrap();
+        let clean_sha = sha256(clean_gcode.as_bytes());
+        let bad_gcode = fs::read_to_string(corpus.join("mut04_flow_ceiling.gcode")).unwrap();
+        let policy_bytes = fs::read(corpus.join("policy_a1_mini_annulus.json")).unwrap();
+        let policy_sha = sha256(&policy_bytes);
+
+        let put_pol = stdio_rpc(
+            &mut stdin,
+            &mut stdout,
+            "put-pol",
+            Some(&authority),
+            "put",
+            json!({"kind": "policy", "sha256": policy_sha, "bytes": policy_bytes.len()}),
+            &policy_bytes,
+        );
+        assert_eq!(put_pol.0["ok"], true);
+
+        let run_bg_job = |stdin: &mut std::process::ChildStdin,
+                          stdout: &mut BufReader<std::process::ChildStdout>,
+                          key: &str,
+                          kind: &str,
+                          payload: &[u8],
+                          pol_sha: &str,
+                          pol_len: usize|
+         -> (Value, Vec<u8>) {
+            let psha = sha256(payload);
+            let r_in = stdio_rpc(
+                stdin,
+                stdout,
+                &format!("pi-{key}"),
+                Some(&authority),
+                "put",
+                json!({"kind": kind, "sha256": psha, "bytes": payload.len()}),
+                payload,
+            );
+            assert_eq!(r_in.0["ok"], true, "put {kind} failed for {key}: {}", r_in.0);
+            let mut mval = json!({
+                "kind": "verify-fdm.v1",
+                "pins": pins,
+                "policy": {"sha256": pol_sha, "bytes": pol_len},
+            });
+            mval[kind] = json!({"sha256": psha, "bytes": payload.len()});
+            let manifest = serde_json::to_vec(&mval).unwrap();
+            let mh = sha256(&manifest);
+            let r_m = stdio_rpc(
+                stdin,
+                stdout,
+                &format!("pm-{key}"),
+                Some(&authority),
+                "put",
+                json!({"kind": "manifest", "sha256": mh, "bytes": manifest.len()}),
+                &manifest,
+            );
+            assert_eq!(r_m.0["ok"], true);
+            let r_s = stdio_rpc(
+                stdin,
+                stdout,
+                &format!("ps-{key}"),
+                Some(&authority),
+                "submit",
+                json!({"key": key, "manifestSha256": mh}),
+                &[],
+            );
+            assert_eq!(r_s.0["ok"], true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let snap = loop {
+                let r_l = stdio_rpc(
+                    stdin,
+                    stdout,
+                    &format!("pl-{key}"),
+                    Some(&authority),
+                    "lookup",
+                    json!({"key": key}),
+                    &[],
+                );
+                assert_eq!(r_l.0["ok"], true);
+                let st = r_l.0["body"]["state"].as_str().unwrap();
+                if matches!(st, "succeeded" | "failed" | "cancelled") {
+                    break r_l.0["body"].clone();
+                }
+                assert!(Instant::now() < deadline, "timeout on {key}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            (snap, manifest)
+        };
+
+        // 1. All 6 clean .bgcode encodings verify to Pass with exact decoded gcode_sha256!
+        let encodings: &[(&str, Compression, GCodeEncoding)] = &[
+            ("bg-none", Compression::None, GCodeEncoding::None),
+            ("bg-deflate", Compression::Deflate, GCodeEncoding::None),
+            ("bg-hs11", Compression::Heatshrink11_4, GCodeEncoding::None),
+            ("bg-hs12", Compression::Heatshrink12_4, GCodeEncoding::None),
+            ("bg-mp", Compression::None, GCodeEncoding::MeatPack),
+            ("bg-deflate-mp", Compression::Deflate, GCodeEncoding::MeatPack),
+        ];
+        for &(key, comp, enc) in encodings {
+            let bg = bgcode::encode_bgcode(
+                ChecksumType::Crc32,
+                &[
+                    EncodeBlock::PrinterMetadata {
+                        compression: Compression::None,
+                        entries: &[("printer_model", "Bambu Lab A1 mini")],
+                    },
+                    EncodeBlock::GCode {
+                        compression: comp,
+                        encoding: enc,
+                        no_spaces: false,
+                        text: &clean_gcode,
+                    },
+                ],
+            );
+            let (snap, manifest) = run_bg_job(
+                &mut stdin,
+                &mut stdout,
+                key,
+                "bgcode",
+                &bg,
+                &policy_sha,
+                policy_bytes.len(),
+            );
+            assert_eq!(snap["state"], "succeeded", "{key}: {snap}");
+            let rhash = snap["receiptSha256"].as_str().unwrap();
+            let rec = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("gr-{key}"),
+                Some(&authority),
+                "get",
+                json!({"key": key, "receiptSha256": rhash, "role": "receipt"}),
+                &[],
+            );
+            VerifyFdmManifest::parse(&manifest)
+                .unwrap()
+                .verify_terminal(&rec.1, &snap)
+                .unwrap();
+            let fin = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                &format!("gf-{key}"),
+                Some(&authority),
+                "get",
+                json!({"key": key, "receiptSha256": rhash, "role": "findings"}),
+                &[],
+            );
+            let parsed: VerifyFdmFindings = serde_json::from_slice(&fin.1).unwrap();
+            assert_eq!(parsed.verdict, Verdict::Pass, "{key}: {:#?}", parsed.findings);
+            assert_eq!(parsed.input_kind, "bgcode");
+            assert_eq!(parsed.input_sha256, sha256(&bg));
+            assert_eq!(parsed.gcode_sha256, clean_sha);
+            assert!(!parsed.authorizes_production);
+        }
+
+        // 2. Defective G-code inside Deflate+MeatPack .bgcode is caught by isolated __verify_fdm!
+        let bad_bg = bgcode::encode_bgcode(
+            ChecksumType::Crc32,
+            &[EncodeBlock::GCode {
+                compression: Compression::Deflate,
+                encoding: GCodeEncoding::MeatPack,
+                no_spaces: false,
+                text: &bad_gcode,
+            }],
+        );
+        let (snap_bad, _) = run_bg_job(
+            &mut stdin,
+            &mut stdout,
+            "bg-flow-fail",
+            "bgcode",
+            &bad_bg,
+            &policy_sha,
+            policy_bytes.len(),
+        );
+        assert_eq!(snap_bad["state"], "succeeded");
+        let rh_bad = snap_bad["receiptSha256"].as_str().unwrap();
+        let fin_bad = stdio_rpc(
+            &mut stdin,
+            &mut stdout,
+            "gf-bad",
+            Some(&authority),
+            "get",
+            json!({"key": "bg-flow-fail", "receiptSha256": rh_bad, "role": "findings"}),
+            &[],
+        );
+        let parsed_bad: VerifyFdmFindings = serde_json::from_slice(&fin_bad.1).unwrap();
+        assert_eq!(parsed_bad.verdict, Verdict::Fail);
+        assert_eq!(parsed_bad.checks[&CheckId::VolumetricFlow], Verdict::Fail);
+
+        // 3. Corrupt CRC .bgcode -> isolated child exits EXIT_INVALID_ARCHIVE (`invalid_archive`)
+        let mut corrupt_bg = bad_bg.clone();
+        *corrupt_bg.last_mut().unwrap() ^= 0x55;
+        let (snap_corrupt, _) = run_bg_job(
+            &mut stdin,
+            &mut stdout,
+            "bg-corrupt-crc",
+            "bgcode",
+            &corrupt_bg,
+            &policy_sha,
+            policy_bytes.len(),
+        );
+        assert_eq!(snap_corrupt["state"], "failed");
+        assert_eq!(snap_corrupt["code"], "invalid_archive");
+
+        // 4. `.gcode.3mf` package carrying `Metadata/plate_1.bgcode` works through `package` mode!
+        let clean_bg = bgcode::encode_bgcode(
+            ChecksumType::Crc32,
+            &[EncodeBlock::GCode {
+                compression: Compression::Deflate,
+                encoding: GCodeEncoding::MeatPack,
+                no_spaces: false,
+                text: &clean_gcode,
+            }],
+        );
+        let bg_md5 = md5_hex_test(&clean_bg);
+        let pkg_bg = pack_zip(&[
+            ("Metadata/plate_1.bgcode", &clean_bg),
+            ("Metadata/plate_1.bgcode.md5", bg_md5.as_bytes()),
+        ]);
+        let (snap_pkg_bg, _) = run_bg_job(
+            &mut stdin,
+            &mut stdout,
+            "pkg-bgcode",
+            "package",
+            &pkg_bg,
+            &policy_sha,
+            policy_bytes.len(),
+        );
+        assert_eq!(snap_pkg_bg["state"], "succeeded");
+        let rh_pbg = snap_pkg_bg["receiptSha256"].as_str().unwrap();
+        let fin_pbg = stdio_rpc(
+            &mut stdin,
+            &mut stdout,
+            "gf-pbg",
+            Some(&authority),
+            "get",
+            json!({"key": "pkg-bgcode", "receiptSha256": rh_pbg, "role": "findings"}),
+            &[],
+        );
+        let parsed_pbg: VerifyFdmFindings = serde_json::from_slice(&fin_pbg.1).unwrap();
+        assert_eq!(parsed_pbg.verdict, Verdict::Pass);
+        assert_eq!(parsed_pbg.gcode_sha256, clean_sha);
+
+        // 5. Real spec-compliant lab fixture through live __verify_fdm when present!
+        let spec_lab = Path::new("/tmp/verge-hiram-lab/fixtures/suite_c/bgcode/bg_spec_deflate_meatpack.bgcode");
+        if spec_lab.is_file() {
+            let bytes = fs::read(spec_lab).unwrap();
+            let plain_pol = serde_json::to_vec(&VerifyPolicy::a1_mini_pla()).unwrap();
+            let plain_pol_sha = sha256(&plain_pol);
+            let rp = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                "put-plain-pol",
+                Some(&authority),
+                "put",
+                json!({"kind": "policy", "sha256": plain_pol_sha, "bytes": plain_pol.len()}),
+                &plain_pol,
+            );
+            assert_eq!(rp.0["ok"], true);
+            let (snap_lab, _) = run_bg_job(
+                &mut stdin,
+                &mut stdout,
+                "bg-spec-lab",
+                "bgcode",
+                &bytes,
+                &plain_pol_sha,
+                plain_pol.len(),
+            );
+            assert_eq!(snap_lab["state"], "succeeded");
+            let rh_lab = snap_lab["receiptSha256"].as_str().unwrap();
+            let fin_lab = stdio_rpc(
+                &mut stdin,
+                &mut stdout,
+                "gf-lab",
+                Some(&authority),
+                "get",
+                json!({"key": "bg-spec-lab", "receiptSha256": rh_lab, "role": "findings"}),
+                &[],
+            );
+            let parsed_lab: VerifyFdmFindings = serde_json::from_slice(&fin_lab.1).unwrap();
+            assert_eq!(parsed_lab.verdict, Verdict::Pass, "{:#?}", parsed_lab.findings);
+        }
+
+        drop(stdin);
+        let mut trailing = Vec::new();
+        stdout.read_to_end(&mut trailing).unwrap();
+        assert!(trailing.is_empty());
+        assert!(guard.0.take().unwrap().wait().unwrap().success());
     }
 }

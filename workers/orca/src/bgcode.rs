@@ -28,12 +28,12 @@ pub const FORMAT_VERSION_1: u32 = 1;
 pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: usize = 256 << 20;
 pub const DEFAULT_MAX_BLOCKS: usize = 65_536;
 
-// MeatPack protocol bytes
+// MeatPack protocol bytes (Scott Mudge / Prusa `libbgcode` specification)
 const MP_SIGNAL_BYTE: u8 = 0xFF;
-const MP_CMD_ENABLE_PACKING: u8 = 0xFA;
-const MP_CMD_DISABLE_PACKING: u8 = 0xFB;
-const MP_CMD_RESET_ALL: u8 = 0xFC;
-const MP_CMD_QUERY_CONFIG: u8 = 0xFD;
+const MP_CMD_ENABLE_PACKING: u8 = 0xFB;
+const MP_CMD_DISABLE_PACKING: u8 = 0xFA;
+const MP_CMD_RESET_ALL: u8 = 0xF9;
+const MP_CMD_QUERY_CONFIG: u8 = 0xF8;
 const MP_CMD_ENABLE_NO_SPACES: u8 = 0xF7;
 const MP_CMD_DISABLE_NO_SPACES: u8 = 0xF6;
 const MP_FULL_WIDTH_NIBBLE: u8 = 0x0F;
@@ -1401,4 +1401,101 @@ pub fn encode_bgcode(checksum_type: ChecksumType, blocks: &[EncodeBlock<'_>]) ->
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_bgcode_single_gcode_block(
+        compression: Compression,
+        encoding: GCodeEncoding,
+        raw_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION_1.to_le_bytes());
+        out.extend_from_slice(&(ChecksumType::Crc32 as u16).to_le_bytes());
+
+        let block_start = out.len();
+        let stored = compress_payload(raw_payload, compression);
+        out.extend_from_slice(&(BlockType::GCode as u16).to_le_bytes());
+        out.extend_from_slice(&(compression as u16).to_le_bytes());
+        out.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
+        if compression != Compression::None {
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(encoding as u16).to_le_bytes());
+        out.extend_from_slice(&stored);
+        let crc = archive::crc32(&out[block_start..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn meatpack_spec_golden_byte_vectors_decode_and_reject_obsolete_opcodes() {
+        // Exact Scott Mudge / Prusa libbgcode opcodes:
+        // EnablePacking = 0xFB, DisablePacking = 0xFA, ResetAll = 0xF9, QueryConfig = 0xF8,
+        // EnableNoSpaces = 0xF7, DisableNoSpaces = 0xF6.
+        //
+        // Hand-assembled golden MeatPack stream for:
+        //   "G1 X10.5\n;cmt\nG1E2.0\n"
+        // Nibble table:
+        //   0..9 -> '0'..'9', 10 -> '.', 11 -> ' ' (or 'E' in no-spaces), 12 -> '\n', 13 -> 'G', 14 -> 'X', 15 -> raw
+        let golden_mp: Vec<u8> = vec![
+            0xFF, 0xFF, 0xF8, // QueryConfig (no-op)
+            0xFF, 0xFF, 0xFB, // EnablePacking
+            0x1D,             // ('G'=13, '1'=1)
+            0xEB,             // (' '=11, 'X'=14)
+            0x01,             // ('1'=1,  '0'=0)
+            0x5A,             // ('.'=10, '5'=5)
+            0xFF, 0xFF, 0xFA, // DisablePacking (comment passthrough)
+            b'\n', b';', b'c', b'm', b't', b'\n',
+            0xFF, 0xFF, 0xF7, // EnableNoSpaces (nibble 11 -> 'E')
+            0xFF, 0xFF, 0xFB, // EnablePacking
+            0x1D,             // ('G'=13, '1'=1)
+            0x2B,             // ('E'=11, '2'=2)
+            0x0A,             // ('.'=10, '0'=0)
+            0xFF, 0xFF, 0xF9, // ResetAll (disables packing + no-spaces)
+            b'\n',
+        ];
+        let decoded = decode_meatpack(&golden_mp, 4096).unwrap();
+        assert_eq!(decoded, b"G1 X10.5\n;cmt\nG1E2.0\n");
+
+        // Wrap the exact golden spec MeatPack bytes inside both raw and Deflate .bgcode containers.
+        let bg_raw = build_bgcode_single_gcode_block(
+            Compression::None,
+            GCodeEncoding::MeatPack,
+            &golden_mp,
+        );
+        let f_raw = decode_with_options(
+            &bg_raw,
+            DecodeOptions { max_uncompressed_bytes: 4096, max_blocks: 16, require_crc32: true },
+        )
+        .unwrap();
+        assert_eq!(f_raw.gcode(), "G1 X10.5\n;cmt\nG1E2.0\n");
+
+        let bg_deflate = build_bgcode_single_gcode_block(
+            Compression::Deflate,
+            GCodeEncoding::MeatPack,
+            &golden_mp,
+        );
+        let f_deflate = decode_with_options(
+            &bg_deflate,
+            DecodeOptions { max_uncompressed_bytes: 4096, max_blocks: 16, require_crc32: true },
+        )
+        .unwrap();
+        assert_eq!(f_deflate.gcode(), "G1 X10.5\n;cmt\nG1E2.0\n");
+
+        // Verify our own encoder emits spec 0xFB (EnablePacking) and 0xFA (DisablePacking),
+        // NOT the old inverted opcodes!
+        let enc = encode_meatpack("G1 X10.0 ; comment\n", false, false);
+        assert_eq!(&enc[0..3], &[0xFF, 0xFF, 0xFB]);
+        assert!(enc.windows(3).any(|w| w == [0xFF, 0xFF, 0xFA]));
+        assert_eq!(decode_meatpack(&enc, 4096).unwrap(), b"G1 X10.0 ; comment\n");
+
+        // Reject bogus/obsolete opcodes 0xFC and 0xFD fail-closed.
+        assert_eq!(decode_meatpack(&[0xFF, 0xFF, 0xFC], 64), Err("invalid_bgcode"));
+        assert_eq!(decode_meatpack(&[0xFF, 0xFF, 0xFD], 64), Err("invalid_bgcode"));
+    }
 }
