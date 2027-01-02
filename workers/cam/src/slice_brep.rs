@@ -1361,3 +1361,663 @@ fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>> {
     let canon = canonicalize_json(value)?;
     serde_json::to_vec(&canon).map_err(|_| "invalid_output")
 }
+
+// ============================================================================
+// Direct Integration with `crate::fdm_plan` (Native G2/G3 B-Rep -> 6-Pass Compiler)
+// ============================================================================
+
+/// Semantic alias for one horizontal B-Rep slice layer consumed by [`plan_brep_layers`].
+pub type BrepSliceLayer = SliceLayer;
+
+/// End-to-end B-Rep slicing + 2D toolpath planning + 6-pass G-code compilation configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BrepPlanConfig {
+    pub slice: SliceBrepConfig,
+    /// Number of perimeter walls per contour (`>= 1`: 1 outer wall + `perimeter_count - 1` inner walls).
+    pub perimeter_count: usize,
+    /// Sparse infill line spacing in mm (`0.0` disables sparse infill).
+    pub infill_spacing_mm: f64,
+    /// Solid top/bottom skin raster spacing in mm (clamped to `>= 1.15 * line_width_mm`).
+    pub solid_infill_spacing_mm: f64,
+    /// Number of bottom layers filled as `Role::BottomSkin`.
+    pub solid_bottom_layers: usize,
+    /// Number of top layers filled as `Role::TopSkin`.
+    pub solid_top_layers: usize,
+    /// Use Connected Fermat Spiral continuous single-stroke infill on hole-free regions.
+    pub use_fermat_infill: bool,
+    /// Radial inset (mm) applied inside hole contours when building bore `KeepOutZone`s.
+    pub bore_keepout_margin_mm: f64,
+    /// Retraction distance (mm) on non-extruding travels (`0.0` disables retraction).
+    pub retract_distance_mm: f64,
+    /// Optional wipe distance (mm) before retract (`0.0` disables wipe).
+    pub wipe_distance_mm: f64,
+    /// Optional Z-hop height (mm) on retracted travels (`0.0` disables Z-hop).
+    pub z_hop_mm: f64,
+    /// Target machine profile (defaults to Bambu Lab A1 mini in bed-space coordinates).
+    pub machine: crate::fdm_plan::MachineProfile,
+    /// 6-pass deterministic compiler configuration.
+    pub compiler: crate::fdm_plan::CompilerConfig,
+}
+
+impl Default for BrepPlanConfig {
+    fn default() -> Self {
+        let mut compiler = crate::fdm_plan::CompilerConfig::default();
+        // Keep exact analytical `G2`/`G3` bore and outer arcs intact by default.
+        compiler.enable_scarf_seam = false;
+        compiler.enable_safc = false;
+        compiler.enable_cooling_pass = false;
+        Self {
+            slice: SliceBrepConfig::default(),
+            perimeter_count: 2,
+            infill_spacing_mm: 2.0,
+            solid_infill_spacing_mm: 0.50,
+            solid_bottom_layers: 1,
+            solid_top_layers: 1,
+            use_fermat_infill: false,
+            bore_keepout_margin_mm: 0.60,
+            retract_distance_mm: 0.8,
+            wipe_distance_mm: 0.0,
+            z_hop_mm: 0.0,
+            machine: crate::fdm_plan::MachineProfile::bambu_a1_mini(),
+            compiler,
+        }
+    }
+}
+
+/// Detect whether a closed `ContourLoop` is an exact pure circle (all `ContourPrimitive::Arc`
+/// sharing a single center, radius, and orientation).
+fn extract_pure_circle(lp: &ContourLoop) -> Option<([f64; 2], f64, bool)> {
+    if !lp.closed || lp.primitives.is_empty() {
+        return None;
+    }
+    let mut center_ref: Option<[f64; 2]> = None;
+    let mut radius_ref: Option<f64> = None;
+    let mut ccw_ref: Option<bool> = None;
+    let mut total_sweep = 0.0_f64;
+
+    for prim in &lp.primitives {
+        match *prim {
+            ContourPrimitive::Arc {
+                center,
+                radius_mm,
+                ccw,
+                sweep_rad,
+                ..
+            } => {
+                if let Some(c0) = center_ref {
+                    if cr_hypot(center[0] - c0[0], center[1] - c0[1]) > 1e-4 {
+                        return None;
+                    }
+                } else {
+                    center_ref = Some(center);
+                }
+                if let Some(r0) = radius_ref {
+                    if (radius_mm - r0).abs() > 1e-4 {
+                        return None;
+                    }
+                } else {
+                    radius_ref = Some(radius_mm);
+                }
+                if let Some(d0) = ccw_ref {
+                    if ccw != d0 {
+                        return None;
+                    }
+                } else {
+                    ccw_ref = Some(ccw);
+                }
+                total_sweep += sweep_rad.abs();
+            }
+            ContourPrimitive::Line { .. } => return None,
+        }
+    }
+
+    if (total_sweep - TAU).abs() > 1e-3 {
+        return None;
+    }
+    Some((center_ref?, radius_ref?, ccw_ref?))
+}
+
+/// Convert an exact analytical `ContourLoop` at height `z_print` into an `ExtrudePath`
+/// preserving every `ContourPrimitive::Arc` as a native sub-micron `ArcSpan`.
+fn contour_loop_to_extrude_path(
+    lp: &ContourLoop,
+    z_print: f64,
+    role: crate::fdm_plan::Role,
+    recipe: crate::fdm_plan::ProcessRecipe,
+    provenance: crate::fdm_plan::Provenance,
+    split_full_circles: bool,
+) -> Option<crate::fdm_plan::ExtrudePath> {
+    use crate::fdm_plan::{ArcSpan, ExtrudePath};
+
+    if lp.primitives.is_empty() {
+        return None;
+    }
+
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(lp.primitives.len() * 4 + 1);
+    let mut arcs: Vec<ArcSpan> = Vec::new();
+
+    for prim in &lp.primitives {
+        let ps = prim.start();
+        let ps3 = [norm_zero(ps[0]), norm_zero(ps[1]), norm_zero(z_print)];
+        if pts.is_empty() {
+            pts.push(ps3);
+        } else {
+            let last = *pts.last().unwrap();
+            if cr_hypot(last[0] - ps3[0], last[1] - ps3[1]) > 1e-5 {
+                pts.push(ps3);
+            }
+        }
+
+        match *prim {
+            ContourPrimitive::Line { end, .. } => {
+                let pe3 = [norm_zero(end[0]), norm_zero(end[1]), norm_zero(z_print)];
+                let last = *pts.last().unwrap();
+                if cr_hypot(last[0] - pe3[0], last[1] - pe3[1]) > 1e-7 {
+                    pts.push(pe3);
+                }
+            }
+            ContourPrimitive::Arc {
+                start,
+                end,
+                center,
+                radius_mm,
+                ccw,
+                sweep_rad,
+            } => {
+                let full_circle = sweep_rad.abs() >= TAU - 1e-5
+                    && cr_hypot(end[0] - start[0], end[1] - start[1]) < 1e-4;
+                let a0 = cr_atan2(start[1] - center[1], start[0] - center[0]);
+                let dir = if ccw { 1.0 } else { -1.0 };
+
+                let push_arc = |pts: &mut Vec<[f64; 3]>,
+                                arcs: &mut Vec<ArcSpan>,
+                                a_start: f64,
+                                a_sweep: f64,
+                                p_end: [f64; 2]| {
+                    let start_idx = pts.len() - 1;
+                    let steps = ((a_sweep.abs() / (PI / 4.0)).ceil() as usize).clamp(2, 16);
+                    for k in 1..steps {
+                        let a = a_start + dir * a_sweep * (k as f64) / (steps as f64);
+                        pts.push([
+                            norm_zero(center[0] + radius_mm * cr_cos(a)),
+                            norm_zero(center[1] + radius_mm * cr_sin(a)),
+                            norm_zero(z_print),
+                        ]);
+                    }
+                    pts.push([norm_zero(p_end[0]), norm_zero(p_end[1]), norm_zero(z_print)]);
+                    let end_idx = pts.len() - 1;
+                    arcs.push(ArcSpan {
+                        start_idx,
+                        end_idx,
+                        cw: !ccw,
+                        center_xy: [norm_zero(center[0]), norm_zero(center[1])],
+                        radius_mm: Some(radius_mm),
+                        sweep_rad: Some(a_sweep.abs()),
+                    });
+                };
+
+                if full_circle && split_full_circles {
+                    let mid = [2.0 * center[0] - start[0], 2.0 * center[1] - start[1]];
+                    push_arc(&mut pts, &mut arcs, a0, PI, mid);
+                    push_arc(&mut pts, &mut arcs, a0 + dir * PI, PI, start);
+                } else {
+                    push_arc(&mut pts, &mut arcs, a0, sweep_rad.abs(), end);
+                }
+            }
+        }
+    }
+
+    if pts.len() < 2 {
+        return None;
+    }
+
+    let mut path = ExtrudePath::new(pts, role, recipe, provenance, lp.closed);
+    path.arcs = arcs;
+    Some(path)
+}
+
+/// Build an exact analytical circular `ExtrudePath` at `(center, radius_mm)` with two 180° `ArcSpan`s.
+fn analytical_circle_extrude_path(
+    center: [f64; 2],
+    radius_mm: f64,
+    ccw: bool,
+    z_print: f64,
+    role: crate::fdm_plan::Role,
+    recipe: crate::fdm_plan::ProcessRecipe,
+    provenance: crate::fdm_plan::Provenance,
+) -> crate::fdm_plan::ExtrudePath {
+    let lp = circle_loop(center, radius_mm, ccw);
+    contour_loop_to_extrude_path(&lp, z_print, role, recipe, provenance, true)
+        .expect("analytical circle loop always yields a valid path")
+}
+
+/// Plan a full semantic toolpath [`crate::fdm_plan::Program`] directly from `slice_brep`
+/// analytical layers (`BrepSliceLayer` / `ContourPrimitive::{Line, Arc}`):
+/// - Preserves exact `<1 µm` native `G2`/`G3` `ArcSpan`s on outer contours and cylindrical bores.
+/// - Generates inward perimeter wall offsets (exact analytical offsets for circles; miter-clamped
+///   `offset_polygon` for general contours).
+/// - Generates hole-aware alternating-angle rectilinear or Connected Fermat Spiral bottom/top skins
+///   and sparse infill.
+/// - Registers inset bore `KeepOutZone`s so Pass 3 visibility-graph combing routes travels cleanly
+///   around precision bores.
+pub fn plan_brep_layers(
+    layers: &[BrepSliceLayer],
+    plan_cfg: &BrepPlanConfig,
+) -> Result<crate::fdm_plan::Program> {
+    use crate::fdm_plan::{
+        ExtrudePath, IRNode, KeepOutZone, ProcessRecipe, Program, Provenance, Role, SegmentValue,
+        circle_xy, fill_polygon, generate_fermat_spiral_fill, offset_polygon,
+        offset_polygon_with_holes, point_in_polygon, polygon_signed_area,
+    };
+
+    plan_cfg.slice.validate()?;
+
+    let lw = plan_cfg.slice.line_width_mm;
+    let lh = plan_cfg.slice.layer_height_mm;
+    let print_speed = (plan_cfg.slice.print_feed_mm_min / 60.0).max(1.0);
+    let travel_speed = (plan_cfg.slice.travel_feed_mm_min / 60.0).max(10.0);
+    let perimeters = plan_cfg.perimeter_count.max(1);
+    let solid_spacing = plan_cfg.solid_infill_spacing_mm.max(1.15 * lw);
+
+    let mut machine = plan_cfg.machine.clone();
+    machine.filament_diameter = plan_cfg.slice.filament_diameter_mm;
+
+    let mut nodes: Vec<IRNode> = Vec::new();
+    // Merge identical bore keepout polygons across contiguous layers deterministically via BTreeMap.
+    let mut keepout_spans: BTreeMap<Vec<(i64, i64)>, (String, Vec<[f64; 2]>, f64, f64)> =
+        BTreeMap::new();
+
+    let total_layers = layers.len();
+
+    for (seq_idx, layer) in layers.iter().enumerate() {
+        if layer.loops.is_empty() {
+            continue;
+        }
+        let layer_idx = layer.layer_index as usize;
+        let z_print = norm_zero(layer.z_mm + 0.5 * lh);
+        let fan_pct = if seq_idx == 0 {
+            machine.material.layer0_fan_speed_pct
+        } else {
+            machine.material.max_fan_speed_pct
+        };
+
+        let base_recipe = ProcessRecipe {
+            line_width: SegmentValue::Scalar(lw),
+            layer_height: SegmentValue::Scalar(lh),
+            print_speed: SegmentValue::Scalar(print_speed),
+            travel_speed,
+            retract_distance: plan_cfg.retract_distance_mm,
+            retract_speed: 35.0,
+            unretract_speed: 30.0,
+            unretract_extra: 0.0,
+            min_travel_for_retract: 1.5,
+            wipe_distance: plan_cfg.wipe_distance_mm,
+            wipe_while_retracting: true,
+            z_hop: plan_cfg.z_hop_mm,
+            fan_speed: fan_pct,
+            fan_lead_time: 0.0,
+            aux_fan_speed: None,
+            chamber_fan_speed: None,
+            nozzle_temp: f64::from(plan_cfg.slice.nozzle_temp_c),
+            bed_temp: f64::from(plan_cfg.slice.bed_temp_c),
+            flow_ratio: 1.0,
+            accel: None,
+            pressure_advance: None,
+            scarf_seam_length: 0.0,
+        };
+
+        let outers: Vec<&ContourLoop> = layer.loops.iter().filter(|l| !l.is_hole).collect();
+        let holes: Vec<&ContourLoop> = layer.loops.iter().filter(|l| l.is_hole).collect();
+        let outer_polys: Vec<Vec<[f64; 2]>> = outers.iter().map(|l| sample_loop_polygon(l)).collect();
+        let hole_polys: Vec<Vec<[f64; 2]>> = holes.iter().map(|l| sample_loop_polygon(l)).collect();
+
+        // 1. Register inset bore keep-out zones so travels comb around precision bores.
+        for (hi, h_loop) in holes.iter().enumerate() {
+            let kz_poly = if let Some((c, r, _)) = extract_pure_circle(h_loop) {
+                let r_kz = (r - plan_cfg.bore_keepout_margin_mm).max(0.25 * r);
+                if r_kz > 0.25 {
+                    Some(circle_xy(c[0], c[1], r_kz, 24))
+                } else {
+                    None
+                }
+            } else {
+                offset_polygon(&hole_polys[hi], -plan_cfg.bore_keepout_margin_mm, 2.5)
+                    .into_iter()
+                    .next()
+            };
+            if let Some(poly) = kz_poly {
+                let key: Vec<(i64, i64)> = poly
+                    .iter()
+                    .map(|p| ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64))
+                    .collect();
+                let z_lo = norm_zero((z_print - 0.5 * lh).max(0.0));
+                let z_hi = norm_zero(z_print + 0.5 * lh);
+                keepout_spans
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.2 = entry.2.min(z_lo);
+                        entry.3 = entry.3.max(z_hi);
+                    })
+                    .or_insert_with(|| (format!("bore_keepout_{hi}"), poly, z_lo, z_hi));
+            }
+        }
+
+        // 2. Emit exact analytical outer contours and bore perimeters (`Role::OuterWall`).
+        for (oi, lp) in outers.iter().enumerate() {
+            if let Some(ep) = contour_loop_to_extrude_path(
+                lp,
+                z_print,
+                Role::OuterWall,
+                base_recipe.clone(),
+                Provenance::new(format!("outer_contour_{oi}"), Some(layer_idx))
+                    .with_tag("slice_brep"),
+                plan_cfg.slice.split_full_circles,
+            ) {
+                nodes.push(IRNode::Extrude(ep));
+            }
+        }
+        for (hi, lp) in holes.iter().enumerate() {
+            if let Some(ep) = contour_loop_to_extrude_path(
+                lp,
+                z_print,
+                Role::OuterWall,
+                base_recipe.clone(),
+                Provenance::new(format!("bore_contour_{hi}"), Some(layer_idx))
+                    .with_tag("slice_brep"),
+                plan_cfg.slice.split_full_circles,
+            ) {
+                nodes.push(IRNode::Extrude(ep));
+            }
+        }
+
+        // 3. Emit inward perimeter walls (`Role::InnerWall`, `1..perimeters`).
+        for p_idx in 1..perimeters {
+            let offset_d = (p_idx as f64) * lw;
+            for (oi, lp) in outers.iter().enumerate() {
+                if let Some((center, radius, ccw)) = extract_pure_circle(lp) {
+                    let r_inner = radius - offset_d;
+                    if r_inner > 0.5 * lw {
+                        // Ensure inner outer-wall circle does not intrude into any hole.
+                        let collides_hole = holes.iter().enumerate().any(|(hi, h_lp)| {
+                            if let Some((hc, hr, _)) = extract_pure_circle(h_lp) {
+                                cr_hypot(center[0] - hc[0], center[1] - hc[1]) + hr + 0.5 * lw
+                                    >= r_inner
+                            } else {
+                                hole_polys[hi].iter().any(|&hp| {
+                                    cr_hypot(hp[0] - center[0], hp[1] - center[1]) >= r_inner
+                                })
+                            }
+                        });
+                        if !collides_hole {
+                            nodes.push(IRNode::Extrude(analytical_circle_extrude_path(
+                                center,
+                                r_inner,
+                                ccw,
+                                z_print,
+                                Role::InnerWall,
+                                base_recipe.clone(),
+                                Provenance::new(format!("inner_wall_{oi}_{p_idx}"), Some(layer_idx))
+                                    .with_tag("slice_brep"),
+                            )));
+                        }
+                    }
+                } else {
+                    for (sub_i, ring) in offset_polygon(&outer_polys[oi], -offset_d, 2.5)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let pts3: Vec<[f64; 3]> = ring
+                            .iter()
+                            .map(|p| [norm_zero(p[0]), norm_zero(p[1]), norm_zero(z_print)])
+                            .collect();
+                        if pts3.len() >= 4 {
+                            nodes.push(IRNode::Extrude(ExtrudePath::new(
+                                pts3,
+                                Role::InnerWall,
+                                base_recipe.clone(),
+                                Provenance::new(
+                                    format!("inner_wall_{oi}_{p_idx}_{sub_i}"),
+                                    Some(layer_idx),
+                                )
+                                .with_tag("slice_brep"),
+                                true,
+                            )));
+                        }
+                    }
+                }
+            }
+
+            for (hi, lp) in holes.iter().enumerate() {
+                if let Some((center, radius, ccw)) = extract_pure_circle(lp) {
+                    let r_exp = radius + offset_d;
+                    let sample_pt = [center[0] + r_exp, center[1]];
+                    let inside_outer = outer_polys.iter().any(|op| {
+                        point_in_polygon(sample_pt, op)
+                            && crate::fdm_plan::point_to_polygon_boundary_dist(sample_pt, op)
+                                >= 0.5 * lw
+                    });
+                    if inside_outer {
+                        nodes.push(IRNode::Extrude(analytical_circle_extrude_path(
+                            center,
+                            r_exp,
+                            ccw,
+                            z_print,
+                            Role::InnerWall,
+                            base_recipe.clone(),
+                            Provenance::new(format!("bore_wall_{hi}_{p_idx}"), Some(layer_idx))
+                                .with_tag("slice_brep"),
+                        )));
+                    }
+                } else {
+                    for (sub_i, mut ring) in offset_polygon(&hole_polys[hi], offset_d, 2.5)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if polygon_signed_area(&ring) > 0.0 {
+                            ring.reverse();
+                        }
+                        let fits = outer_polys
+                            .iter()
+                            .any(|op| ring.iter().all(|&p| point_in_polygon(p, op)));
+                        if fits && ring.len() >= 4 {
+                            let pts3: Vec<[f64; 3]> = ring
+                                .iter()
+                                .map(|p| [norm_zero(p[0]), norm_zero(p[1]), norm_zero(z_print)])
+                                .collect();
+                            nodes.push(IRNode::Extrude(ExtrudePath::new(
+                                pts3,
+                                Role::InnerWall,
+                                base_recipe.clone(),
+                                Provenance::new(
+                                    format!("bore_wall_{hi}_{p_idx}_{sub_i}"),
+                                    Some(layer_idx),
+                                )
+                                .with_tag("slice_brep"),
+                                true,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Emit BottomSkin / TopSkin / Sparse Infill clipped against outer walls + expanded bores.
+        let is_bottom = seq_idx < plan_cfg.solid_bottom_layers;
+        let is_top = seq_idx + plan_cfg.solid_top_layers >= total_layers;
+        let (fill_role, fill_spacing, feat_name) = if is_bottom {
+            (Role::BottomSkin, solid_spacing, "bottom_surface")
+        } else if is_top {
+            (Role::TopSkin, solid_spacing, "top_surface")
+        } else if plan_cfg.infill_spacing_mm > 1e-4 {
+            (Role::Infill, plan_cfg.infill_spacing_mm, "sparse_infill")
+        } else {
+            continue;
+        };
+
+        let infill_inset = (perimeters as f64 + 0.25) * lw;
+        let angle = if seq_idx % 2 == 0 {
+            PI / 4.0
+        } else {
+            -PI / 4.0
+        };
+
+        for (oi, outer_poly) in outer_polys.iter().enumerate() {
+            let contained_holes: Vec<Vec<[f64; 2]>> = hole_polys
+                .iter()
+                .filter(|hp| {
+                    hp.first()
+                        .is_some_and(|&p0| point_in_polygon(p0, outer_poly))
+                })
+                .cloned()
+                .collect();
+
+            let (inset_outers, expanded_holes) =
+                offset_polygon_with_holes(outer_poly, &contained_holes, infill_inset, 2.5);
+
+            for (sub_i, region_ext) in inset_outers.iter().enumerate() {
+                let region_holes: Vec<Vec<[f64; 2]>> = expanded_holes
+                    .iter()
+                    .filter(|h| h.first().is_some_and(|&p| point_in_polygon(p, region_ext)))
+                    .cloned()
+                    .collect();
+
+                if plan_cfg.use_fermat_infill && region_holes.is_empty() {
+                    let fermat_pts = generate_fermat_spiral_fill(region_ext, fill_spacing, z_print);
+                    if fermat_pts.len() >= 2 {
+                        nodes.push(IRNode::Extrude(ExtrudePath::new(
+                            fermat_pts,
+                            fill_role,
+                            base_recipe.clone(),
+                            Provenance::new(
+                                format!("{feat_name}_fermat_{oi}_{sub_i}"),
+                                Some(layer_idx),
+                            )
+                            .with_tag("slice_brep"),
+                            false,
+                        )));
+                    }
+                } else {
+                    let segs = fill_polygon(region_ext, &region_holes, fill_spacing, angle, false);
+                    for seg in segs {
+                        let pts3 = vec![
+                            [norm_zero(seg[0][0]), norm_zero(seg[0][1]), norm_zero(z_print)],
+                            [norm_zero(seg[1][0]), norm_zero(seg[1][1]), norm_zero(z_print)],
+                        ];
+                        nodes.push(IRNode::Extrude(ExtrudePath::new(
+                            pts3,
+                            fill_role,
+                            base_recipe.clone(),
+                            Provenance::new(feat_name, Some(layer_idx)).with_tag("slice_brep"),
+                            false,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let keepouts: Vec<KeepOutZone> = keepout_spans
+        .into_values()
+        .map(|(name, polygon_xy, z_min, z_max)| KeepOutZone {
+            name,
+            polygon_xy,
+            z_min,
+            z_max,
+        })
+        .collect();
+
+    let mut program = Program::new(nodes, machine).with_keepouts(keepouts);
+    program
+        .metadata
+        .insert("planner".to_owned(), "hiram-fdm-plan-v1".to_owned());
+    program
+        .metadata
+        .insert("source".to_owned(), SLICE_BREP_V1_KIND.to_owned());
+    Ok(program)
+}
+
+/// Plan `slice_brep` analytical layers into semantic IR via [`plan_brep_layers`] and compile
+/// through the 6-pass deterministic G-code compiler (`crate::fdm_plan::compile_program`).
+pub fn compile_brep_to_gcode(
+    layers: &[BrepSliceLayer],
+    plan_cfg: &BrepPlanConfig,
+) -> Result<crate::fdm_plan::CompileOutput> {
+    let program = plan_brep_layers(layers, plan_cfg)?;
+    let mut compiler_cfg = plan_cfg.compiler.clone();
+    compiler_cfg.split_full_circle_arcs = plan_cfg.slice.split_full_circles;
+    compiler_cfg.relative_extrusion = plan_cfg.slice.relative_extrusion;
+    Ok(crate::fdm_plan::compile_program(&program, &compiler_cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_plan_and_compile_frustum_with_bore_preserves_native_arcs() {
+        let frustum = AnalyticBrepSolid::FrustumWithBore {
+            center_xy_mm: [40.0, 40.0],
+            bottom_radius_mm: 15.0,
+            top_radius_mm: 12.0,
+            bore_radius_mm: 5.0,
+            z_min_mm: 0.0,
+            z_max_mm: 0.60,
+        };
+        let slice_cfg = SliceBrepConfig {
+            layer_height_mm: 0.20,
+            first_layer_z_mm: 0.20,
+            ..SliceBrepConfig::default()
+        };
+        let sliced = slice_analytic_solid(&frustum, &slice_cfg).expect("frustum slice succeeds");
+        let plan_cfg = BrepPlanConfig {
+            slice: slice_cfg,
+            perimeter_count: 2,
+            infill_spacing_mm: 2.0,
+            ..BrepPlanConfig::default()
+        };
+        let out = compile_brep_to_gcode(&sliced.layers, &plan_cfg).expect("compile succeeds");
+        assert!(out.gcode.contains("G2 ") && out.gcode.contains("G3 "));
+        assert!(!out.gcode.contains("G91"));
+        let bore_audit =
+            verify_bore_roundness_from_gcode(&out.gcode, [40.0, 40.0], 5.0, 0.25).unwrap();
+        assert!(bore_audit.passes_sub_micron);
+        assert_eq!(bore_audit.linear_moves_checked, 0);
+    }
+
+    #[test]
+    fn unit_full_circle_arc_splits_into_two_180deg_arc_spans() {
+        let lp = ContourLoop {
+            closed: true,
+            is_hole: true,
+            signed_area_mm2: -PI * 25.0,
+            primitives: vec![ContourPrimitive::Arc {
+                start: [25.0, 20.0],
+                end: [25.0, 20.0],
+                center: [20.0, 20.0],
+                radius_mm: 5.0,
+                ccw: false,
+                sweep_rad: TAU,
+            }],
+        };
+        let ep = contour_loop_to_extrude_path(
+            &lp,
+            0.20,
+            crate::fdm_plan::Role::OuterWall,
+            crate::fdm_plan::ProcessRecipe::default(),
+            crate::fdm_plan::Provenance::new("full_bore", Some(0)),
+            true,
+        )
+        .expect("valid full-circle path");
+        assert_eq!(ep.arcs.len(), 2);
+        assert!(ep.arcs.iter().all(|a| a.cw));
+    }
+
+    #[test]
+    fn unit_invalid_plan_config_fails_closed() {
+        let mut bad_cfg = BrepPlanConfig::default();
+        bad_cfg.slice.line_width_mm = 0.0;
+        assert_eq!(plan_brep_layers(&[], &bad_cfg).unwrap_err(), "bad_slice_config");
+        assert_eq!(compile_brep_to_gcode(&[], &bad_cfg).unwrap_err(), "bad_slice_config");
+    }
+}

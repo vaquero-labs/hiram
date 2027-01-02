@@ -837,6 +837,7 @@ fn verify_v2_receipt(
 
 pub mod cam_gen;
 pub mod cli;
+pub mod fdm_plan;
 pub mod notices;
 pub mod slice_brep;
 pub mod verifier;
