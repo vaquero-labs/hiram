@@ -1,31 +1,36 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Wave 2C `PARITY` Full `G13` Conformance Matrix Harness.
+"""Wave 3 `PARITY` Full `G13` Conformance Matrix Harness.
 
 Executes live end-to-end conformance across every qualified `G13` transport,
-client surface, frozen v1+v2 vector suite, and adversarial negative control on
-this host, emitting an honest machine-readable JSON + Markdown matrix that
-marks every live-verified cell `PASS`, any failing cell `FAIL`, and every
-unprovisioned host/tool cell (Linux CI, Windows, external Wasmtime binary,
-unwired production worker `worker-v2.sock`, optional Orca DMG) `OPEN`.
+client surface, frozen v1+v2 vector suite, production UDS v2 daemons, optional
+live OrcaSlicer `slice.v1`, in-repo `hiram-wasm-host` + optional external
+`wasmtime` guest execution, and adversarial negative controls, plus
+`--merge-evidence` cross-host aggregation. Every live-verified cell is marked
+`PASS`, any failing cell `FAIL`, and every genuinely unprovisioned host or
+optional external tool cell `OPEN` (never faked).
 """
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 from contextlib import ExitStack, contextmanager
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import select
 import shutil
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -34,6 +39,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+import zipfile
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk/python"))
@@ -41,6 +52,60 @@ from hiram_sdk import HiramApiError, HiramClient, sha256_hex  # noqa: E402
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ARROW_STREAM_CT = "application/vnd.apache.arrow.stream"
+
+# UDS v2 wire protocol constants (`crates/runtime/src/v2_protocol.rs`)
+V2_MAGIC = 0x48  # b'H'
+V2_VERSION = 2
+V2_PREFIX_LEN = 16
+V2_MAX_HDR_LEN = 64 * 1024
+V2_MAX_PAYLOAD_LEN = 1024 * 1024
+V2_PUT_STREAM_CREDIT_BYTES = 4 * 1024 * 1024
+V2_FLAG_REQUEST = 0x0001
+V2_FLAG_RESPONSE = 0x0002
+V2_FLAG_EVENT = 0x0004
+V2_FLAG_END_STREAM = 0x0008
+V2_FLAG_HAS_FD = 0x0010
+V2_FLAG_ERROR = 0x0020
+V2_FLAG_CREDIT = 0x0040
+
+# Canonical WebAssembly 1.0 IEEE-754 quiet NaN constants for determinism checks
+WASM_NON_CANON_QNAN_I64 = 0x7FF8_0000_0000_CAFE  # 9221120237041142526
+WASM_CANON_QNAN_I64 = 0x7FF8_0000_0000_0000      # 9221120237041090560
+
+# Canonical qualified host matrix for single-host reporting and `--merge-evidence`
+HOST_PLATFORM_SPECS: Tuple[Tuple[str, str, Tuple[str, ...], str], ...] = (
+    ("host_darwin_arm64", "Darwin", ("arm64",), "macOS arm64 host"),
+    ("host_linux_x86_64", "Linux", ("x86_64",), "Linux x86_64 CI runner"),
+    ("host_linux_arm64", "Linux", ("aarch64", "arm64"), "Linux arm64 CI runner"),
+    ("host_windows_x86_64", "Windows", ("AMD64", "x86_64"), "Windows Job-Object/AppContainer host"),
+)
+HOST_CELL_IDS = frozenset(spec[0] for spec in HOST_PLATFORM_SPECS)
+
+HIRAM_WASM_HOST_REQUIRED_TESTS = (
+    "sandbox_config_enforces_nan_canonicalization_fuel_epoch_and_memory_bounds",
+    "wasm_binary_sandbox_enforces_zero_imports_nan_canon_fuel_store_limits_and_traps",
+    "sandboxed_verify_kernel_never_yields_pass_on_fuel_memory_or_trap_faults",
+    "wit_host_matches_wit_idl_1_to_1",
+    "wit_resource_drop_never_cancels_or_acks_durable_jobs_and_supports_key_reconnect",
+    "wit_host_explicit_cancel_capability_gating_revocation_and_typed_errors",
+    "wit_host_fdm_verify_v2_physics_roles_validation_and_sandbox_faults",
+    "report_wasm_toolchain_and_audit_live_wasm_if_installed",
+)
+
+
+def _temp_dir(prefix: str) -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(
+        prefix=prefix,
+        dir="/tmp" if platform.system() != "Windows" else None,
+    )
+
+
+def is_valid_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
 
 
 def check(cond: bool, msg: Any) -> None:
@@ -65,7 +130,10 @@ def resolve_binary_and_target(explicit: Optional[Path] = None) -> Tuple[Path, Pa
         return p, p.parent.parent
     # A sibling worktree can represent a different revision of the contract.
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-    for p in (target / "debug/hiram", target / "release/hiram"):
+    candidates = [target / "debug/hiram", target / "release/hiram"]
+    if platform.system() == "Windows":
+        candidates = [target / "debug/hiram.exe", target / "release/hiram.exe"] + candidates
+    for p in candidates:
         if p.is_file():
             resolved = p.resolve()
             return resolved, resolved.parent.parent
@@ -171,6 +239,722 @@ def uds_call(
     return resp["body"], data
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python UDS v2 Multiplexed Client (`worker-v2.sock` + `SCM_RIGHTS`)
+# ---------------------------------------------------------------------------
+
+class UdsV2Error(RuntimeError):
+    def __init__(self, code: str, retryable: bool, header: Dict[str, Any]) -> None:
+        super().__init__(f"UDS v2 error `{code}` (retryable={retryable}): {header}")
+        self.code = code
+        self.retryable = retryable
+        self.header = header
+
+
+class UdsV2Frame:
+    __slots__ = ("flags", "stream_id", "header", "payload", "fd")
+
+    def __init__(
+        self,
+        flags: int,
+        stream_id: int,
+        header: Dict[str, Any],
+        payload: bytes,
+        fd: Optional[int],
+    ) -> None:
+        self.flags = flags
+        self.stream_id = stream_id
+        self.header = header
+        self.payload = payload
+        self.fd = fd
+
+
+def encode_v2_prefix(flags: int, stream_id: int, hdr_len: int, payload_len: int) -> bytes:
+    """Encode a 16-byte big-endian UDS v2 frame prefix matching `v2_protocol.rs`."""
+    check(0 <= flags <= 0xFFFF, f"bad_frame: invalid flags {flags}")
+    check(0 <= stream_id <= 0xFFFFFFFF, f"bad_frame: invalid stream_id {stream_id}")
+    check(1 <= hdr_len <= V2_MAX_HDR_LEN, f"bad_frame: hdr_len {hdr_len} out of 1..={V2_MAX_HDR_LEN}")
+    check(
+        0 <= payload_len <= V2_MAX_PAYLOAD_LEN,
+        f"bad_frame: payload_len {payload_len} out of 0..={V2_MAX_PAYLOAD_LEN}",
+    )
+    return struct.pack(">BBHIII", V2_MAGIC, V2_VERSION, flags, stream_id, hdr_len, payload_len)
+
+
+def decode_v2_prefix(raw: bytes) -> Tuple[int, int, int, int]:
+    """Decode and validate a 16-byte big-endian UDS v2 frame prefix."""
+    check(len(raw) == V2_PREFIX_LEN, f"bad_frame: expected {V2_PREFIX_LEN}B prefix, got {len(raw)}")
+    magic, version, flags, stream_id, hdr_len, payload_len = struct.unpack(">BBHIII", raw)
+    check(magic == V2_MAGIC, f"bad_frame: invalid magic 0x{magic:02x}")
+    check(version == V2_VERSION, f"unsupported_version: v={version}")
+    check(1 <= hdr_len <= V2_MAX_HDR_LEN, f"bad_frame: hdr_len {hdr_len} out of range")
+    check(0 <= payload_len <= V2_MAX_PAYLOAD_LEN, f"bad_frame: payload_len {payload_len} out of range")
+    return flags, stream_id, hdr_len, payload_len
+
+
+def read_verified_immutable_fd(fd: int, expected_bytes: int, expected_sha256: str) -> bytes:
+    """Verify an `SCM_RIGHTS` descriptor is strictly `O_RDONLY`, regular, `0o400`, and matches digest."""
+    try:
+        if fcntl is not None:
+            fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            check((fl & os.O_ACCMODE) == os.O_RDONLY, f"get_fd returned non-O_RDONLY fd flags={fl}")
+        st = os.fstat(fd)
+        check(stat.S_ISREG(st.st_mode), f"get_fd returned non-regular fd mode={oct(st.st_mode)}")
+        mode = stat.S_IMODE(st.st_mode)
+        check((mode & 0o222) == 0, f"get_fd returned writable fd mode={oct(mode)}")
+        check((mode & 0o077) == 0, f"get_fd returned group/other accessible fd mode={oct(mode)}")
+        check(st.st_size == expected_bytes, f"get_fd size mismatch: {st.st_size} != {expected_bytes}")
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: List[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        data = b"".join(chunks)
+        check(len(data) == expected_bytes, f"get_fd read {len(data)} != {expected_bytes}")
+        check(sha256_hex(data) == expected_sha256, "get_fd sha256 mismatch")
+        return data
+    finally:
+        os.close(fd)
+
+
+class UdsV2Client:
+    """Persistent multiplexed UDS v2 client supporting `SCM_RIGHTS` FD passing and `watch`."""
+
+    def __init__(
+        self,
+        sock_path: Optional[Path],
+        authority: Optional[str] = None,
+        timeout: float = 30.0,
+        *,
+        _sock: Optional[socket.socket] = None,
+    ) -> None:
+        if _sock is not None:
+            self.sock = _sock
+            self.sock.settimeout(timeout)
+        else:
+            check(sock_path is not None, "sock_path required")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout)
+                sock.connect(str(sock_path))
+            except Exception:
+                sock.close()
+                raise
+            self.sock = sock
+        self.authority = authority
+        self._next_stream_id = 1
+        self._buffered_events: List[UdsV2Frame] = []
+
+    @classmethod
+    def from_socket(
+        cls, sock: socket.socket, authority: Optional[str] = None, timeout: float = 30.0
+    ) -> "UdsV2Client":
+        return cls(None, authority=authority, timeout=timeout, _sock=sock)
+
+    def __enter__(self) -> "UdsV2Client":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for ev in self._buffered_events:
+            if ev.fd is not None:
+                try:
+                    os.close(ev.fd)
+                except OSError:
+                    pass
+        self._buffered_events.clear()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def alloc_stream(self) -> int:
+        sid = self._next_stream_id
+        self._next_stream_id = (self._next_stream_id + 1) & 0xFFFFFFFF
+        if self._next_stream_id == 0:
+            self._next_stream_id = 1
+        return sid
+
+    def send_request(
+        self,
+        stream_id: int,
+        op: str,
+        body: Dict[str, Any],
+        payload: bytes = b"",
+        fd: Optional[int] = None,
+    ) -> None:
+        hdr_obj: Dict[str, Any] = {
+            "v": V2_VERSION,
+            "id": f"g13v2-{stream_id}",
+            "op": op,
+            "body": body,
+        }
+        if self.authority is not None:
+            hdr_obj["authority"] = self.authority
+        hdr_bytes = json.dumps(hdr_obj, separators=(",", ":")).encode("utf-8")
+        flags = V2_FLAG_REQUEST | (V2_FLAG_HAS_FD if fd is not None else 0)
+        prefix = encode_v2_prefix(flags, stream_id, len(hdr_bytes), len(payload))
+        if fd is not None:
+            anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+            sent = self.sock.sendmsg([prefix], anc)
+            check(sent == V2_PREFIX_LEN, f"short sendmsg prefix: {sent}")
+            self.sock.sendall(hdr_bytes)
+            if payload:
+                self.sock.sendall(payload)
+        else:
+            self.sock.sendall(prefix + hdr_bytes + payload)
+
+    def recv_frame(self) -> UdsV2Frame:
+        prefix_buf = bytearray()
+        attached_fd: Optional[int] = None
+        cmsg_space = socket.CMSG_SPACE(array.array("i").itemsize * 4)
+        try:
+            while len(prefix_buf) < V2_PREFIX_LEN:
+                data, ancdata, msg_flags, _ = self.sock.recvmsg(
+                    V2_PREFIX_LEN - len(prefix_buf), cmsg_space
+                )
+                got_fds: List[int] = []
+                for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                        arr = array.array("i")
+                        usable = len(cmsg_data) - (len(cmsg_data) % arr.itemsize)
+                        arr.frombytes(cmsg_data[:usable])
+                        for raw_fd in arr:
+                            if raw_fd >= 0:
+                                os.set_inheritable(raw_fd, False)
+                                got_fds.append(raw_fd)
+                if (msg_flags & getattr(socket, "MSG_CTRUNC", 0)) != 0 or len(got_fds) > 1:
+                    for raw_fd in got_fds:
+                        os.close(raw_fd)
+                    raise RuntimeError("bad_frame: truncated or multi-fd SCM_RIGHTS cmsg")
+                if got_fds:
+                    if attached_fd is not None:
+                        os.close(got_fds[0])
+                        raise RuntimeError("bad_frame: duplicate SCM_RIGHTS fd on prefix")
+                    attached_fd = got_fds[0]
+                if not data:
+                    raise RuntimeError("unexpected EOF on UDS v2 socket")
+                prefix_buf.extend(data)
+
+            flags, stream_id, hdr_len, payload_len = decode_v2_prefix(bytes(prefix_buf))
+            has_fd = (flags & V2_FLAG_HAS_FD) != 0
+            check(has_fd == (attached_fd is not None), f"bad_frame: HAS_FD={has_fd} vs fd={attached_fd}")
+            hdr_bytes = read_exact_sock(self.sock, hdr_len)
+            header = json.loads(hdr_bytes.decode("utf-8"))
+            payload = read_exact_sock(self.sock, payload_len) if payload_len > 0 else b""
+            out_fd = attached_fd
+            attached_fd = None
+            return UdsV2Frame(flags, stream_id, header, payload, out_fd)
+        finally:
+            if attached_fd is not None:
+                try:
+                    os.close(attached_fd)
+                except OSError:
+                    pass
+
+    def call_raw(
+        self, op: str, body: Dict[str, Any], payload: bytes = b"", fd: Optional[int] = None
+    ) -> UdsV2Frame:
+        sid = self.alloc_stream()
+        self.send_request(sid, op, body, payload=payload, fd=fd)
+        while True:
+            frame = self.recv_frame()
+            if (frame.flags & V2_FLAG_EVENT) != 0:
+                self._buffered_events.append(frame)
+                continue
+            check(frame.stream_id == sid, f"unexpected stream_id {frame.stream_id} (expected {sid})")
+            return frame
+
+    def call(
+        self, op: str, body: Dict[str, Any], payload: bytes = b"", fd: Optional[int] = None
+    ) -> Tuple[Dict[str, Any], bytes, Optional[int]]:
+        frame = self.call_raw(op, body, payload=payload, fd=fd)
+        if frame.header.get("ok") is not True:
+            if frame.fd is not None:
+                os.close(frame.fd)
+            err = frame.header.get("error") or {}
+            raise UdsV2Error(
+                str(err.get("code", "unavailable")),
+                bool(err.get("retryable", False)),
+                frame.header,
+            )
+        return frame.header["body"], frame.payload, frame.fd
+
+    def recv_event(self, stream_id: Optional[int] = None) -> UdsV2Frame:
+        for idx, ev in enumerate(self._buffered_events):
+            if stream_id is None or ev.stream_id == stream_id:
+                return self._buffered_events.pop(idx)
+        while True:
+            frame = self.recv_frame()
+            check((frame.flags & V2_FLAG_EVENT) != 0, f"expected event frame, got flags=0x{frame.flags:x}")
+            if stream_id is None or frame.stream_id == stream_id:
+                return frame
+            self._buffered_events.append(frame)
+
+
+# ---------------------------------------------------------------------------
+# Minimal Pure-Python WebAssembly 1.0 Binary Builder & Wasmtime CLI Probe
+# ---------------------------------------------------------------------------
+
+def _wasm_uleb128(value: int) -> bytes:
+    check(value >= 0, f"negative uleb128 value: {value}")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            byte |= 0x80
+        out.append(byte)
+        if not value:
+            break
+    return bytes(out)
+
+
+def _wasm_section(section_id: int, payload: bytes) -> bytes:
+    return bytes([section_id]) + _wasm_uleb128(len(payload)) + payload
+
+
+def _wasm_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return _wasm_uleb128(len(raw)) + raw
+
+
+def build_wasm_g13_probe_module() -> bytes:
+    """Build a valid zero-import WebAssembly 1.0 MVP binary module with 3 exports:
+    - `add_i32(i32, i32) -> i32`: deterministic integer addition
+    - `nan_canon_bits(i64) -> i64`: `i64.reinterpret_f64(f64.reinterpret_i64(x) + 1.0)`
+      to prove Cranelift NaN canonicalization maps non-canonical qNaN payloads to
+      `0x7ff8_0000_0000_0000` (`9221120237041090560`)
+    - `spin() -> ()`: infinite loop proving `--fuel` metering traps on fuel exhaustion
+    """
+    wasm = bytearray(b"\x00asm\x01\x00\x00\x00")
+
+    # Section 1 (Type): 3 function types
+    sec_type = bytearray(_wasm_uleb128(3))
+    sec_type.extend(b"\x60\x02\x7f\x7f\x01\x7f")  # type 0: (i32, i32) -> (i32)
+    sec_type.extend(b"\x60\x01\x7e\x01\x7e")      # type 1: (i64) -> (i64)
+    sec_type.extend(b"\x60\x00\x00")              # type 2: () -> ()
+    wasm.extend(_wasm_section(1, bytes(sec_type)))
+
+    # Section 3 (Function): 3 functions -> type indices [0, 1, 2]
+    wasm.extend(_wasm_section(3, b"\x03\x00\x01\x02"))
+
+    # Section 7 (Export): add_i32, nan_canon_bits, spin
+    sec_export = bytearray(_wasm_uleb128(3))
+    for idx, name in enumerate(("add_i32", "nan_canon_bits", "spin")):
+        sec_export.extend(_wasm_str(name))
+        sec_export.append(0x00)  # func export
+        sec_export.extend(_wasm_uleb128(idx))
+    wasm.extend(_wasm_section(7, bytes(sec_export)))
+
+    # Section 10 (Code): 3 function bodies
+    body_add = b"\x00\x20\x00\x20\x01\x6a\x0b"
+    body_nan = b"\x00\x20\x00\xbf\x44" + struct.pack("<d", 1.0) + b"\xa0\xbd\x0b"
+    body_spin = b"\x00\x03\x40\x0c\x00\x0b\x0b"
+    sec_code = bytearray(_wasm_uleb128(3))
+    for body in (body_add, body_nan, body_spin):
+        sec_code.extend(_wasm_uleb128(len(body)))
+        sec_code.extend(body)
+    wasm.extend(_wasm_section(10, bytes(sec_code)))
+    return bytes(wasm)
+
+
+def detect_wasmtime_flags(wasmtime_bin: str) -> Tuple[str, List[str], Callable[[int], List[str]]]:
+    """Probe the installed `wasmtime` CLI for version, NaN-canonicalization flag, and fuel flag."""
+    ver_res = sp.run([wasmtime_bin, "--version"], capture_output=True, text=True, timeout=15)
+    check(ver_res.returncode == 0, f"wasmtime --version failed: {ver_res.stderr}")
+    version = ver_res.stdout.strip()
+
+    w_help = sp.run([wasmtime_bin, "-W", "help"], capture_output=True, text=True, timeout=15)
+    c_help = sp.run([wasmtime_bin, "-C", "help"], capture_output=True, text=True, timeout=15)
+    r_help = sp.run([wasmtime_bin, "run", "--help"], capture_output=True, text=True, timeout=15)
+    w_txt = w_help.stdout + w_help.stderr
+    c_txt = c_help.stdout + c_help.stderr
+    r_txt = r_help.stdout + r_help.stderr
+
+    if "nan-canonicalization" in w_txt:
+        nan_flags = ["-W", "nan-canonicalization=y"]
+    elif "cranelift-nan-canonicalization" in c_txt:
+        nan_flags = ["-C", "cranelift-nan-canonicalization=y"]
+    else:
+        nan_flags = ["--cranelift-nan-canonicalization=y"]
+
+    if "--fuel" in r_txt:
+        fuel_fn: Callable[[int], List[str]] = lambda n: ["--fuel", str(n)]
+    elif "fuel" in w_txt:
+        fuel_fn = lambda n: ["-W", f"fuel={n}"]
+    else:
+        raise RuntimeError("Installed wasmtime CLI does not advertise fuel metering support")
+
+    return version, nan_flags, fuel_fn
+
+
+def run_external_wasmtime_probe(wasmtime_bin: str) -> str:
+    """Execute our inline WebAssembly 1.0 module under external `wasmtime` with NaN canon + fuel trap."""
+    version, nan_flags, fuel_fn = detect_wasmtime_flags(wasmtime_bin)
+    wasm_bytes = build_wasm_g13_probe_module()
+    with _temp_dir("gwasm-") as td:
+        mod_path = Path(td) / "g13_probe.wasm"
+        mod_path.write_bytes(wasm_bytes)
+
+        # 1. Deterministic integer arithmetic under fuel limit
+        r_add = sp.run(
+            [wasmtime_bin, "run", *nan_flags, *fuel_fn(10_000), "--invoke", "add_i32", str(mod_path), "19", "23"],
+            capture_output=True, text=True, timeout=30,
+        )
+        check(r_add.returncode == 0, f"wasmtime add_i32 failed: {r_add.stderr or r_add.stdout}")
+        check(r_add.stdout.strip() == "42", f"expected add_i32=42, got {r_add.stdout!r}")
+
+        # 2. NaN canonicalization: non-canonical qNaN payload 0x7ff8_0000_0000_cafe -> 0x7ff8_0000_0000_0000
+        r_nan = sp.run(
+            [
+                wasmtime_bin, "run", *nan_flags, *fuel_fn(10_000),
+                "--invoke", "nan_canon_bits", str(mod_path), str(WASM_NON_CANON_QNAN_I64),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        check(r_nan.returncode == 0, f"wasmtime nan_canon_bits failed: {r_nan.stderr or r_nan.stdout}")
+        check(
+            r_nan.stdout.strip() == str(WASM_CANON_QNAN_I64),
+            f"expected canonical qNaN {WASM_CANON_QNAN_I64}, got {r_nan.stdout!r}",
+        )
+
+        # 3. Negative control: infinite loop MUST trap on fuel exhaustion under `--fuel 500`
+        r_spin = sp.run(
+            [wasmtime_bin, "run", *nan_flags, *fuel_fn(500), "--invoke", "spin", str(mod_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        combined = (r_spin.stderr + "\n" + r_spin.stdout).strip()
+        check(r_spin.returncode != 0, f"expected fuel exhaustion trap on spin(), got rc=0: {combined}")
+        check("fuel" in combined.lower(), f"expected fuel trap diagnostic on spin(), got: {combined[:300]}")
+
+    return (
+        f"External `{version}` PASS ({' '.join(nan_flags)}, fuel): "
+        f"add_i32(19,23)=42, nan_canon_bits=0x{WASM_CANON_QNAN_I64:016x}, spin() trapped on fuel exhaustion"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live OrcaSlicer Image Discovery & Provisioning Helpers
+# ---------------------------------------------------------------------------
+
+def _read_zip_member_ci(zf: zipfile.ZipFile, target_lower: str) -> bytes:
+    """Read a ZIP member matching `target_lower` case-insensitively (matching `workers/orca/src/inspect.rs`)."""
+    matches = [info for info in zf.infolist() if info.filename.lower() == target_lower]
+    check(len(matches) == 1, f"expected 1 case-insensitive match for `{target_lower}` in archive, found {len(matches)}")
+    return zf.read(matches[0])
+
+
+def load_pinned_orca_images() -> Dict[str, str]:
+    sums_path = ROOT / "workers/orca/images.sha256"
+    pinned: Dict[str, str] = {}
+    if not sums_path.is_file():
+        return pinned
+    for raw_line in sums_path.read_text("utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and is_valid_sha256(parts[0]):
+            pinned[parts[1]] = parts[0]
+    return pinned
+
+
+def expected_orca_image_filename() -> Optional[str]:
+    sys_os = platform.system()
+    arch = platform.machine()
+    if sys_os == "Darwin":
+        return "OrcaSlicer_Mac_universal_V2.5.3.dmg"
+    if sys_os == "Linux" and arch == "x86_64":
+        return "OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.3.AppImage"
+    if sys_os == "Linux" and arch in ("aarch64", "arm64"):
+        return "OrcaSlicer_Linux_AppImage_Ubuntu2404_aarch64_V2.5.3.AppImage"
+    return None
+
+
+def discover_orca_provisioning(
+    binary: Path, explicit_image: Optional[Path] = None
+) -> Tuple[Optional[str], Optional[Path], str]:
+    """Honestly detect whether an OrcaSlicer image, embedded build, or pinned CLI is available."""
+    if explicit_image is None and os.environ.get("HIRAM_ORCA_IMAGE"):
+        explicit_image = Path(os.environ["HIRAM_ORCA_IMAGE"])
+    if explicit_image is not None:
+        resolved = explicit_image.expanduser().resolve()
+        check(resolved.is_file(), f"Configured OrcaSlicer image not found: {resolved}")
+        return "file", resolved, f"explicit image {resolved.name}"
+
+    # Check if the `hiram` binary embeds a pinned OrcaSlicer image.
+    inv_res = sp.run([str(binary), "inventory", "--json"], capture_output=True, text=True, timeout=30)
+    if inv_res.returncode == 0:
+        try:
+            inv = json.loads(inv_res.stdout)
+            if inv.get("embedsOrcaImage") is True:
+                return "embedded", None, "embedded OrcaSlicer image in hiram binary"
+        except Exception:
+            pass
+
+    # Check explicit pinned local CLI env vars.
+    if os.environ.get("HIRAM_ORCA_CLI") and os.environ.get("HIRAM_ORCA_CLI_SHA256"):
+        return "local_cli", None, f"HIRAM_ORCA_CLI={os.environ['HIRAM_ORCA_CLI']}"
+
+    # Auto-detect local pinned image matching `workers/orca/images.sha256`.
+    fname = expected_orca_image_filename()
+    if fname is not None:
+        pinned = load_pinned_orca_images()
+        expected_sha = pinned.get(fname)
+        for cand in (ROOT / "workers/orca/vendor" / fname, Path.home() / "Downloads" / fname):
+            if cand.is_file():
+                if expected_sha is None or binary_digest(cand) == expected_sha:
+                    return "file", cand.resolve(), f"auto-detected pinned image {cand}"
+
+    return None, None, "no pinned OrcaSlicer image, embedded build, or HIRAM_ORCA_CLI provisioned"
+
+
+# ---------------------------------------------------------------------------
+# Cross-Host Evidence Aggregation (`--merge-evidence`)
+# ---------------------------------------------------------------------------
+
+def classify_host_platform(os_name: Any, arch: Any) -> str:
+    """Map `(host.os, host.arch)` to its canonical `host_*` cell ID or reject unrecognized/spoofed values."""
+    if not isinstance(os_name, str) or not isinstance(arch, str):
+        raise RuntimeError(f"Invalid host platform types: os={os_name!r}, arch={arch!r}")
+    for cell_id, exp_os, exp_arches, _ in HOST_PLATFORM_SPECS:
+        if os_name == exp_os and arch in exp_arches:
+            return cell_id
+    raise RuntimeError(f"Unsupported or spoofed host platform: os={os_name!r}, arch={arch!r}")
+
+
+_UNPROVISIONED_HOST_RE = re.compile(r"Unprovisioned on current host \(([^ )]+) ([^)]+)\)")
+
+
+def _validate_single_host_report(path: Path) -> Tuple[str, Dict[str, Any], Dict[str, int]]:
+    raw_text = path.read_text("utf-8")
+    report = json.loads(raw_text)
+    check(isinstance(report, dict), f"{path}: report must be a JSON object")
+    check(report.get("kind") == "parity-g13.v1", f"{path}: expected kind=='parity-g13.v1', got {report.get('kind')!r}")
+    check(report.get("schemaVersion") == 1, f"{path}: expected schemaVersion==1, got {report.get('schemaVersion')!r}")
+    check(report.get("merged") is not True, f"{path}: cannot feed an already-merged report into --merge-evidence")
+
+    host = report.get("host")
+    check(isinstance(host, dict), f"{path}: missing host object")
+    git_head = host.get("gitHead")
+    check(
+        isinstance(git_head, str) and bool(git_head.strip()) and git_head != "unknown",
+        f"{path}: invalid or missing host.gitHead ({git_head!r})",
+    )
+    hiram_sha = host.get("hiramSha256")
+    check(is_valid_sha256(hiram_sha), f"{path}: missing or invalid 64-hex host.hiramSha256 ({hiram_sha!r})")
+    check(isinstance(host.get("release"), str) and bool(host["release"].strip()), f"{path}: missing host.release")
+    check(isinstance(host.get("hiramBinary"), str) and bool(host["hiramBinary"].strip()), f"{path}: missing host.hiramBinary")
+
+    host_cell_id = classify_host_platform(host.get("os"), host.get("arch"))
+
+    cells = report.get("cells")
+    check(isinstance(cells, list) and len(cells) > 0, f"{path}: cells must be a non-empty list")
+    actual_counts = {"PASS": 0, "FAIL": 0, "OPEN": 0, "TOTAL": 0}
+    seen_ids = set()
+    for cell in cells:
+        check(isinstance(cell, dict), f"{path}: cell must be a dict")
+        cid = cell.get("id")
+        grp = cell.get("group")
+        st = cell.get("status")
+        ev = cell.get("evidence")
+        check(isinstance(cid, str) and bool(cid), f"{path}: invalid cell id {cid!r}")
+        check(cid not in seen_ids, f"{path}: duplicate cell id {cid!r}")
+        seen_ids.add(cid)
+        check(isinstance(grp, str) and bool(grp), f"{path}: invalid group for {cid}")
+        check(st in ("PASS", "FAIL", "OPEN"), f"{path}: invalid status {st!r} for {cid}")
+        check(isinstance(ev, str), f"{path}: invalid evidence for {cid}")
+        actual_counts[st] += 1
+        actual_counts["TOTAL"] += 1
+
+        # Anti-spoofing: a single-host report cannot claim another OS/arch host cell PASSED,
+        # cannot list its own host cell as unprovisioned OPEN, and cannot carry mismatched
+        # "Unprovisioned on current host (<os> <arch>)" strings from another OS/arch.
+        if cid in HOST_CELL_IDS:
+            if cid != host_cell_id and st == "PASS":
+                raise RuntimeError(
+                    f"{path}: spoofed cross-host PASS for `{cid}` inside `{host_cell_id}` report"
+                )
+            if cid == host_cell_id and st == "OPEN":
+                raise RuntimeError(
+                    f"{path}: spoofed host header `{host_cell_id}` contradicted by OPEN self cell `{cid}`"
+                )
+            m = _UNPROVISIONED_HOST_RE.search(ev)
+            if m is not None:
+                ev_os, ev_arch = m.group(1), m.group(2)
+                if ev_os != host["os"] or ev_arch != host["arch"]:
+                    raise RuntimeError(
+                        f"{path}: spoofed host ({host['os']} {host['arch']}) contradicted by cell `{cid}` "
+                        f"evidence ({ev_os} {ev_arch})"
+                    )
+
+    declared_counts = report.get("counts")
+    check(isinstance(declared_counts, dict), f"{path}: missing counts object")
+    for key in ("PASS", "FAIL", "OPEN", "TOTAL"):
+        check(
+            declared_counts.get(key) == actual_counts[key],
+            f"{path}: counts.{key} mismatch (declared={declared_counts.get(key)}, actual={actual_counts[key]})",
+        )
+    expected_local_ok = actual_counts["FAIL"] == 0 and actual_counts["PASS"] > 0
+    if "localChecksPassed" in report:
+        check(
+            bool(report["localChecksPassed"]) == expected_local_ok,
+            f"{path}: localChecksPassed disagrees with actual cell counts",
+        )
+
+    return host_cell_id, report, actual_counts
+
+
+def merge_evidence(paths: List[Path]) -> Dict[str, Any]:
+    """Aggregate per-host `parity-g13.v1` JSON evidence reports with strict anti-spoofing checks."""
+    check(len(paths) > 0, "--merge-evidence requires at least one JSON report path")
+
+    common_git_head: Optional[str] = None
+    seen_hosts: Dict[str, List[Tuple[Path, Dict[str, Any], Dict[str, int]]]] = {}
+    host_summaries: List[Dict[str, Any]] = []
+
+    cell_order: List[str] = []
+    cell_group: Dict[str, str] = {}
+    cell_entries: Dict[str, List[Tuple[str, str, str, float]]] = {}
+
+    for path in paths:
+        host_cell_id, report, counts = _validate_single_host_report(path)
+        host = report["host"]
+        git_head = host["gitHead"]
+        if common_git_head is None:
+            common_git_head = git_head
+        else:
+            check(
+                git_head == common_git_head,
+                f"gitHead mismatch: {path} has {git_head!r}, expected {common_git_head!r}",
+            )
+
+        local_ok = counts["FAIL"] == 0 and counts["PASS"] > 0
+        seen_hosts.setdefault(host_cell_id, []).append((path, report, counts))
+        host_summaries.append({
+            "hostCell": host_cell_id,
+            "os": host["os"],
+            "release": host["release"],
+            "arch": host["arch"],
+            "gitHead": git_head,
+            "hiramSha256": host["hiramSha256"],
+            "localChecksPassed": local_ok,
+            "counts": counts,
+            "source": str(path),
+        })
+
+        host_label = f"{host['os']}/{host['arch']}"
+        for cell in report["cells"]:
+            cid = cell["id"]
+            if cid in HOST_CELL_IDS:
+                continue
+            if cid not in cell_entries:
+                cell_order.append(cid)
+                cell_group[cid] = cell["group"]
+                cell_entries[cid] = []
+            cell_entries[cid].append(
+                (host_label, cell["status"], cell["evidence"], float(cell.get("elapsed_ms", 0.0)))
+            )
+
+    mx = Matrix()
+    for cid in cell_order:
+        entries = cell_entries[cid]
+        fails = [e for e in entries if e[1] == "FAIL"]
+        passes = [e for e in entries if e[1] == "PASS"]
+        opens = [e for e in entries if e[1] == "OPEN"]
+        max_ms = max((e[3] for e in entries), default=0.0)
+        if fails:
+            detail = "; ".join(f"[{h}] {ev}" for h, _, ev, _ in fails)
+            mx.add(cid, cell_group[cid], "FAIL", f"Failed on {len(fails)}/{len(entries)} host(s): {detail}", max_ms)
+        elif passes:
+            hosts_str = ", ".join(h for h, _, _, _ in passes)
+            mx.add(
+                cid,
+                cell_group[cid],
+                "PASS",
+                f"Verified on [{hosts_str}]: {passes[0][2]}",
+                max_ms,
+            )
+        else:
+            mx.add(cid, cell_group[cid], "OPEN", opens[0][2] if opens else "Open on all contributing hosts", max_ms)
+
+    # Close host platform cells ONLY when a matching host report passed all local checks.
+    for host_cell_id, exp_os, exp_arches, label in HOST_PLATFORM_SPECS:
+        matched = seen_hosts.get(host_cell_id)
+        if not matched:
+            mx.add(
+                host_cell_id,
+                "host_platform",
+                "OPEN",
+                f"No matching host report for {label} ({exp_os} {'/'.join(exp_arches)})",
+                0.0,
+            )
+            continue
+        failed_reports = [
+            (p, r, c) for (p, r, c) in matched if c["FAIL"] > 0 or c["PASS"] == 0
+        ]
+        if failed_reports:
+            detail = "; ".join(
+                f"{r['host']['os']} {r['host']['arch']} ({c['PASS']} PASS, {c['FAIL']} FAIL)"
+                for _, r, c in failed_reports
+            )
+            mx.add(
+                host_cell_id,
+                "host_platform",
+                "FAIL",
+                f"Matching host report failed local checks: {detail}",
+                0.0,
+            )
+        else:
+            best_r, best_c = matched[0][1], matched[0][2]
+            h = best_r["host"]
+            mx.add(
+                host_cell_id,
+                "host_platform",
+                "PASS",
+                (
+                    f"Closed by matching {h['os']} {h['release']} ({h['arch']}) report "
+                    f"(hiramSha256={h['hiramSha256'][:12]}..., {best_c['PASS']} PASS, 0 FAIL)"
+                ),
+                0.0,
+            )
+
+    digest_material = "\n".join(
+        sorted(
+            f"{h['hostCell']}:{h['os']}:{h['arch']}:{h['hiramSha256']}"
+            for h in host_summaries
+        )
+    )
+    combined_sha = hashlib.sha256(digest_material.encode("utf-8")).hexdigest()
+    meta = {
+        "os": "multi-host",
+        "release": f"{len(host_summaries)} host report(s)",
+        "arch": ",".join(sorted({h["hostCell"] for h in host_summaries})),
+        "gitHead": common_git_head or "unknown",
+        "hiramBinary": "multi-host",
+        "hiramSha256": combined_sha,
+    }
+    counts = mx.counts()
+    return {
+        "schemaVersion": 1,
+        "kind": "parity-g13.v1",
+        "merged": True,
+        "gateStatus": mx.gate_status(),
+        "passed": mx.gate_status() == "PASS",
+        "localChecksPassed": counts["FAIL"] == 0 and counts["PASS"] > 0,
+        "host": meta,
+        "hosts": host_summaries,
+        "counts": counts,
+        "cells": mx.cells,
+        "markdown": mx.render_markdown(meta),
+    }
+
+
 @contextmanager
 def orca_verify_server(binary: str, home: str, env: Dict[str, str]):
     doc = json.loads(sp.check_output([binary, "orca", "verify", "doctor"], env=env, timeout=30))
@@ -224,8 +1008,10 @@ def doctor_env(
     return wenv, pins
 
 
-def wait_complete(client: HiramClient, op: Dict[str, Any], expect: str = "succeeded") -> Dict[str, Any]:
-    deadline = time.monotonic() + 60.0
+def wait_complete(
+    client: HiramClient, op: Dict[str, Any], expect: str = "succeeded", timeout: float = 60.0
+) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
     while op["status"] in ("pending_admission", "queued", "running"):
         check(time.monotonic() < deadline, f"timeout waiting for {op}")
         time.sleep(0.015)
@@ -818,11 +1604,19 @@ class Matrix:
         return "\n".join(lines) + "\n"
 
 
-def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
+def run_parity(
+    binary: Path,
+    target_dir: Path,
+    *,
+    orca_image: Optional[Path] = None,
+    skip_live_orca: bool = False,
+) -> Dict[str, Any]:
     mx = Matrix()
     initial_digest = binary_digest(binary)
     bin_str = str(binary)
     cargo_env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    cur_os = platform.system()
+    cur_arch = platform.machine()
 
     # 1. Frozen SHA256SUMS across ALL 5 suites (3 existing v1 + 2 new v2)
     def check_sha256sums() -> str:
@@ -833,10 +1627,24 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
             "spec/v1/analyze-v2/SHA256SUMS",
             "spec/v1/verify-v2/SHA256SUMS",
         ]
-        out = sp.check_output(["shasum", "-a", "256", "-c"] + sums, cwd=ROOT, timeout=30).decode("utf-8")
-        ok_lines = [ln for ln in out.splitlines() if ln.endswith(": OK")]
-        check(len(ok_lines) == 97, f"expected 97 OK digests, got {len(ok_lines)}")
-        return f"97/97 frozen SHA256SUMS OK across 5 suites (v1 + verify-fdm + cam-verify + analyze-v2 + verify-v2)"
+        ok_count = 0
+        for rel_sum in sums:
+            sum_path = ROOT / rel_sum
+            check(sum_path.is_file(), f"missing SHA256SUMS: {rel_sum}")
+            for raw_line in sum_path.read_text("utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                check(len(parts) == 2 and is_valid_sha256(parts[0]), f"malformed checksum line in {rel_sum}: {line!r}")
+                expected_hex, rel_file = parts[0], parts[1].lstrip("*")
+                target_file = ROOT / rel_file
+                check(target_file.is_file(), f"missing frozen fixture {rel_file} (from {rel_sum})")
+                actual_hex = binary_digest(target_file)
+                check(actual_hex == expected_hex, f"SHA-256 mismatch for {rel_file}: {actual_hex} != {expected_hex}")
+                ok_count += 1
+        check(ok_count == 97, f"expected 97 OK digests, got {ok_count}")
+        return "97/97 frozen SHA256SUMS OK across 5 suites (v1 + verify-fdm + cam-verify + analyze-v2 + verify-v2)"
 
     mx.run_cell("frozen_sha256sums_all_5_suites", "negative_control", check_sha256sums)
 
@@ -860,17 +1668,298 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
 
     mx.run_cell("frozen_100_v1_edits", "negative_control", check_100_frozen_v1_edits)
 
-    # 3. Live 5-worker + multi-principal gateway session for REST v1/v2, UDS v1, SSE, WS, Flight,
-    #    CLI, 4 SDKs, MCP, C99/C++17 ABI, and live negative controls!
-    step_ftc09 = (ROOT / "workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp").read_bytes()
-    nc_pass = (ROOT / "workers/cam/spec/v1/verify/program_pass.nc").read_bytes()
-    nc_ctx = (ROOT / "workers/cam/tests/fixtures/context.json").read_bytes()
-    a2_dir = ROOT / "spec/v1/analyze-v2"
-    v2_dir = ROOT / "spec/v1/verify-v2"
-    fdm_dir = ROOT / "spec/v1/verify-fdm"
-    fdm_policy = json.loads((fdm_dir / "policy_a1_mini_annulus.json").read_text("utf-8"))
+    def _run_posix_live_suite() -> None:
+        step_ftc09 = (ROOT / "workers/cam/examples/fixtures/nist_ftc_09_asme1_rd.stp").read_bytes()
+        nc_pass = (ROOT / "workers/cam/spec/v1/verify/program_pass.nc").read_bytes()
+        nc_ctx = (ROOT / "workers/cam/tests/fixtures/context.json").read_bytes()
+        a2_dir = ROOT / "spec/v1/analyze-v2"
+        v2_dir = ROOT / "spec/v1/verify-v2"
+        fdm_dir = ROOT / "spec/v1/verify-fdm"
+        fdm_policy_bytes = (fdm_dir / "policy_a1_mini_annulus.json").read_bytes()
+        fdm_policy = json.loads(fdm_policy_bytes.decode("utf-8"))
+        fdm_clean_gcode = (fdm_dir / "clean_annulus.gcode").read_bytes()
 
-    with tempfile.TemporaryDirectory(prefix="hg13-", dir="/tmp") as home:
+        with _temp_dir("hg13-") as home:
+            _run_posix_live_session(
+                mx, binary, bin_str, cargo_env, home,
+                step_ftc09, nc_pass, nc_ctx, a2_dir, v2_dir, fdm_dir,
+                fdm_policy_bytes, fdm_policy, fdm_clean_gcode,
+            )
+
+    # 3. Live 5-worker + multi-principal gateway session (POSIX AF_UNIX / SCM_RIGHTS hosts)
+    posix_uds_available = cur_os != "Windows" and hasattr(socket, "AF_UNIX")
+    if not posix_uds_available:
+        for cid, grp in (
+            ("transport_rest_v1", "transport"),
+            ("transport_rest_v2_and_frozen_corpora", "transport"),
+            ("transport_uds_v1", "transport"),
+            ("transport_uds_v2_production_daemons", "transport"),
+            ("transport_uds_v2_runtime_reactor", "transport"),
+            ("transport_sse_pre_eof", "transport"),
+            ("transport_ws_watch_and_4401", "transport"),
+            ("transport_flight_arrow_ipc_and_401_403", "transport"),
+            ("client_cli", "client"),
+            ("client_mcp", "client"),
+            ("clients_4_sdks_and_zero_drift_codegen", "client"),
+            ("client_c99_cpp17_abi_and_sigsegv", "client"),
+            ("negative_409_key_conflict_and_403_cross_principal", "negative_control"),
+            ("negative_sticky_409_integrity_hold", "negative_control"),
+            ("negative_dropped_reply_recovery", "negative_control"),
+        ):
+            mx.add(cid, grp, "OPEN", f"POSIX AF_UNIX/SCM_RIGHTS live worker harness not applicable on {cur_os} {cur_arch}")
+    else:
+        _run_posix_live_suite()
+
+    # --- Client: In-Repo `hiram-wasm-host` (0-dep NaN-Canon Wasm 1.0 VM + WIT 1.1) & External `wasmtime` ---
+    wasm_host_passed = False
+
+    def test_hiram_wasm_host() -> str:
+        nonlocal wasm_host_passed
+        manifest = ROOT / "wasm/hiram-wasm-host/Cargo.toml"
+        check(manifest.is_file(), f"missing {manifest}")
+        res = sp.run(
+            ["cargo", "test", "--offline", "--manifest-path", str(manifest)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        require_cargo_tests(res, *HIRAM_WASM_HOST_REQUIRED_TESTS)
+        wasm_host_passed = True
+        return (
+            f"Offline 0-dep `hiram-wasm-host` PASS ({len(HIRAM_WASM_HOST_REQUIRED_TESTS)}/"
+            f"{len(HIRAM_WASM_HOST_REQUIRED_TESTS)} tests: NaN-canon Wasm 1.0 VM, fuel/epoch/16MiB limits, "
+            "WIT 1.1 resource drop!=cancel/ACK + fdm-verify-v2 physics)"
+        )
+
+    mx.run_cell("client_hiram_wasm_host_vm_and_wit", "client", test_hiram_wasm_host)
+
+    wasmtime_path = shutil.which("wasmtime")
+    if wasmtime_path is None:
+        host_note = (
+            f"local `hiram-wasm-host` offline VM/WIT tests ({len(HIRAM_WASM_HOST_REQUIRED_TESTS)}/"
+            f"{len(HIRAM_WASM_HOST_REQUIRED_TESTS)}) passed"
+            if wasm_host_passed
+            else "local `hiram-wasm-host` tests did not pass"
+        )
+        mx.add(
+            "client_wasmtime_wit_runtime_host",
+            "client",
+            "OPEN",
+            f"External `wasmtime` CLI binary not installed on PATH ({host_note})",
+        )
+    else:
+        def test_external_wasmtime() -> str:
+            check(wasm_host_passed, "in-repo `hiram-wasm-host` suite must pass before external wasmtime PASS")
+            ext_summary = run_external_wasmtime_probe(wasmtime_path)
+            return f"{ext_summary}; in-repo `hiram-wasm-host` {len(HIRAM_WASM_HOST_REQUIRED_TESTS)}/{len(HIRAM_WASM_HOST_REQUIRED_TESTS)} PASS"
+
+        mx.run_cell("client_wasmtime_wit_runtime_host", "client", test_external_wasmtime)
+
+    # --- Live OrcaSlicer `slice.v1` + Receipt Verification + `orca verify` Cross-Check ---
+    if skip_live_orca:
+        mx.add(
+            "profile_orca_live_slicer_slice_v1",
+            "transport",
+            "OPEN",
+            "Skipped via --skip-live-orca (external OrcaSlicer live slice.v1 not run)",
+        )
+    elif not posix_uds_available:
+        mx.add(
+            "profile_orca_live_slicer_slice_v1",
+            "transport",
+            "OPEN",
+            f"Live OrcaSlicer UDS daemon harness not applicable on {cur_os} {cur_arch}",
+        )
+    else:
+        explicit_cfg_err: Optional[str] = None
+        prov_mode: Optional[str] = None
+        prov_path: Optional[Path] = None
+        prov_detail = ""
+        try:
+            prov_mode, prov_path, prov_detail = discover_orca_provisioning(binary, orca_image)
+        except Exception as exc:
+            explicit_cfg_err = f"{type(exc).__name__}: {exc}"
+
+        if explicit_cfg_err is not None:
+            mx.add("profile_orca_live_slicer_slice_v1", "transport", "FAIL", explicit_cfg_err)
+        elif prov_mode is None:
+            with _temp_dir("gorca-") as ohome:
+                oenv = {"HIRAM_HOME": ohome, "HOME": ohome, "PATH": os.environ["PATH"]}
+                odoc = sp.run([bin_str, "orca", "doctor"], env=oenv, capture_output=True, text=True, timeout=30)
+                orca_reason = prov_detail
+                if odoc.returncode == 0:
+                    try:
+                        od = json.loads(odoc.stdout)
+                        orca_reason = f"ready={bool(od.get('ready'))}, blocked={od.get('blocked')}; {prov_detail}"
+                    except Exception:
+                        pass
+            mx.add(
+                "profile_orca_live_slicer_slice_v1",
+                "transport",
+                "OPEN",
+                f"External OrcaSlicer engine not provisioned ({orca_reason})",
+            )
+        else:
+            def test_orca_live_slice_v1() -> str:
+                baseline_path = ROOT / "workers/orca/examples/fixtures/baseline.3mf"
+                baseline_bytes = baseline_path.read_bytes()
+                with _temp_dir("gorca-live-") as ohome:
+                    oenv = {"HIRAM_HOME": ohome, "HOME": ohome, "PATH": os.environ["PATH"]}
+                    if prov_mode == "local_cli":
+                        for k in ("HIRAM_ORCA_CLI", "HIRAM_ORCA_CLI_SHA256", "HIRAM_ORCA_PROFILES"):
+                            if k in os.environ:
+                                oenv[k] = os.environ[k]
+
+                    install_cmd = [bin_str, "orca", "install", "--engine-only", "--offline"]
+                    if prov_mode == "file" and prov_path is not None:
+                        install_cmd.extend(["--from-file", str(prov_path)])
+                    inst = sp.run(install_cmd, env=oenv, capture_output=True, text=True, timeout=300)
+                    check(inst.returncode == 0, f"hiram orca install failed: {inst.stderr or inst.stdout}")
+
+                    doc_out = sp.check_output([bin_str, "orca", "doctor"], env=oenv, timeout=30)
+                    doc = json.loads(doc_out.decode("utf-8"))
+                    check(doc.get("pins"), f"hiram orca doctor missing pins: {doc}")
+
+                    manifest_out = sp.check_output(
+                        [bin_str, "orca", "manifest", "--project", str(baseline_path)],
+                        env=oenv,
+                        timeout=60,
+                    )
+                    manifest_doc = json.loads(manifest_out.decode("utf-8"))
+                    plan_sha = manifest_doc["planSha256"]
+                    check(is_valid_sha256(plan_sha), f"invalid planSha256 from orca manifest: {manifest_doc}")
+
+                    tok = "orca-live-" + secrets.token_hex(16)
+                    with ExitStack() as ostack:
+                        orca_caps, _ = ostack.enter_context(json_server([bin_str, "orca", "serve"], oenv))
+                        check(orca_caps.get("ready") is True, f"hiram orca serve not ready: {orca_caps}")
+                        ov_caps = ostack.enter_context(orca_verify_server(bin_str, ohome, oenv))
+                        check(ov_caps.get("ready") is True, f"hiram orca verify serve not ready: {ov_caps}")
+                        gw_s, _ = ostack.enter_context(
+                            json_server(
+                                [bin_str, "serve", "--listen", "127.0.0.1:0", "--principal", f"alice:{tok}"],
+                                oenv,
+                            )
+                        )
+                        cli = HiramClient("http://" + gw_s["listen"], tok, timeout=300.0)
+                        caps = cli.capabilities()
+                        check(caps["profiles"]["orca"]["ready"] is True, caps["profiles"]["orca"])
+                        check(caps["profiles"]["orca-verify"]["ready"] is True, caps["profiles"]["orca-verify"])
+
+                        slice_key = "g13-orca-live-slice"
+                        op = wait_complete(
+                            cli,
+                            cli.fdm_slice(slice_key, baseline_bytes, plan_sha256=plan_sha, plate=1),
+                            expect="succeeded",
+                            timeout=300.0,
+                        )
+                        rcpt_raw = cli.get_receipt(slice_key, op["receiptSha256"])
+                        rcpt_obj = json.loads(rcpt_raw.decode("utf-8"))
+                        check(rcpt_obj.get("state") == "succeeded" and rcpt_obj.get("code") == "ok", rcpt_obj)
+
+                        pkg_bytes, pkg_sha = cli.get_artifact(slice_key, "sliced_package")
+                        rep_bytes, rep_sha = cli.get_artifact(slice_key, "report")
+                        rep_obj = json.loads(rep_bytes.decode("utf-8"))
+
+                        with zipfile.ZipFile(io.BytesIO(pkg_bytes), "r") as zf:
+                            gcode_bytes = _read_zip_member_ci(zf, "metadata/plate_1.gcode")
+                            settings_bytes = _read_zip_member_ci(zf, "metadata/project_settings.config")
+                        check(len(gcode_bytes) > 0, "metadata/plate_1.gcode is empty")
+                        check(sha256_hex(gcode_bytes) == rep_obj["gcodeSha256"], "plate_1.gcode SHA-256 mismatch")
+                        check(
+                            sha256_hex(settings_bytes) == rep_obj["effectiveSettingsSha256"],
+                            "project_settings.config SHA-256 mismatch",
+                        )
+
+                        # Cross-check the live sliced package through independent `hiram orca verify`!
+                        ver_key = "g13-orca-live-verify"
+                        vop = wait_complete(
+                            cli,
+                            cli.fdm_verify(
+                                ver_key,
+                                package_bytes=pkg_bytes,
+                                dialect="marlin",
+                                slice_receipt_sha256=op["receiptSha256"],
+                                expected_gcode_sha256=rep_obj["gcodeSha256"],
+                                expected_effective_settings_sha256=rep_obj["effectiveSettingsSha256"],
+                            ),
+                            expect="succeeded",
+                            timeout=120.0,
+                        )
+                        v_rcpt = cli.get_receipt(ver_key, vop["receiptSha256"])
+                        check(sha256_hex(v_rcpt) == vop["receiptSha256"], "verify receipt digest mismatch")
+                        v_findings, _ = cli.get_artifact(ver_key, "findings")
+                        v_report, _ = cli.get_artifact(ver_key, "report")
+                        check(len(v_findings) > 0 and len(v_report) > 0, "empty verify artifacts")
+                        v_proj = vop["projection"]
+                        check(v_proj.get("verdict") in ("pass", "fail", "unknown"), v_proj)
+                        check(v_proj.get("authorizesProduction") is False, v_proj)
+
+                        # Explicit ACK on both slice & verify operations!
+                        acked_slice = cli.ack_operation(slice_key, op["receiptSha256"])
+                        check(acked_slice.get("availability") == "acknowledged", acked_slice)
+                        acked_ver = cli.ack_operation(ver_key, vop["receiptSha256"])
+                        check(acked_ver.get("availability") == "acknowledged", acked_ver)
+
+                        return (
+                            f"Live OrcaSlicer `slice.v1` PASS ({prov_detail}): "
+                            f"package={len(pkg_bytes)}B ({pkg_sha[:12]}...), report={rep_sha[:12]}..., "
+                            f"plate_1.gcode={len(gcode_bytes)}B, orca-verify={v_proj['verdict']}, ACKed"
+                        )
+
+            mx.run_cell("profile_orca_live_slicer_slice_v1", "transport", test_orca_live_slice_v1)
+
+    # --- Honest `OPEN` Cells for Unprovisioned Other Host Platforms ---
+    for host_cell_id, exp_os, exp_arches, label in HOST_PLATFORM_SPECS:
+        if cur_os != exp_os or cur_arch not in exp_arches:
+            mx.add(
+                host_cell_id,
+                "host_platform",
+                "OPEN",
+                f"Unprovisioned on current host ({cur_os} {cur_arch}); requires {label}",
+            )
+
+    check(binary_digest(binary) == initial_digest, "hiram changed during parity run")
+    meta = {
+        "os": cur_os,
+        "release": platform.release(),
+        "arch": cur_arch,
+        "gitHead": git_head_sha(),
+        "hiramBinary": str(binary),
+        "hiramSha256": initial_digest,
+    }
+    counts = mx.counts()
+    return {
+        "schemaVersion": 1,
+        "kind": "parity-g13.v1",
+        "gateStatus": mx.gate_status(),
+        "passed": mx.gate_status() == "PASS",
+        "localChecksPassed": counts["FAIL"] == 0 and counts["PASS"] > 0,
+        "host": meta,
+        "counts": counts,
+        "cells": mx.cells,
+        "markdown": mx.render_markdown(meta),
+    }
+
+
+def _run_posix_live_session(
+    mx: Matrix,
+    binary: Path,
+    bin_str: str,
+    cargo_env: Dict[str, str],
+    home: str,
+    step_ftc09: bytes,
+    nc_pass: bytes,
+    nc_ctx: bytes,
+    a2_dir: Path,
+    v2_dir: Path,
+    fdm_dir: Path,
+    fdm_policy_bytes: bytes,
+    fdm_policy: Dict[str, Any],
+    fdm_clean_gcode: bytes,
+) -> None:
+    if True:
         env = {"HIRAM_HOME": home, "HOME": home, "PATH": os.environ["PATH"]}
         alice_tok = "alice-" + secrets.token_hex(20)
         bob_tok = "bob-" + secrets.token_hex(20)
@@ -961,6 +2050,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                 a2_ok = 0
                 for case in a2_oracle["cases"]:
                     step_b = (a2_dir / case["step"]).read_bytes()
+                    shared_state.setdefault("a2_step", step_b)
                     pol = json.loads((a2_dir / case["policy"]).read_text("utf-8"))
                     key = f"g13-a2-{case['id']}"
                     if "density" not in pol:
@@ -996,6 +2086,7 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
                 v2_ok = 0
                 for case in v2_oracle["cases"]:
                     prog_b = (v2_dir / case["program"]).read_bytes()
+                    shared_state.setdefault("v2_prog", prog_b)
                     ctx_b = (v2_dir / case["context"]).read_bytes()
                     pol = json.loads((v2_dir / case["policy"]).read_text("utf-8"))
                     mesh_b = (v2_dir / case["mesh"]).read_bytes()
@@ -1053,17 +2144,352 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
 
             mx.run_cell("transport_uds_v1", "transport", test_uds_v1)
 
-            # --- Transport: UDS v2 (`worker-v2.sock` runtime reactor + honest production worker check) ---
-            v2_prod_socks = [
-                rel for rel in ("cam", "cam-v2", "cam-verify", "cam-verify-v2", "orca-verify")
-                if (Path(home) / rel / "run/worker-v2.sock").exists()
-            ]
-            # Socket existence does not establish a working production protocol.
-            mx.add(
-                "transport_uds_v2_production_daemons", "transport", "OPEN",
-                f"Observed v2 socket paths on {v2_prod_socks}. Production daemon parity still needs "
-                "request, transfer and watch checks. The standalone reactor is tested separately.",
-            )
+            # --- Transport: UDS v2 Live Production Daemons (`worker-v2.sock` across all 5 workers) ---
+            def test_uds_v2_production_daemons() -> str:
+                prod_specs = [
+                    ("cam", cam_caps["authority"], "step", step_ftc09),
+                    ("cam-v2", cam_v2_caps["authority"], "step", shared_state.get("a2_step") or step_ftc09),
+                    ("cam-verify", v1_caps["authority"], "program", nc_pass),
+                    ("cam-verify-v2", v2_caps["authority"], "program", shared_state.get("v2_prog") or nc_pass),
+                    ("orca-verify", orca_v_caps["authority"], "gcode", fdm_clean_gcode),
+                ]
+                missing_socks = [
+                    rel for rel, _, _, _ in prod_specs
+                    if not (Path(home) / rel / "run/worker-v2.sock").exists()
+                ]
+                check(not missing_socks, f"production daemons missing run/worker-v2.sock: {missing_socks}")
+
+                # 1. `capabilities` + `has_blobs` on ALL 5 live production `worker-v2.sock` daemons!
+                for rel, expected_auth, blob_kind, sample_bytes in prod_specs:
+                    v2_sock = Path(home) / rel / "run/worker-v2.sock"
+                    with UdsV2Client(v2_sock, authority=None) as cli_v2:
+                        caps_v2, _, _ = cli_v2.call("capabilities", {})
+                        check(caps_v2.get("ready") is True, (rel, caps_v2))
+                        check(caps_v2.get("protocol") == 2, (rel, caps_v2))
+                        check(caps_v2.get("authority") == expected_auth, (rel, caps_v2, expected_auth))
+                        cli_v2.authority = expected_auth
+
+                        sample_sha = sha256_hex(sample_bytes)
+                        absent_sha = sha256_hex(f"g13-uds-v2-absent-{rel}".encode("utf-8"))
+                        hb, _, _ = cli_v2.call(
+                            "has_blobs",
+                            {
+                                "blobs": [
+                                    {"kind": blob_kind, "sha256": sample_sha, "bytes": len(sample_bytes)},
+                                    {"kind": blob_kind, "sha256": absent_sha, "bytes": 16},
+                                ]
+                            },
+                        )
+                        present = hb.get("present") or []
+                        missing = hb.get("missing") or []
+                        check(len(present) + len(missing) == 2, (rel, hb))
+                        check(any(b.get("sha256") == absent_sha for b in missing), (rel, hb))
+
+                # 2. Resumable `put_stream` + `offset_conflict` negative controls on live `orca-verify`!
+                orca_v2_sock = Path(home) / "orca-verify/run/worker-v2.sock"
+                orca_v1_sock = Path(home) / "orca-verify/run/worker.sock"
+                orca_auth = orca_v_caps["authority"]
+
+                stream_gcode = fdm_clean_gcode + b"\n; g13-uds-v2-put-stream\n"
+                stream_sha = sha256_hex(stream_gcode)
+                mid = len(stream_gcode) // 2
+                overlap = min(32, mid)
+
+                with UdsV2Client(orca_v2_sock, authority=orca_auth) as c1:
+                    hb0, _, _ = c1.call(
+                        "has_blobs",
+                        {"blobs": [{"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode)}]},
+                    )
+                    check(len(hb0["present"]) == 0 and len(hb0["missing"]) == 1, hb0)
+
+                    open_r, _, _ = c1.call(
+                        "put_stream",
+                        {"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode)},
+                    )
+                    check(open_r.get("complete") is False and open_r.get("offset") == 0, open_r)
+                    check(0 < int(open_r["creditBytes"]) <= V2_PUT_STREAM_CREDIT_BYTES, open_r)
+
+                    part1, _, _ = c1.call(
+                        "put_stream",
+                        {"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode), "offset": 0, "final": False},
+                        payload=stream_gcode[:mid],
+                    )
+                    check(part1.get("complete") is False and part1.get("offset") == mid, part1)
+
+                # Reconnect fresh socket after mid-transfer disconnect to prove resumability + negative controls!
+                with UdsV2Client(orca_v2_sock, authority=orca_auth) as c2:
+                    resume_r, _, _ = c2.call(
+                        "put_stream",
+                        {"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode)},
+                    )
+                    check(resume_r.get("offset") == mid, resume_r)
+
+                    # Negative control A: forward gap -> fail-closed `offset_conflict`
+                    gap_caught = False
+                    try:
+                        c2.call(
+                            "put_stream",
+                            {"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode), "offset": mid + 32},
+                            payload=stream_gcode[mid + 32 : mid + 64],
+                        )
+                    except UdsV2Error as exc:
+                        check(exc.code == "offset_conflict", exc)
+                        gap_caught = True
+                    check(gap_caught, "expected offset_conflict on forward gap")
+
+                    # Negative control B: tampered overlap byte -> fail-closed `offset_conflict`
+                    tampered = bytearray(stream_gcode[mid - overlap : mid + 32])
+                    tampered[0] ^= 0xFF
+                    tamper_caught = False
+                    try:
+                        c2.call(
+                            "put_stream",
+                            {"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode), "offset": mid - overlap},
+                            payload=bytes(tampered),
+                        )
+                    except UdsV2Error as exc:
+                        check(exc.code == "offset_conflict", exc)
+                        tamper_caught = True
+                    check(tamper_caught, "expected offset_conflict on tampered overlap")
+
+                    # Valid idempotent overlapping retry + final commit!
+                    fin_r, _, _ = c2.call(
+                        "put_stream",
+                        {
+                            "kind": "gcode",
+                            "sha256": stream_sha,
+                            "bytes": len(stream_gcode),
+                            "offset": mid - overlap,
+                            "final": True,
+                        },
+                        payload=stream_gcode[mid - overlap :],
+                    )
+                    check(
+                        fin_r.get("complete") is True
+                        and fin_r.get("offset") == len(stream_gcode)
+                        and fin_r["put"]["sha256"] == stream_sha,
+                        fin_r,
+                    )
+                    hb1, _, _ = c2.call(
+                        "has_blobs",
+                        {"blobs": [{"kind": "gcode", "sha256": stream_sha, "bytes": len(stream_gcode)}]},
+                    )
+                    check(len(hb1["present"]) == 1 and len(hb1["missing"]) == 0, hb1)
+
+                    # 3. `SCM_RIGHTS` `put_fd` + fail-closed `mutable_descriptor` negative controls!
+                    fd_gcode = fdm_clean_gcode + b"\n; g13-uds-v2-put-fd\n"
+                    fd_sha = sha256_hex(fd_gcode)
+                    fd_dir = Path(home) / "v2-fd-stage"
+                    fd_dir.mkdir(mode=0o700, exist_ok=True)
+
+                    # 3a. O_RDWR descriptor -> MUST reject with `mutable_descriptor`
+                    rw_path = fd_dir / "mutable_rw.gcode"
+                    rw_fd = os.open(str(rw_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    try:
+                        os.write(rw_fd, fd_gcode)
+                        rw_rejected = False
+                        try:
+                            c2.call("put_fd", {"kind": "gcode", "sha256": fd_sha, "bytes": len(fd_gcode)}, fd=rw_fd)
+                        except UdsV2Error as exc:
+                            check(exc.code == "mutable_descriptor", exc)
+                            rw_rejected = True
+                        check(rw_rejected, "expected mutable_descriptor for O_RDWR put_fd")
+                    finally:
+                        os.close(rw_fd)
+
+                    # 3b. O_RDONLY descriptor on writable 0o600 file -> MUST reject with `mutable_descriptor`
+                    ro600_fd = os.open(str(rw_path), os.O_RDONLY)
+                    try:
+                        ro600_rejected = False
+                        try:
+                            c2.call("put_fd", {"kind": "gcode", "sha256": fd_sha, "bytes": len(fd_gcode)}, fd=ro600_fd)
+                        except UdsV2Error as exc:
+                            check(exc.code == "mutable_descriptor", exc)
+                            ro600_rejected = True
+                        check(ro600_rejected, "expected mutable_descriptor for 0o600 file put_fd")
+                    finally:
+                        os.close(ro600_fd)
+
+                    # 3c. Immutable O_RDONLY 0o400 descriptor -> MUST succeed over SCM_RIGHTS!
+                    immut_path = fd_dir / "immutable_0400.gcode"
+                    w_fd = os.open(str(immut_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    try:
+                        os.write(w_fd, fd_gcode)
+                    finally:
+                        os.close(w_fd)
+                    os.chmod(immut_path, 0o400)
+                    immut_fd = os.open(str(immut_path), os.O_RDONLY)
+                    try:
+                        put_fd_ok, _, _ = c2.call(
+                            "put_fd",
+                            {"kind": "gcode", "sha256": fd_sha, "bytes": len(fd_gcode)},
+                            fd=immut_fd,
+                        )
+                        check(put_fd_ok["sha256"] == fd_sha and put_fd_ok["bytes"] == len(fd_gcode), put_fd_ok)
+                    finally:
+                        os.close(immut_fd)
+
+                    # 4. Real end-to-end `submit` + race-free `watch` + `get_fd` + UDS v1/REST parity + `ack`!
+                    pol_sha = sha256_hex(fdm_policy_bytes)
+                    c2.call(
+                        "put",
+                        {"kind": "policy", "sha256": pol_sha, "bytes": len(fdm_policy_bytes)},
+                        payload=fdm_policy_bytes,
+                    )
+                    manifest_bytes = json.dumps(
+                        {
+                            "kind": "verify-fdm.v1",
+                            "pins": orca_v_caps["pins"],
+                            "policy": {"sha256": pol_sha, "bytes": len(fdm_policy_bytes)},
+                            "gcode": {"sha256": fd_sha, "bytes": len(fd_gcode)},
+                        },
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    manifest_sha = sha256_hex(manifest_bytes)
+                    c2.call(
+                        "put",
+                        {"kind": "manifest", "sha256": manifest_sha, "bytes": len(manifest_bytes)},
+                        payload=manifest_bytes,
+                    )
+
+                    v2_key = "g13-uds-v2-e2e-fdm"
+                    with UdsV2Client(orca_v2_sock, authority=orca_auth) as watcher:
+                        watch_sid = watcher.alloc_stream()
+                        watcher.send_request(
+                            watch_sid,
+                            "watch",
+                            {"key": v2_key, "afterRevision": 0, "credits": 1},
+                        )
+                        sub_frame = watcher.recv_frame()
+                        check(sub_frame.stream_id == watch_sid and sub_frame.header.get("ok") is True, sub_frame.header)
+                        sub_body = sub_frame.header["body"]
+                        check(
+                            sub_body.get("subscribed") is True
+                            and sub_body.get("headRevision") == 0
+                            and int(sub_body.get("activeWatchers", 0)) >= 1,
+                            sub_body,
+                        )
+
+                        # Submit while watcher is armed with credits=1 -> race-free delivery!
+                        sub_ok, _, _ = c2.call("submit", {"key": v2_key, "manifestSha256": manifest_sha})
+                        check(sub_ok.get("key") == v2_key and sub_ok.get("jobId"), sub_ok)
+
+                        ev1 = watcher.recv_event(watch_sid)
+                        ev1_body = ev1.header["body"]
+                        check(ev1.header.get("event") == "watch_update", ev1.header)
+                        check(ev1_body["revision"] == 1 and ev1_body["cursor"] <= ev1_body["head"], ev1_body)
+                        seen_revs = [int(ev1_body["revision"])]
+
+                        # Replenish watch credits (+8) and observe all transitions to terminal succeeded!
+                        watcher.call("watch_credit", {"streamId": watch_sid, "credits": 8})
+                        v2_rcpt_sha = ""
+                        if ev1_body["snapshot"].get("state") == "succeeded":
+                            v2_rcpt_sha = str(ev1_body["snapshot"].get("receiptSha256") or "")
+                        deadline = time.monotonic() + 30.0
+                        while not v2_rcpt_sha:
+                            check(time.monotonic() < deadline, f"timeout waiting for watch terminal event: {seen_revs}")
+                            ev = watcher.recv_event(watch_sid)
+                            eb = ev.header["body"]
+                            rev = int(eb["revision"])
+                            check(rev > seen_revs[-1], f"non-monotonic watch revisions: {seen_revs} -> {rev}")
+                            check(int(eb["cursor"]) <= int(eb["head"]), eb)
+                            seen_revs.append(rev)
+                            snap = eb["snapshot"]
+                            check(snap.get("state") != "failed", f"v2 job failed: {snap}")
+                            if snap.get("state") == "succeeded":
+                                v2_rcpt_sha = str(snap["receiptSha256"])
+                        check(len(seen_revs) >= 2 and is_valid_sha256(v2_rcpt_sha), (seen_revs, v2_rcpt_sha))
+
+                    # Verify watcher disconnect cleaned up activeWatchers -> 0!
+                    cleaned = False
+                    for _ in range(50):
+                        caps_post, _, _ = c2.call("capabilities", {})
+                        if caps_post.get("activeWatchers") == 0:
+                            cleaned = True
+                            break
+                        time.sleep(0.02)
+                    check(cleaned, "watch disconnect did not clean up activeWatchers")
+
+                    # Byte-identical parity across UDS v2 `get`, UDS v2 `SCM_RIGHTS` `get_fd`, and UDS v1 `get`!
+                    for role in ("receipt", "findings", "report"):
+                        v2_meta, v2_bytes, _ = c2.call(
+                            "get", {"key": v2_key, "receiptSha256": v2_rcpt_sha, "role": role}
+                        )
+                        _, v1_bytes = uds_call(
+                            orca_v1_sock,
+                            orca_auth,
+                            "get",
+                            {"key": v2_key, "receiptSha256": v2_rcpt_sha, "role": role},
+                        )
+                        check(v2_bytes == v1_bytes, f"UDS v2 vs v1 get mismatch for {role}")
+                        fd_meta, got_fd_opt = None, None
+                        fd_meta, _, got_fd_opt = c2.call(
+                            "get_fd",
+                            {"key": v2_key, "receiptSha256": v2_rcpt_sha, "role": role, "leaseTtlSeconds": 60},
+                        )
+                        check(got_fd_opt is not None and fd_meta.get("leaseId"), (role, fd_meta))
+                        fd_bytes = read_verified_immutable_fd(
+                            got_fd_opt, int(fd_meta["bytes"]), str(fd_meta["sha256"])
+                        )
+                        check(fd_bytes == v1_bytes, f"UDS v2 get_fd vs v1 get mismatch for {role}")
+                        rel_ok, _, _ = c2.call("release_lease", {"leaseId": fd_meta["leaseId"]})
+                        check(rel_ok.get("released") is True, rel_ok)
+
+                    # Cross-check REST-submitted `g13-fdm-pass` receipt & findings byte-identically via UDS v2 `get_fd`!
+                    fdm_op = shared_state["fdm_op"]
+                    rest_fdm_rcpt = alice.get_receipt("g13-fdm-pass", fdm_op["receiptSha256"])
+                    rest_fdm_findings, _ = alice.get_artifact("g13-fdm-pass", "findings")
+                    for role, expected_rest in (("receipt", rest_fdm_rcpt), ("findings", rest_fdm_findings)):
+                        m_rest, _, fd_rest = c2.call(
+                            "get_fd",
+                            {
+                                "key": fdm_op["workerKey"],
+                                "receiptSha256": fdm_op["receiptSha256"],
+                                "role": role,
+                                "leaseTtlSeconds": 60,
+                            },
+                        )
+                        check(fd_rest is not None, (role, m_rest))
+                        got_rest = read_verified_immutable_fd(fd_rest, int(m_rest["bytes"]), str(m_rest["sha256"]))
+                        check(got_rest == expected_rest, f"UDS v2 get_fd vs REST mismatch for orca-verify {role}")
+                        c2.call("release_lease", {"leaseId": m_rest["leaseId"]})
+
+                    # Explicit UDS v2 `ack` on the v2-submitted job!
+                    ack_r, _, _ = c2.call("ack", {"key": v2_key, "receiptSha256": v2_rcpt_sha})
+                    check(ack_r.get("availability") == "acknowledged", ack_r)
+                    look_r, _, _ = c2.call("lookup", {"key": v2_key})
+                    check(look_r.get("availability") == "acknowledged", look_r)
+
+                # 5. Also verify UDS v2 `lookup` + `get_fd` parity vs REST on `cam-verify` (`g13-nc-pass`)!
+                nc_op = shared_state["nc_op"]
+                rest_nc_rcpt = alice.get_receipt("g13-nc-pass", nc_op["receiptSha256"])
+                rest_nc_findings, _ = alice.get_artifact("g13-nc-pass", "findings")
+                with UdsV2Client(Path(home) / "cam-verify/run/worker-v2.sock", authority=v1_caps["authority"]) as cv2:
+                    nc_look, _, _ = cv2.call("lookup", {"key": nc_op["workerKey"]})
+                    check(nc_look.get("receiptSha256") == nc_op["receiptSha256"], nc_look)
+                    for role, expected_rest in (("receipt", rest_nc_rcpt), ("findings", rest_nc_findings)):
+                        m_nc, _, fd_nc = cv2.call(
+                            "get_fd",
+                            {
+                                "key": nc_op["workerKey"],
+                                "receiptSha256": nc_op["receiptSha256"],
+                                "role": role,
+                                "leaseTtlSeconds": 60,
+                            },
+                        )
+                        check(fd_nc is not None, (role, m_nc))
+                        got_nc = read_verified_immutable_fd(fd_nc, int(m_nc["bytes"]), str(m_nc["sha256"]))
+                        check(got_nc == expected_rest, f"UDS v2 get_fd vs REST mismatch for cam-verify {role}")
+                        cv2.call("release_lease", {"leaseId": m_nc["leaseId"]})
+
+                return (
+                    "Live UDS v2 production daemons PASS across 5/5 `worker-v2.sock` sockets "
+                    "(capabilities, has_blobs, resumable put_stream + offset_conflict, "
+                    "SCM_RIGHTS put_fd/get_fd + mutable_descriptor, race-free watch + credit replenishment, "
+                    "UDS v1/REST byte-identical receipt+artifact parity on orca-verify & cam-verify, ack)"
+                )
+
+            mx.run_cell("transport_uds_v2_production_daemons", "transport", test_uds_v2_production_daemons)
 
             def test_uds_v2_reactor() -> str:
                 res = sp.run(
@@ -1542,85 +2968,51 @@ def run_parity(binary: Path, target_dir: Path) -> Dict[str, Any]:
 
     mx.run_cell("negative_dropped_reply_recovery", "negative_control", test_dropped_reply_recovery)
 
-    # --- Honest `OPEN` Cells for Unprovisioned Host / External Toolchain Surfaces ---
-    cur_os = platform.system()
-    cur_arch = platform.machine()
-
-    if cur_os != "Linux" or cur_arch != "x86_64":
-        mx.add("host_linux_x86_64", "host_platform", "OPEN", f"Unprovisioned on current host ({cur_os} {cur_arch}); requires Linux x86_64 CI runner")
-    if cur_os != "Linux" or cur_arch not in ("aarch64", "arm64"):
-        mx.add("host_linux_arm64", "host_platform", "OPEN", f"Unprovisioned on current host ({cur_os} {cur_arch}); requires Linux arm64 CI runner")
-    if cur_os != "Windows":
-        mx.add("host_windows_x86_64", "host_platform", "OPEN", f"Unprovisioned on current host ({cur_os} {cur_arch}); requires Windows Job-Object/AppContainer host")
-
-    wasmtime_path = shutil.which("wasmtime")
-    wasm_host_manifest = ROOT / "wasm/hiram-wasm-host/Cargo.toml"
-    if wasmtime_path is None:
-        note = "External `wasmtime` CLI binary not installed on PATH"
-        if not wasm_host_manifest.is_file():
-            note += "; opt-in `wasm/hiram-wasm-host/` workspace not yet merged into this checkout"
-        mx.add("client_wasmtime_wit_runtime_host", "client", "OPEN", note)
-    else:
-        mx.add("client_wasmtime_wit_runtime_host", "client", "OPEN", f"Found {wasmtime_path}. External guest execution has not been verified by this matrix.")
-
-    # Check live OrcaSlicer engine availability honestly without faking it
-    with tempfile.TemporaryDirectory(prefix="gorca-", dir="/tmp") as ohome:
-        oenv = {"HIRAM_HOME": ohome, "HOME": ohome, "PATH": os.environ["PATH"]}
-        odoc = sp.run([bin_str, "orca", "doctor"], env=oenv, capture_output=True, text=True, timeout=30)
-        orca_ready = False
-        orca_reason = "hiram orca doctor did not report ready"
-        if odoc.returncode == 0:
-            try:
-                od = json.loads(odoc.stdout)
-                orca_ready = bool(od.get("ready"))
-                orca_reason = f"ready={orca_ready}, blocked={od.get('blocked')}"
-            except Exception as exc:
-                orca_reason = str(exc)
-        if not orca_ready:
-            mx.add(
-                "profile_orca_live_slicer_slice_v1", "transport", "OPEN",
-                f"External OrcaSlicer engine not provisioned in fresh HIRAM_HOME ({orca_reason})",
-            )
-        else:
-            mx.add(
-                "profile_orca_live_slicer_slice_v1", "transport", "OPEN",
-                "OrcaSlicer present on host; live_restart / slice.v1 tracked separately under G3/FARM",
-            )
-
-    check(binary_digest(binary) == initial_digest, "hiram changed during parity run")
-    meta = {
-        "os": cur_os,
-        "release": platform.release(),
-        "arch": cur_arch,
-        "gitHead": git_head_sha(),
-        "hiramBinary": str(binary),
-        "hiramSha256": initial_digest,
-    }
-    counts = mx.counts()
-    return {
-        "schemaVersion": 1,
-        "kind": "parity-g13.v1",
-        "gateStatus": mx.gate_status(),
-        "passed": mx.gate_status() == "PASS",
-        "localChecksPassed": counts["FAIL"] == 0 and counts["PASS"] > 0,
-        "host": meta,
-        "counts": counts,
-        "cells": mx.cells,
-        "markdown": mx.render_markdown(meta),
-    }
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hiram", type=Path, default=None, help="Path to built `hiram` binary")
+    parser.add_argument(
+        "--orca-image",
+        type=Path,
+        default=None,
+        help="Optional pinned OrcaSlicer DMG/AppImage path for live `slice.v1` verification (or HIRAM_ORCA_IMAGE)",
+    )
+    parser.add_argument(
+        "--skip-live-orca",
+        action="store_true",
+        help="Keep `profile_orca_live_slicer_slice_v1` OPEN without invoking live OrcaSlicer",
+    )
+    parser.add_argument(
+        "--merge-evidence",
+        nargs="+",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help="Aggregate per-host `parity-g13.v1` JSON reports for the exact same `gitHead`",
+    )
     parser.add_argument("--out-json", type=Path, default=None, help="Optional path to write JSON report")
-    parser.add_argument("--require-complete", action="store_true",
-                        help="Also fail on open cells. A single host normally leaves other platforms open.")
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Also fail on open cells. A single host normally leaves other platforms open.",
+    )
     parser.add_argument("--out-md", type=Path, default=None, help="Optional path to write Markdown matrix")
     args = parser.parse_args()
 
-    binary, target_dir = resolve_binary_and_target(args.hiram)
-    report = run_parity(binary, target_dir)
+    if args.merge_evidence is not None:
+        report = merge_evidence(args.merge_evidence)
+    else:
+        binary, target_dir = resolve_binary_and_target(args.hiram)
+        if args.orca_image is not None or args.skip_live_orca:
+            report = run_parity(
+                binary,
+                target_dir,
+                orca_image=args.orca_image,
+                skip_live_orca=args.skip_live_orca,
+            )
+        else:
+            report = run_parity(binary, target_dir)
     md = report["markdown"]
     json_payload = {k: v for k, v in report.items() if k != "markdown"}
     if args.out_json is not None:

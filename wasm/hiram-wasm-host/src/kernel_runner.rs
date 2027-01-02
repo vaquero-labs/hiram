@@ -14,8 +14,9 @@ use std::path::Path;
 use std::process::Command;
 
 use hiram_verify_kernel::{
-    FdmPolicy, FdmReferenceField, FdmVerifyReport, KernelBudget, KernelFault, NcContext,
-    NcVerifyReport, TrapInjection, Verdict, verify_fdm_bounded_fail_closed,
+    FdmPhysicsOptions, FdmPhysicsReport, FdmPolicy, FdmReferenceField, FdmVerifyReport,
+    KernelBudget, KernelFault, MachineProfile, MotionSegment, NcContext, NcVerifyReport,
+    TrapInjection, Verdict, verify_fdm_bounded_fail_closed, verify_fdm_physics,
     verify_nc_bounded_fail_closed,
 };
 
@@ -34,6 +35,14 @@ pub struct SandboxedNcResult {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxedFdmResult {
     pub report: FdmVerifyReport,
+    pub verdict: Verdict,
+    pub fault: Option<KernelFault>,
+}
+
+/// Result of running a sandboxed FDM v2 physics verification check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxedFdmPhysicsResult {
+    pub report: FdmPhysicsReport,
     pub verdict: Verdict,
     pub fault: Option<KernelFault>,
 }
@@ -114,6 +123,31 @@ impl KernelSandbox {
             report.verdict
         };
         SandboxedFdmResult {
+            report,
+            verdict,
+            fault,
+        }
+    }
+
+    /// Execute `verify_fdm_physics` under `WasmSandboxConfig` limits (fail-closed -> `Unknown`).
+    pub fn run_fdm_physics(
+        &self,
+        segments: &[MotionSegment],
+        machine: Option<&MachineProfile>,
+        raw_gcode_lines: Option<&[&str]>,
+        options: FdmPhysicsOptions,
+        trap: TrapInjection,
+    ) -> SandboxedFdmPhysicsResult {
+        let mut budget = self.make_budget(trap);
+        let report = verify_fdm_physics(segments, machine, raw_gcode_lines, &mut budget, options);
+        let fault = report.fault.clone();
+        // Defense-in-depth invariant: any fault MUST NEVER report Pass.
+        let verdict = if fault.is_some() {
+            Verdict::Unknown
+        } else {
+            report.verdict
+        };
+        SandboxedFdmPhysicsResult {
             report,
             verdict,
             fault,

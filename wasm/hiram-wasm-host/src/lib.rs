@@ -12,14 +12,17 @@ pub use config::{
     MAX_STORE_MEMORY_BYTES, MIN_STORE_MEMORY_BYTES, SandboxError, WasmSandboxConfig,
     WasmToolchainStatus, detect_wasm_toolchain, wasmtime_cli_args,
 };
-pub use kernel_runner::{KernelSandbox, SandboxedFdmResult, SandboxedNcResult};
+pub use kernel_runner::{
+    KernelSandbox, SandboxedFdmPhysicsResult, SandboxedFdmResult, SandboxedNcResult,
+};
 pub use wasm_vm::{
     WasmImport, WasmModule, WasmVal, WasmVm, builder as wasm_builder, inspect_wasm_imports,
 };
 pub use wit_host::{
     AdvertisedOperation, ApiError, ArtifactDescriptor, ByteStreamHandle, CamVerifyRequest,
     CamVerifyV2Request, Capabilities, ClientHandle, DensitySpec, ErrorCode, EventStreamHandle,
-    FdmSliceRequest, FdmVerifyRequest, FileAnalyzeRequest, FileCenterOfMassRequest,
+    FdmSliceRequest, FdmVerifyRequest, FdmVerifyV2Request, FileAnalyzeRequest,
+    FileCenterOfMassRequest,
     FileConvertRequest, FileMassRequest, FileMeasureRequest, FormatPair, LabelEntry, Labels,
     OccurrenceDensity, OperationEvent, OperationHandle, OperationSnapshot, OperationStatus,
     PerOccurrenceDensity, PrincipalCapabilities, ProfileCapability, ReceiptHandle,

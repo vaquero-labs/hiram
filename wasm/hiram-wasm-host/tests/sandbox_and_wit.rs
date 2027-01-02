@@ -18,13 +18,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hiram_verify_kernel::{
-    CANONICAL_QNAN_F64_BITS, FdmPolicy, KernelFault, NcContext, TrapInjection, Verdict, sha256_hex,
+    CANONICAL_QNAN_F64_BITS, FdmPhysicsOptions, FdmPolicy, KernelFault, MachineProfile, NcContext,
+    TrapInjection, Verdict, sha256_hex,
 };
 use hiram_wasm_host::{
-    CamVerifyRequest, ClientHandle, DensitySpec, ErrorCode, FdmVerifyRequest, FileAnalyzeRequest,
-    FileMassRequest, KernelSandbox, Labels, MAX_STORE_MEMORY_BYTES, MIN_STORE_MEMORY_BYTES,
-    OperationHandle, OperationStatus, SandboxError, UniformDensity, WasmSandboxConfig, WasmVal,
-    WitHostRuntime, detect_wasm_toolchain, inspect_wasm_imports, wasm_builder, wasmtime_cli_args,
+    CamVerifyRequest, ClientHandle, DensitySpec, ErrorCode, FdmVerifyRequest, FdmVerifyV2Request,
+    FileAnalyzeRequest, FileMassRequest, KernelSandbox, Labels, MAX_STORE_MEMORY_BYTES,
+    MIN_STORE_MEMORY_BYTES, OperationHandle, OperationStatus, SandboxError, UniformDensity,
+    WasmSandboxConfig, WasmVal, WitHostRuntime, detect_wasm_toolchain, inspect_wasm_imports,
+    wasm_builder, wasmtime_cli_args,
 };
 
 fn repo_root() -> PathBuf {
@@ -182,6 +184,32 @@ fn wasm_binary_sandbox_enforces_zero_imports_nan_canon_fuel_store_limits_and_tra
             trap_res.fault
         );
     }
+
+    // 2g. Cross-check the exact 104-byte zero-import G13 probe module emitted by
+    // `benchmarks/parity_g13.py::build_wasm_g13_probe_module()` (`add_i32`, `nan_canon_bits`, `spin`).
+    const G13_PROBE_WASM: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60, 0x02, 0x7f, 0x7f,
+        0x01, 0x7f, 0x60, 0x01, 0x7e, 0x01, 0x7e, 0x60, 0x00, 0x00, 0x03, 0x04, 0x03, 0x00, 0x01,
+        0x02, 0x07, 0x23, 0x03, 0x07, 0x61, 0x64, 0x64, 0x5f, 0x69, 0x33, 0x32, 0x00, 0x00, 0x0e,
+        0x6e, 0x61, 0x6e, 0x5f, 0x63, 0x61, 0x6e, 0x6f, 0x6e, 0x5f, 0x62, 0x69, 0x74, 0x73, 0x00,
+        0x01, 0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x02, 0x0a, 0x22, 0x03, 0x07, 0x00, 0x20, 0x00,
+        0x20, 0x01, 0x6a, 0x0b, 0x10, 0x00, 0x20, 0x00, 0xbf, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xf0, 0x3f, 0xa0, 0xbd, 0x0b, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+    ];
+    assert!(inspect_wasm_imports(G13_PROBE_WASM).unwrap().is_empty());
+    let g13_add = sb.run_wasm_module(G13_PROBE_WASM, "add_i32", &[WasmVal::I32(19), WasmVal::I32(23)]);
+    assert_eq!(g13_add.verdict, Verdict::Pass);
+    assert_eq!(g13_add.outputs, vec![WasmVal::I32(42)]);
+    let g13_nan = sb.run_wasm_module(
+        G13_PROBE_WASM,
+        "nan_canon_bits",
+        &[WasmVal::I64(0x7ff8_0000_0000_cafe_u64 as i64)],
+    );
+    assert_eq!(g13_nan.verdict, Verdict::Pass);
+    assert_eq!(g13_nan.outputs, vec![WasmVal::I64(CANONICAL_QNAN_F64_BITS as i64)]);
+    let g13_spin = fuel_sb.run_wasm_module(G13_PROBE_WASM, "spin", &[]);
+    assert_eq!(g13_spin.verdict, Verdict::Unknown);
+    assert!(matches!(g13_spin.fault, Some(KernelFault::FuelExhausted { .. })));
 }
 
 // ---------------------------------------------------------------------------
@@ -260,9 +288,235 @@ fn wit_host_matches_wit_idl_1_to_1() {
         "resource receipt {",
         "resource byte-stream {",
         "resource event-stream {",
+        "record fdm-verify-v2-request {",
+        "fdm-verify-v2: func(req: fdm-verify-v2-request) -> result<operation, api-error>;",
     ] {
         assert!(wit.contains(res), "missing {res}");
     }
+}
+
+#[test]
+fn wit_host_fdm_verify_v2_physics_roles_validation_and_sandbox_faults() {
+    let root = repo_root();
+    let clean_fdm = fs::read(root.join("spec/v1/verify-fdm/clean_annulus.gcode")).unwrap();
+    let fdm_pol =
+        fs::read_to_string(root.join("spec/v1/verify-fdm/policy_a1_mini_annulus.json")).unwrap();
+
+    // 1. Direct sandboxed physics runner never yields Pass under low fuel or injected traps.
+    let sb = KernelSandbox::new(WasmSandboxConfig::strict_default()).unwrap();
+    let audit_lines = [
+        "G90",
+        "M83",
+        "M140 S60",
+        "M104 S210",
+        "G0 X0 Y0 Z0.2 F6000",
+        "G1 X20 Y0 E0.7 F3600",
+        "M84",
+    ];
+    let machine = MachineProfile::bambu_a1_mini();
+    let ok_phys = sb.run_fdm_physics(
+        &[],
+        Some(&machine),
+        Some(&audit_lines),
+        FdmPhysicsOptions::default(),
+        TrapInjection::None,
+    );
+    assert_eq!(ok_phys.verdict, Verdict::Pass);
+    assert_eq!(ok_phys.fault, None);
+    assert!(!ok_phys.report.authorizes_production);
+    assert!(!ok_phys.report.measured_temperature_known);
+    assert!(!ok_phys.report.physical_deposition_known);
+
+    let mut low_fuel = WasmSandboxConfig::strict_default();
+    low_fuel.fuel_limit = 5;
+    let low_sb = KernelSandbox::new(low_fuel).unwrap();
+    let fuel_phys = low_sb.run_fdm_physics(
+        &[],
+        Some(&machine),
+        Some(&audit_lines),
+        FdmPhysicsOptions::default(),
+        TrapInjection::None,
+    );
+    assert_eq!(fuel_phys.verdict, Verdict::Unknown);
+    assert!(matches!(fuel_phys.fault, Some(KernelFault::FuelExhausted { .. })));
+
+    let trap_phys = sb.run_fdm_physics(
+        &[],
+        Some(&machine),
+        Some(&audit_lines),
+        FdmPhysicsOptions::default(),
+        TrapInjection::UnreachableAfter { after_steps: 5 },
+    );
+    assert_eq!(trap_phys.verdict, Verdict::Unknown);
+    assert!(matches!(trap_phys.fault, Some(KernelFault::Trap { .. })));
+
+    // 2. Full `client_fdm_verify_v2` WIT host lifecycle & negative controls.
+    // Strip `G21`/`G17` so every line lies strictly within both `verify_fdm_bounded` and
+    // `audit_gcode_modal_and_dialect`'s audited subset for the clean PASS control.
+    let clean_audited_str: String = std::str::from_utf8(&clean_fdm)
+        .unwrap()
+        .lines()
+        .filter(|line| !matches!(line.trim(), "G21" | "G17"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let clean_audited_fdm = clean_audited_str.as_bytes().to_vec();
+
+    let mut host = WitHostRuntime::new(WasmSandboxConfig::strict_default());
+    host.register_principal("eng", ["orca-verify-v2"]);
+    host.register_principal("viewer", ["cam"]);
+
+    let c_eng = host.connect("eng").unwrap();
+    let c_viewer = host.connect("viewer").unwrap();
+
+    let base_req = FdmVerifyV2Request {
+        key: "fdm-v2-wit-1".to_string(),
+        gcode_bytes: Some(clean_audited_fdm.clone()),
+        package_bytes: None,
+        bgcode_bytes: None,
+        cad_spec_json: Some(r#"{"kind":"cylinder","radiusMm":15.0}"#.to_string()),
+        reference_bytes: None,
+        policy_json: Some(fdm_pol.clone()),
+        dialect: Some("marlin".to_string()),
+        machine_profile: Some("bambu_a1_mini".to_string()),
+        strict_flow: Some(true),
+        treat_thermal_warnings_as_fail: Some(true),
+        slice_receipt_sha256: None,
+        expected_gcode_sha256: Some(sha256_hex(&clean_audited_fdm)),
+        expected_effective_settings_sha256: None,
+        labels: Labels::default(),
+    };
+
+    // Capability-gated: viewer lacks `orca-verify-v2` -> Forbidden (403).
+    assert_eq!(
+        host.client_fdm_verify_v2(c_viewer, base_req.clone())
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+
+    // Succeeds for authorized principal and emits all 3 v2 roles (`findings`, `canonical`, `telemetry`).
+    let op_v2 = host.client_fdm_verify_v2(c_eng, base_req.clone()).unwrap();
+    assert_eq!(host.operation_id(op_v2).unwrap(), "fdm.verify.v2");
+    assert_eq!(host.operation_authority(op_v2).unwrap(), "auth-orca-verify-v2");
+    let snap = host.operation_lookup(op_v2).unwrap();
+    assert_eq!(snap.status, OperationStatus::Succeeded);
+    assert_eq!(snap.artifacts.len(), 3);
+    let proj = snap.projection_json.as_deref().unwrap();
+    assert!(proj.contains(r#""verdict":"pass""#), "unexpected proj: {proj}");
+    assert!(proj.contains(r#""authorizesProduction":false"#));
+    assert!(proj.contains(r#""measuredTemperatureKnown":false"#));
+    assert!(proj.contains(r#""physicalDepositionKnown":false"#));
+
+    // Mid-print unclosed `G91` modal leak MUST fail closed (`verdict: "fail"`, `macro_modal_hazard`).
+    let g91_leak = format!("{clean_audited_str}\nG91\nG0 Z5.0\n").into_bytes();
+    let mut g91_req = base_req.clone();
+    g91_req.key = "fdm-v2-g91-leak".to_string();
+    g91_req.gcode_bytes = Some(g91_leak.clone());
+    g91_req.expected_gcode_sha256 = Some(sha256_hex(&g91_leak));
+    let op_g91 = host.client_fdm_verify_v2(c_eng, g91_req).unwrap();
+    let g91_proj = host.operation_lookup(op_g91).unwrap().projection_json.unwrap();
+    assert!(g91_proj.contains(r#""verdict":"fail""#), "G91 leak must fail: {g91_proj}");
+    assert!(g91_proj.contains("macro_modal_hazard"), "expected macro_modal_hazard: {g91_proj}");
+
+    // Mid-print `G28` without bed-mesh restore MUST fail closed (`verdict: "fail"`, `macro_mesh_wipe_hazard`).
+    let g28_wipe = format!("{clean_audited_str}\nG28\nG0 X90 Y90\n").into_bytes();
+    let mut g28_req = base_req.clone();
+    g28_req.key = "fdm-v2-g28-wipe".to_string();
+    g28_req.gcode_bytes = Some(g28_wipe.clone());
+    g28_req.expected_gcode_sha256 = Some(sha256_hex(&g28_wipe));
+    let op_g28 = host.client_fdm_verify_v2(c_eng, g28_req).unwrap();
+    let g28_proj = host.operation_lookup(op_g28).unwrap().projection_json.unwrap();
+    assert!(g28_proj.contains(r#""verdict":"fail""#), "mid-print G28 must fail: {g28_proj}");
+    assert!(
+        g28_proj.contains("macro_mesh_wipe_hazard"),
+        "expected macro_mesh_wipe_hazard: {g28_proj}"
+    );
+
+    // Unmodeled commands (`G21`/`G17` in raw v1 fixture) fail closed to `unknown` (never Pass).
+    let mut unmodeled_req = base_req.clone();
+    unmodeled_req.key = "fdm-v2-unmodeled-cmd".to_string();
+    unmodeled_req.gcode_bytes = Some(clean_fdm.clone());
+    unmodeled_req.expected_gcode_sha256 = Some(sha256_hex(&clean_fdm));
+    let op_unk = host.client_fdm_verify_v2(c_eng, unmodeled_req).unwrap();
+    let unk_proj = host.operation_lookup(op_unk).unwrap().projection_json.unwrap();
+    assert!(unk_proj.contains(r#""verdict":"unknown""#), "unmodeled commands must be unknown: {unk_proj}");
+
+    let rcpt = host.operation_get_receipt(op_v2).unwrap();
+    for role in ["findings", "canonical", "telemetry"] {
+        let bs = host.receipt_open_role(rcpt, role).unwrap();
+        let mut buf = Vec::new();
+        while !host.byte_stream_is_eof(bs).unwrap() {
+            buf.extend(host.byte_stream_read_chunk(bs, 64).unwrap());
+        }
+        assert!(!buf.is_empty(), "role {role} must be non-empty");
+        host.drop_byte_stream(bs).unwrap();
+    }
+
+    // Drop receipt + operation -> durable operation remains retained (un-ACKed).
+    host.drop_receipt(rcpt).unwrap();
+    host.drop_operation(op_v2).unwrap();
+    assert_eq!(
+        host.inspect_durable_state("eng", "fdm-v2-wit-1"),
+        Some((OperationStatus::Succeeded, false, 1))
+    );
+
+    // Idempotent re-submit succeeds; changing strict_flow under same key -> KeyConflict (409).
+    let op_v2_again = host.client_fdm_verify_v2(c_eng, base_req.clone()).unwrap();
+    host.drop_operation(op_v2_again).unwrap();
+    let mut conflict_req = base_req.clone();
+    conflict_req.strict_flow = Some(false);
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, conflict_req)
+            .unwrap_err()
+            .code,
+        ErrorCode::KeyConflict
+    );
+
+    // Strict 3-way XOR violation (both gcode and bgcode) -> BadRequest (400).
+    let mut xor_req = base_req.clone();
+    xor_req.key = "fdm-v2-bad-xor".to_string();
+    xor_req.bgcode_bytes = Some(b"GCDE".to_vec());
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, xor_req).unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+
+    // Unknown machine_profile -> BadPolicy (400).
+    let mut bad_mp = base_req.clone();
+    bad_mp.key = "fdm-v2-bad-mp".to_string();
+    bad_mp.machine_profile = Some("unknown_printer_99".to_string());
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, bad_mp).unwrap_err().code,
+        ErrorCode::BadPolicy
+    );
+
+    // Invalid cad_spec_json -> BadRequest (400).
+    let mut bad_cad = base_req.clone();
+    bad_cad.key = "fdm-v2-bad-cad".to_string();
+    bad_cad.cad_spec_json = Some("not-json".to_string());
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, bad_cad).unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+
+    // Digest mismatch on expected_gcode_sha256 -> DigestMismatch (409).
+    let mut bad_dig = base_req.clone();
+    bad_dig.key = "fdm-v2-bad-dig".to_string();
+    bad_dig.expected_gcode_sha256 = Some("0".repeat(64));
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, bad_dig).unwrap_err().code,
+        ErrorCode::DigestMismatch
+    );
+
+    // Package / bgcode fail closed honestly with UnsupportedCapability.
+    let mut pkg_req = base_req.clone();
+    pkg_req.key = "fdm-v2-pkg".to_string();
+    pkg_req.gcode_bytes = None;
+    pkg_req.package_bytes = Some(b"PK\x03\x04dummy".to_vec());
+    assert_eq!(
+        host.client_fdm_verify_v2(c_eng, pkg_req).unwrap_err().code,
+        ErrorCode::UnsupportedCapability
+    );
 }
 
 #[test]

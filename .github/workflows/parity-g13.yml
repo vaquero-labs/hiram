@@ -1,0 +1,168 @@
+name: Hiram G13 Parity Matrix
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+env:
+  WASMTIME_VERSION: v29.0.1
+
+jobs:
+  parity-host:
+    name: Parity (${{ matrix.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            os: macos-14
+            wasmtime_asset: wasmtime-v29.0.1-aarch64-macos.tar.xz
+            hiram_bin: target/debug/hiram
+          - id: linux-x86_64
+            os: ubuntu-latest
+            wasmtime_asset: wasmtime-v29.0.1-x86_64-linux.tar.xz
+            hiram_bin: target/debug/hiram
+          - id: linux-arm64
+            os: ubuntu-24.04-arm
+            wasmtime_asset: wasmtime-v29.0.1-aarch64-linux.tar.xz
+            hiram_bin: target/debug/hiram
+          - id: windows-x86_64
+            os: windows-latest
+            wasmtime_asset: wasmtime-v29.0.1-x86_64-windows.zip
+            hiram_bin: target/debug/hiram.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Match the repository object format
+        shell: bash
+        run: |
+          if [ "${#GITHUB_SHA}" = 64 ]; then
+            echo GIT_DEFAULT_HASH=sha256 >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: workers/orca/gateway/go.mod
+          cache: false
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libarchive-dev libsqlite3-dev libssl-dev
+      - if: runner.os == 'macOS'
+        shell: bash
+        run: command -v ninja || brew install ninja
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Wasmtime (${{ env.WASMTIME_VERSION }}) on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/wasmtime"
+          mkdir -p "$dest"
+          url="https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/${{ matrix.wasmtime_asset }}"
+          curl -fsSL "$url" -o "$dest/wasmtime.tar.xz"
+          tar -xJf "$dest/wasmtime.tar.xz" -C "$dest" --strip-components=1
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/wasmtime" --version
+      - name: Install Wasmtime (${{ env.WASMTIME_VERSION }}) on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'wasmtime'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $dest 'wasmtime.zip'
+          $url = "https://github.com/bytecodealliance/wasmtime/releases/download/$($env:WASMTIME_VERSION)/${{ matrix.wasmtime_asset }}"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $binDir = (Get-ChildItem -Path $dest -Directory | Select-Object -First 1).FullName
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $binDir 'wasmtime.exe') --version
+      - name: Verify harness regression tests and offline hiram-wasm-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B benchmarks/test_parity_g13.py
+          cargo test --offline --manifest-path wasm/hiram-wasm-host/Cargo.toml
+      - name: Build hiram and hiram-abi
+        shell: bash
+        env:
+          HIRAM_ORCA_EMBED_IMAGE: none
+        run: cargo build --frozen -p hiram -p hiram-abi
+      - name: Run G13 parity matrix on ${{ matrix.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B benchmarks/parity_g13.py \
+            --hiram "${{ matrix.hiram_bin }}" \
+            --out-json "parity-${{ matrix.id }}.json" \
+            --out-md "parity-${{ matrix.id }}.md"
+      - name: Upload per-host G13 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-${{ matrix.id }}
+          path: |
+            parity-${{ matrix.id }}.json
+            parity-${{ matrix.id }}.md
+          if-no-files-found: error
+
+  parity-aggregate:
+    name: Aggregate G13 Cross-Host Evidence
+    needs: [parity-host]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Match the repository object format
+        shell: bash
+        run: |
+          if [ "${#GITHUB_SHA}" = 64 ]; then
+            echo GIT_DEFAULT_HASH=sha256 >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download per-host G13 reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: parity-*
+          merge-multiple: true
+          path: parity-evidence
+      - name: Merge evidence and enforce complete G13 gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B benchmarks/parity_g13.py \
+            --merge-evidence \
+              parity-evidence/parity-darwin-arm64.json \
+              parity-evidence/parity-linux-x86_64.json \
+              parity-evidence/parity-linux-arm64.json \
+              parity-evidence/parity-windows-x86_64.json \
+            --require-complete \
+            --out-json parity-merged.json \
+            --out-md parity-merged.md
+      - name: Publish G13 summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f parity-merged.md ]; then
+            cat parity-merged.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload merged G13 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-g13-merged
+          path: |
+            parity-merged.json
+            parity-merged.md
+          if-no-files-found: ignore

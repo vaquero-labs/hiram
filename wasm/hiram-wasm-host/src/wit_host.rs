@@ -17,7 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hiram_verify_kernel::{
-    FdmPolicy, KernelBudget, NcContext, TrapInjection, Verdict, sha256_hex,
+    CanonJson, FdmPhysicsOptions, FdmPolicy, KernelBudget, MachineProfile, NcContext,
+    TrapInjection, Verdict, parse_json, sha256_hex,
 };
 
 use crate::config::WasmSandboxConfig;
@@ -448,6 +449,25 @@ pub struct FdmVerifyRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FdmVerifyV2Request {
+    pub key: String,
+    pub gcode_bytes: Option<Vec<u8>>,
+    pub package_bytes: Option<Vec<u8>>,
+    pub bgcode_bytes: Option<Vec<u8>>,
+    pub cad_spec_json: Option<String>,
+    pub reference_bytes: Option<Vec<u8>>,
+    pub policy_json: Option<String>,
+    pub dialect: Option<String>,
+    pub machine_profile: Option<String>,
+    pub strict_flow: Option<bool>,
+    pub treat_thermal_warnings_as_fail: Option<bool>,
+    pub slice_receipt_sha256: Option<String>,
+    pub expected_gcode_sha256: Option<String>,
+    pub expected_effective_settings_sha256: Option<String>,
+    pub labels: Labels,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationSnapshot {
     pub key: String,
     pub operation: String,
@@ -599,6 +619,7 @@ impl WitHostRuntime {
             ("cam-verify-v2".to_string(), true),
             ("orca".to_string(), true),
             ("orca-verify".to_string(), true),
+            ("orca-verify-v2".to_string(), true),
         ]);
         Self {
             sandbox,
@@ -698,6 +719,34 @@ impl WitHostRuntime {
             ));
         }
         Ok(())
+    }
+
+    fn validate_sha256_hex(field: &str, value: &str) -> Result<(), ApiError> {
+        let ok = value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !ok {
+            return Err(ApiError::new(
+                ErrorCode::BadPolicy,
+                format!("{field} must be a 64-char lowercase hex SHA-256 digest"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_machine_profile(name: &str) -> Result<MachineProfile, ApiError> {
+        match name {
+            "bambu_a1_mini" => Ok(MachineProfile::bambu_a1_mini()),
+            "bambu_p1s" => Ok(MachineProfile::bambu_p1s()),
+            "voron_24_klipper" => Ok(MachineProfile::voron_24_klipper()),
+            "prusa_mk4" => Ok(MachineProfile::prusa_mk4()),
+            "elegoo_cc2_cosmos" => Ok(MachineProfile::elegoo_cc2_cosmos()),
+            other => Err(ApiError::new(
+                ErrorCode::BadPolicy,
+                format!("unknown machine_profile '{other}'"),
+            )),
+        }
     }
 
     fn check_principal(&self, principal: &str) -> Result<&PrincipalCapabilities, ApiError> {
@@ -1056,6 +1105,222 @@ impl WitHostRuntime {
             Some(findings_json),
             artifacts,
             Some(run.verdict),
+        )
+    }
+
+    /// `client::fdm-verify-v2(req)` executing BOTH `hiram-verify-kernel` FDM v1
+    /// modal/deposition checks AND `verify_fdm_physics` v2 physics/dialect audit!
+    pub fn client_fdm_verify_v2(
+        &mut self,
+        client: ClientHandle,
+        req: FdmVerifyV2Request,
+    ) -> Result<OperationHandle, ApiError> {
+        Self::validate_identifier(&req.key)?;
+        let principal = self.resolve_client(client)?.principal.clone();
+        self.check_profile_access(&principal, "orca-verify-v2")?;
+        self.check_profile_ready("orca-verify-v2")?;
+
+        // Strict 3-way XOR across gcode_bytes, package_bytes, and bgcode_bytes.
+        let primary_count = usize::from(req.gcode_bytes.is_some())
+            + usize::from(req.package_bytes.is_some())
+            + usize::from(req.bgcode_bytes.is_some());
+        if primary_count != 1 {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "specify exactly one of gcode_bytes, package_bytes, or bgcode_bytes",
+            ));
+        }
+
+        if let Some(ref d) = req.dialect
+            && !matches!(d.as_str(), "marlin" | "klipper")
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadPolicy,
+                format!("unsupported FDM dialect '{d}' (expected 'marlin' or 'klipper')"),
+            ));
+        }
+
+        let machine = match req.machine_profile.as_deref() {
+            Some(name) => Self::resolve_machine_profile(name)?,
+            None => MachineProfile::bambu_a1_mini(),
+        };
+
+        let policy = match req.policy_json.as_deref() {
+            Some(js) => FdmPolicy::from_json_bytes(js.as_bytes(), &mut KernelBudget::standard())
+                .map_err(|e| ApiError::new(ErrorCode::BadPolicy, format!("invalid policy: {e}")))?,
+            None => FdmPolicy::a1_mini_pla_annulus_fixture(),
+        };
+
+        if let Some(ref cs) = req.cad_spec_json {
+            let mut parse_budget = KernelBudget::standard();
+            let parsed = parse_json(cs.as_bytes(), &mut parse_budget).map_err(|e| {
+                ApiError::new(ErrorCode::BadRequest, format!("invalid cad_spec_json: {e}"))
+            })?;
+            if !matches!(parsed, CanonJson::Object(_)) {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    "cad_spec_json must be a JSON object",
+                ));
+            }
+        }
+
+        if let Some(ref h) = req.slice_receipt_sha256 {
+            Self::validate_sha256_hex("slice_receipt_sha256", h)?;
+            if req.expected_gcode_sha256.is_none()
+                && req.expected_effective_settings_sha256.is_none()
+            {
+                return Err(ApiError::new(
+                    ErrorCode::BadPolicy,
+                    "slice_receipt_sha256 requires expected_gcode_sha256 or expected_effective_settings_sha256",
+                ));
+            }
+        }
+        if let Some(ref h) = req.expected_gcode_sha256 {
+            Self::validate_sha256_hex("expected_gcode_sha256", h)?;
+        }
+        if let Some(ref h) = req.expected_effective_settings_sha256 {
+            Self::validate_sha256_hex("expected_effective_settings_sha256", h)?;
+        }
+
+        if let Some(ref pkg) = req.package_bytes {
+            if pkg.is_empty() {
+                return Err(ApiError::new(ErrorCode::BadRequest, "package_bytes must be non-empty"));
+            }
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedCapability,
+                "3MF package decoding requires out-of-process worker profile orca-verify-v2",
+            ));
+        }
+        if let Some(ref bg) = req.bgcode_bytes {
+            if bg.is_empty() {
+                return Err(ApiError::new(ErrorCode::BadRequest, "bgcode_bytes must be non-empty"));
+            }
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedCapability,
+                "bgcode decoding requires out-of-process worker profile orca-verify-v2",
+            ));
+        }
+
+        let gcode_bytes = req.gcode_bytes.as_deref().unwrap();
+        if gcode_bytes.is_empty() {
+            return Err(ApiError::new(ErrorCode::BadRequest, "gcode_bytes must be non-empty"));
+        }
+        let gcode_str = std::str::from_utf8(gcode_bytes)
+            .map_err(|_| ApiError::new(ErrorCode::BadRequest, "G-code must be UTF-8"))?;
+        let g_sha = sha256_hex(gcode_bytes);
+        if let Some(exp) = req.expected_gcode_sha256.as_deref()
+            && exp != g_sha
+        {
+            return Err(ApiError::new(
+                ErrorCode::DigestMismatch,
+                "expected_gcode_sha256 mismatch",
+            ));
+        }
+
+        let mut physics_opts = FdmPhysicsOptions::default();
+        if let Some(sf) = req.strict_flow {
+            physics_opts.strict_hiram_flow_error = sf;
+        }
+        if let Some(tw) = req.treat_thermal_warnings_as_fail {
+            physics_opts.treat_thermal_warnings_as_fail = tw;
+        }
+
+        let manifest_sha = sha256_hex(
+            format!(
+                "fdm.verify.v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                g_sha,
+                req.policy_json.as_deref().unwrap_or(""),
+                req.cad_spec_json.as_deref().unwrap_or(""),
+                req.dialect.as_deref().unwrap_or(""),
+                req.machine_profile.as_deref().unwrap_or(""),
+                physics_opts.strict_hiram_flow_error,
+                physics_opts.treat_thermal_warnings_as_fail,
+                req.slice_receipt_sha256.as_deref().unwrap_or(""),
+                req.expected_gcode_sha256.as_deref().unwrap_or(""),
+                req.expected_effective_settings_sha256.as_deref().unwrap_or(""),
+            )
+            .as_bytes(),
+        );
+
+        let fdm_run = self.sandbox.run_fdm(gcode_str, &policy, None, TrapInjection::None);
+        let gcode_lines: Vec<&str> = gcode_str.lines().collect();
+        let phys_run = self.sandbox.run_fdm_physics(
+            &[],
+            Some(&machine),
+            Some(&gcode_lines),
+            physics_opts,
+            TrapInjection::None,
+        );
+
+        // Conservative fail-closed verdict merge: Fail > Unknown > Pass.
+        let combined_verdict = match (fdm_run.verdict, phys_run.verdict) {
+            (Verdict::Fail, _) | (_, Verdict::Fail) => Verdict::Fail,
+            (Verdict::Unknown, _) | (_, Verdict::Unknown) => Verdict::Unknown,
+            (Verdict::Pass, Verdict::Pass) => Verdict::Pass,
+        };
+
+        let phys_error_codes: Vec<String> = phys_run
+            .report
+            .errors
+            .iter()
+            .map(|e| format!(r#""{}""#, e.code))
+            .collect();
+        let findings_json = format!(
+            r#"{{"schemaVersion":2,"verdict":"{}","authorizesProduction":false,"measuredTemperatureKnown":false,"physicalDepositionKnown":false,"physicsErrorCodes":[{}],"v1ContentSha256":"{}","physicsContentSha256":"{}"}}"#,
+            combined_verdict.as_str(),
+            phys_error_codes.join(","),
+            fdm_run.report.verification_content_sha256,
+            phys_run.report.verification_content_sha256,
+        );
+        let canonical_json = format!(
+            r#"{{"schemaVersion":2,"kind":"verify-fdm.canonical.v2","verdict":"{}","machineProfile":"{}","strictFlow":{},"treatThermalWarningsAsFail":{},"authorizesProduction":false,"measuredTemperatureKnown":false,"physicalDepositionKnown":false,"verificationContentSha256":"{}"}}"#,
+            combined_verdict.as_str(),
+            req.machine_profile.as_deref().unwrap_or("bambu_a1_mini"),
+            physics_opts.strict_hiram_flow_error,
+            physics_opts.treat_thermal_warnings_as_fail,
+            phys_run.report.verification_content_sha256,
+        );
+        let telemetry_json = format!(
+            r#"{{"schemaVersion":2,"kind":"verify-fdm.telemetry.v2","fuelConsumed":{},"peakMemoryBytes":{}}}"#,
+            phys_run.report.fuel_consumed, phys_run.report.peak_memory_bytes,
+        );
+
+        let mut inputs = vec![SourceDescriptor {
+            kind: "gcode".to_string(),
+            sha256: g_sha,
+            bytes: gcode_bytes.len() as u64,
+        }];
+        if let Some(ref cs) = req.cad_spec_json {
+            inputs.push(SourceDescriptor {
+                kind: "cad_spec".to_string(),
+                sha256: sha256_hex(cs.as_bytes()),
+                bytes: cs.len() as u64,
+            });
+        }
+        if let Some(ref r) = req.reference_bytes {
+            inputs.push(SourceDescriptor {
+                kind: "reference".to_string(),
+                sha256: sha256_hex(r),
+                bytes: r.len() as u64,
+            });
+        }
+
+        let artifacts = BTreeMap::from([
+            ("findings".to_string(), findings_json.as_bytes().to_vec()),
+            ("canonical".to_string(), canonical_json.as_bytes().to_vec()),
+            ("telemetry".to_string(), telemetry_json.as_bytes().to_vec()),
+        ]);
+        self.admit_or_reattach(
+            &principal,
+            &req.key,
+            "fdm.verify.v2",
+            "orca-verify-v2",
+            &manifest_sha,
+            inputs,
+            OperationStatus::Succeeded,
+            Some(findings_json),
+            artifacts,
+            Some(combined_verdict),
         )
     }
 

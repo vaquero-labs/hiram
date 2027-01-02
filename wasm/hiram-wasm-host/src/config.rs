@@ -162,13 +162,19 @@ pub fn detect_wasm_toolchain() -> WasmToolchainStatus {
         .any(|t| t == "wasm32-unknown-unknown");
     let has_wasm32_wasip2 = installed_targets.iter().any(|t| t == "wasm32-wasip2");
 
-    let wasmtime_path = Command::new("which")
+    let probe_cmd = if cfg!(windows) { "where" } else { "which" };
+    let wasmtime_path = Command::new(probe_cmd)
         .arg("wasmtime")
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
 
     WasmToolchainStatus {
         has_wasm32_unknown_unknown,
