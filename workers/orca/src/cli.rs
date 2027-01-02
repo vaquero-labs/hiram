@@ -211,7 +211,7 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args[0] == "verify-v2" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
-        println!("Hiram Orca Verify v2 • deterministic physics + GPU Split-Trust FDM verifier (verify-fdm.v2)\n\n  verify-v2 doctor\n  verify-v2 serve [--stdio]\n  verify-v2 check (--gcode FILE | --package FILE | --bgcode FILE) [--policy FILE] [--cad-spec FILE] [--reference FILE]");
+        println!("Hiram Orca Verify v2 • deterministic physics + GPU Split-Trust FDM verifier (verify-fdm.v2)\n\n  verify-v2 doctor\n  verify-v2 serve [--stdio]\n  verify-v2 check (--gcode FILE | --package FILE | --bgcode FILE) [--policy FILE] [--cad-spec FILE] [--reference FILE] [--ambient-temp-c C] [--physics-max-memory-bytes BYTES] [--physics-max-fuel FUEL]");
         return ExitCode::SUCCESS;
     }
     if args[0] == "ornl" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
@@ -265,7 +265,8 @@ pub fn entry(args: Vec<String>, layout: tools::Layout) -> ExitCode {
         Some("engine_failed" | "deadline" | "invalid_output" | "invalid_archive"
              | "profile_mismatch" | "modifier_mismatch" | "placement_mismatch"
              | "resource_limit" | "verification_failed") => 5,
-        Some("bad_project" | "bad_manifest" | "bad_policy" | "bad_arguments" | "bad_request"
+        Some("bad_project" | "bad_manifest" | "bad_policy" | "bad_v2_config"
+             | "invalid_printhead_envelope" | "bad_arguments" | "bad_request"
              | "bad_frame" | "bad_size" | "bad_config" | "digest_mismatch"
              | "authority_required" | "unknown_key") => 2,
         _ => 4,

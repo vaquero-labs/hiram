@@ -1144,3 +1144,250 @@ fn fdm_nozzle_screen_detects_stepped_tower_and_arch_cavity_and_kmax4_overflow() 
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn fdm_bead_short_dense_segments_conserve_exact_volume_without_endcap_drift_or_u32_wrap() {
+    let pitch = 0.20f32;
+
+    // 1. 180 short contiguous 0.216 mm zig-zag micro-segments (`b02` pattern) with pad0=0.0:
+    //    previously inflated 2.66x from unnormalized semicircular endcaps.
+    let mut b02_beads = Vec::with_capacity(180);
+    let mut x = 50.0f32;
+    let mut y = 90.0f32;
+    let ext_b02 = 0.018_183_93f32; // ~0.00756 mm filament * 2.4053 mm^2
+    let mut expected_b02_ticks = 0u64;
+    for i in 0..180u32 {
+        let nx = x + 0.12f32;
+        let ny = if i % 2 == 0 { 90.09f32 } else { 89.91f32 };
+        b02_beads.push(GpuFdmBead {
+            seg_id: i,
+            layer_idx: 0,
+            ax: x,
+            ay: y,
+            az: 0.2,
+            bx: nx,
+            by: ny,
+            bz: 0.2,
+            width_mm: 0.464,
+            height_mm: 0.20,
+            extrusion_mm3: ext_b02,
+            pad0: 0.0,
+        });
+        expected_b02_ticks += (ext_b02 * 10_000_000.0f32).round_ties_even() as u64;
+        x = nx;
+        y = ny;
+    }
+    let b02_params = GpuFdmParams {
+        origin_x: 48.0,
+        origin_y: 88.0,
+        origin_z: 0.0,
+        pitch_xy_mm: pitch,
+        layer_height_mm: 0.2,
+        intrusion_tol_mm: 0.01,
+        nx: 140,
+        ny: 24,
+        bead_count: b02_beads.len() as u32,
+        sdf_nx: 0,
+        sdf_ny: 0,
+        sdf_nz: 0,
+    };
+
+    let mut b02_rev = b02_beads.clone();
+    b02_rev.reverse();
+    let (r_b02_fwd, _) = cpu_fdm_bead(&b02_params, &b02_beads, &[], 250, 64 << 20);
+    let (r_b02_rev, _) = cpu_fdm_bead(&b02_params, &b02_rev, &[], 250, 64 << 20);
+    assert_eq!(r_b02_fwd.total_volume_0_1_pl, expected_b02_ticks);
+    assert_eq!(r_b02_fwd.total_volume_0_1_pl, r_b02_rev.total_volume_0_1_pl);
+    assert_eq!(r_b02_fwd.deposited_voxels, r_b02_rev.deposited_voxels);
+
+    // Subprocess `--cpu-only` IPC parity on short dense segments.
+    let bin = env!("CARGO_BIN_EXE_hiram-gpu-exec");
+    let run_fdm_ipc = |req: &FdmBeadRequest| {
+        let mut child = Command::new(bin)
+            .args(["exec", "--cpu-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write_frame(&mut stdin, OP_FDM_BEAD, &encode_fdm_request(req)).unwrap();
+        }
+        let mut stdout = child.stdout.take().unwrap();
+        let (rep_op, rep_payload) = read_frame(&mut stdout).unwrap().unwrap();
+        assert_eq!(rep_op, OP_FDM_BEAD);
+        assert!(child.wait().unwrap().success());
+        decode_fdm_response(&rep_payload).unwrap()
+    };
+    let ipc_b02 = run_fdm_ipc(&FdmBeadRequest {
+        mode: ExecutionMode::CpuOnly,
+        fault: FaultInjection::None,
+        max_cb_ms: 250,
+        vram_budget_bytes: 64 << 20,
+        params: b02_params,
+        beads: b02_beads.clone(),
+        sdf_grid: Vec::new(),
+    });
+    assert_eq!(ipc_b02.status, STATUS_OK);
+    assert_eq!(ipc_b02.result, r_b02_fwd);
+
+    // 2. Dense 50-layer x 999 x 0.5 mm zig-zag (`bench_50009` pattern, 49,950 beads):
+    //    Exceeds u32::MAX (429.5 mm^3) per 64x64 tile (~546 mm^3/tile) and MUST NOT wrap u32!
+    let mut dense_beads = Vec::with_capacity(49_950);
+    let ext_50k = 0.041_996_2f32;
+    let mut expected_50k_ticks = 0u64;
+    let mut seg_id = 0u32;
+    for layer in 0..50u32 {
+        let z = (layer as f32 + 1.0) * 0.20;
+        let mut cx = 40.0f32;
+        let mut cy = 40.0f32;
+        let mut dir = 1.0f32;
+        for step in 0..999usize {
+            let (nx, ny) = if step > 0 && step % 100 == 0 {
+                dir = -dir;
+                (cx, cy + 0.5f32)
+            } else {
+                (cx + 0.5f32 * dir, cy)
+            };
+            dense_beads.push(GpuFdmBead {
+                seg_id,
+                layer_idx: layer,
+                ax: cx,
+                ay: cy,
+                az: z,
+                bx: nx,
+                by: ny,
+                bz: z,
+                width_mm: 0.464,
+                height_mm: 0.20,
+                extrusion_mm3: ext_50k,
+                pad0: 0.0,
+            });
+            expected_50k_ticks += (ext_50k * 10_000_000.0f32).round_ties_even() as u64;
+            seg_id += 1;
+            cx = nx;
+            cy = ny;
+        }
+    }
+    let dense_params = GpuFdmParams {
+        origin_x: 38.768,
+        origin_y: 38.768,
+        origin_z: 0.0,
+        pitch_xy_mm: pitch,
+        layer_height_mm: 0.2,
+        intrusion_tol_mm: 0.01,
+        nx: 264,
+        ny: 36,
+        bead_count: dense_beads.len() as u32,
+        sdf_nx: 0,
+        sdf_ny: 0,
+        sdf_nz: 0,
+    };
+    let (r_dense, _) = cpu_fdm_bead(&dense_params, &dense_beads, &[], 250, 256 << 20);
+    assert!(
+        r_dense.total_volume_0_1_pl > u64::from(u32::MAX),
+        "fixture must exceed single-tile u32::MAX to verify 64-bit tile accumulation"
+    );
+    assert_eq!(
+        r_dense.total_volume_0_1_pl, expected_50k_ticks,
+        "49,950 short beads must conserve exact 0.1 pL ticks without u32 wraparound"
+    );
+
+    // 3. Unrasterized / off-grid and zero-width beads MUST deposit 0 volume (even with bogus pad0),
+    //    ensuring true volume-conservation loss is never masked.
+    let miss_beads = vec![
+        GpuFdmBead {
+            seg_id: 1,
+            layer_idx: 0,
+            ax: 500.0,
+            ay: 500.0,
+            az: 0.2,
+            bx: 505.0,
+            by: 500.0,
+            bz: 0.2,
+            width_mm: 0.42,
+            height_mm: 0.20,
+            extrusion_mm3: 0.5,
+            pad0: 1.0, // bogus pad0 on an off-grid bead MUST still deposit 0!
+        },
+        GpuFdmBead {
+            seg_id: 2,
+            layer_idx: 0,
+            ax: 55.0,
+            ay: 90.0,
+            az: 0.2,
+            bx: 60.0,
+            by: 90.0,
+            bz: 0.2,
+            width_mm: 0.0,
+            height_mm: 0.20,
+            extrusion_mm3: 0.5,
+            pad0: 1.0,
+        },
+    ];
+    let miss_params = GpuFdmParams {
+        bead_count: miss_beads.len() as u32,
+        ..b02_params
+    };
+    let (r_miss, _) = cpu_fdm_bead(&miss_params, &miss_beads, &[], 250, 64 << 20);
+    assert_eq!(r_miss.total_volume_0_1_pl, 0);
+    assert_eq!(r_miss.deposited_voxels, 0);
+
+    // 4. Live Metal 1:1 bit-exact parity (when Metal is visible outside sandbox).
+    if probe_device().available {
+        let dir = unique_temp_dir("metal_fdm_short_dense");
+        let exec = GpuExecutor::new(ExecutorConfig {
+            default_mode: ExecutionMode::MetalOnly,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        let m_b02 = exec.execute_fdm_bead(&FdmBeadRequest {
+            mode: ExecutionMode::MetalOnly,
+            fault: FaultInjection::None,
+            max_cb_ms: 250,
+            vram_budget_bytes: 64 << 20,
+            params: b02_params,
+            beads: b02_beads,
+            sdf_grid: Vec::new(),
+        });
+        assert_eq!(m_b02.status, STATUS_OK, "{}", m_b02.error);
+        assert_eq!(m_b02.result, r_b02_fwd);
+
+        let m_miss = exec.execute_fdm_bead(&FdmBeadRequest {
+            mode: ExecutionMode::MetalOnly,
+            fault: FaultInjection::None,
+            max_cb_ms: 250,
+            vram_budget_bytes: 64 << 20,
+            params: miss_params,
+            beads: miss_beads,
+            sdf_grid: Vec::new(),
+        });
+        assert_eq!(m_miss.status, STATUS_OK, "{}", m_miss.error);
+        assert_eq!(m_miss.result.total_volume_0_1_pl, 0);
+        assert_eq!(m_miss.result.deposited_voxels, 0);
+
+        // Chunk 49,950 beads in 3 volume-safe slices (matching verify_gpu.rs <250 mm^3/tile)
+        // and verify summed live Metal 0.1 pL total matches cpu_fdm_bead bit-for-bit!
+        let mut metal_dense_vol = 0u64;
+        for chunk in dense_beads.chunks(17_000) {
+            let chunk_params = GpuFdmParams {
+                bead_count: chunk.len() as u32,
+                ..dense_params
+            };
+            let m_chunk = exec.execute_fdm_bead(&FdmBeadRequest {
+                mode: ExecutionMode::MetalOnly,
+                fault: FaultInjection::None,
+                max_cb_ms: 250,
+                vram_budget_bytes: 128 << 20,
+                params: chunk_params,
+                beads: chunk.to_vec(),
+                sdf_grid: Vec::new(),
+            });
+            assert_eq!(m_chunk.status, STATUS_OK, "{}", m_chunk.error);
+            metal_dense_vol += m_chunk.result.total_volume_0_1_pl;
+        }
+        assert_eq!(metal_dense_vol, r_dense.total_volume_0_1_pl);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

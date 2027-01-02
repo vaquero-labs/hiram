@@ -238,8 +238,39 @@ fn stadium_local_height_mm(d_xy: f32, width_mm: f32, height_mm: f32) -> f32 {
     2.0 * under.sqrt()
 }
 
+#[inline]
+fn bead_dist_xy(xc: f32, yc: f32, b: &GpuFdmBead, vx: f32, vy: f32, vv: f32) -> f32 {
+    if vv > 1e-12f32 {
+        let u = (((xc - b.ax) * vx + (yc - b.ay) * vy) / vv).clamp(0.0, 1.0);
+        let dx = xc - (b.ax + u * vx);
+        let dy = yc - (b.ay + u * vy);
+        (dx * dx + dy * dy).sqrt()
+    } else {
+        let dx = xc - b.ax;
+        let dy = yc - b.ay;
+        (dx * dx + dy * dy).sqrt()
+    }
+}
+
+#[inline]
+fn encode_target_ticks_0_1_pl(extrusion_mm3: f32) -> u32 {
+    if !extrusion_mm3.is_finite() || extrusion_mm3 <= 0.0f32 {
+        return 0;
+    }
+    let scaled = (extrusion_mm3 * 10_000_000.0f32).round_ties_even();
+    if !scaled.is_finite() || scaled <= 0.0f32 {
+        return 0;
+    }
+    if scaled >= 4_294_967_040.0f32 {
+        return 4_294_967_040;
+    }
+    scaled as u32
+}
+
 /// Execute deterministic CPU fixed-point FDM stadium-capsule + CAD SDF diff
-/// accumulating `0.1 pL` `u32` per-tile atomic counters matching `fdm_bead_deposit` 1:1.
+/// conserving each bead's exact commanded `extrusion_mm3` in `0.1 pL` units
+/// (using `u64` tile accumulators to prevent 32-bit wraparound) and matching
+/// `fdm_bead_deposit` 1:1.
 pub fn cpu_fdm_bead(
     params: &GpuFdmParams,
     beads: &[GpuFdmBead],
@@ -253,89 +284,172 @@ pub fn cpu_fdm_bead(
 
     let tile_nx = params.nx.div_ceil(64).max(1);
     let tile_ny = params.ny.div_ceil(64).max(1);
-    let mut tile_vol = vec![0u32; (tile_nx as usize) * (tile_ny as usize)];
+    let mut tile_vol = vec![0u64; (tile_nx as usize) * (tile_ny as usize)];
     let mut intrusion_voxels = 0u32;
     let mut max_intrusion_10nm = 0u32;
     let mut deposited_voxels = 0u32;
     let mut worst_intrusion_packed = 0u64;
-    let cell_area = params.pitch_xy_mm * params.pitch_xy_mm;
     let mut max_cb_us = 0u64;
 
-    for slice in &slices {
-        let cb0 = Instant::now();
-        for gy in 0..params.ny {
-            let yc = params.origin_y + (gy as f32 + 0.5) * params.pitch_xy_mm;
-            for gx in 0..params.nx {
-                let xc = params.origin_x + (gx as f32 + 0.5) * params.pitch_xy_mm;
-                let tile_idx = ((gy / 64) * tile_nx + (gx / 64)) as usize;
+    let valid_grid = params.nx > 0
+        && params.ny > 0
+        && params.pitch_xy_mm.is_finite()
+        && params.pitch_xy_mm > 0.0;
+    let nx_i = params.nx as i32;
+    let ny_i = params.ny as i32;
+    let grid_max_x = params.origin_x + (params.nx as f32) * params.pitch_xy_mm;
+    let grid_max_y = params.origin_y + (params.ny as f32) * params.pitch_xy_mm;
+    let has_sdf = params.sdf_nx > 0 && params.sdf_ny > 0 && params.sdf_nz > 0 && !sdf_grid.is_empty();
 
-                for b in &beads[slice.start..slice.start + slice.len] {
-                    let half_w = 0.5 * b.width_mm;
-                    if xc < b.ax.min(b.bx) - half_w
-                        || xc > b.ax.max(b.bx) + half_w
-                        || yc < b.ay.min(b.by) - half_w
-                        || yc > b.ay.max(b.by) + half_w
-                    {
+    let mut covered_cells: Vec<(u32, u32, f32)> = Vec::new();
+
+    if valid_grid {
+        for slice in &slices {
+            let cb0 = Instant::now();
+            for b in &beads[slice.start..slice.start + slice.len] {
+                let half_w = 0.5f32 * b.width_mm;
+                if half_w <= 0.0f32 || b.height_mm <= 0.0f32 {
+                    continue;
+                }
+                let min_x = b.ax.min(b.bx) - half_w;
+                let max_x = b.ax.max(b.bx) + half_w;
+                let min_y = b.ay.min(b.by) - half_w;
+                let max_y = b.ay.max(b.by) + half_w;
+                if max_x < params.origin_x
+                    || min_x > grid_max_x
+                    || max_y < params.origin_y
+                    || min_y > grid_max_y
+                {
+                    continue;
+                }
+
+                let min_gy = (((min_y - params.origin_y) / params.pitch_xy_mm).floor() as i32)
+                    .clamp(0, ny_i - 1);
+                let max_gy = (((max_y - params.origin_y) / params.pitch_xy_mm).ceil() as i32)
+                    .clamp(0, ny_i - 1);
+                let bb_min_gx = (((min_x - params.origin_x) / params.pitch_xy_mm).floor() as i32)
+                    .clamp(0, nx_i - 1);
+                let bb_max_gx = (((max_x - params.origin_x) / params.pitch_xy_mm).ceil() as i32)
+                    .clamp(0, nx_i - 1);
+
+                let vx = b.bx - b.ax;
+                let vy = b.by - b.ay;
+                let vv = vx * vx + vy * vy;
+                let abs_vy = vy.abs();
+
+                covered_cells.clear();
+                let mut computed_wsum = 0.0f32;
+
+                for gy in min_gy..=max_gy {
+                    let yc = params.origin_y + (gy as f32 + 0.5f32) * params.pitch_xy_mm;
+                    if yc < min_y || yc > max_y {
                         continue;
                     }
-                    let vx = b.bx - b.ax;
-                    let vy = b.by - b.ay;
-                    let vv = vx * vx + vy * vy;
-                    let d_xy = if vv > 1e-12f32 {
-                        let u = (((xc - b.ax) * vx + (yc - b.ay) * vy) / vv).clamp(0.0, 1.0);
-                        let dx = xc - (b.ax + u * vx);
-                        let dy = yc - (b.ay + u * vy);
-                        (dx * dx + dy * dy).sqrt()
+                    let (row_min_gx, row_max_gx) = if abs_vy > 1e-6f32 {
+                        let u0 = (((yc - half_w) - b.ay) / vy).clamp(0.0, 1.0);
+                        let u1 = (((yc + half_w) - b.ay) / vy).clamp(0.0, 1.0);
+                        let x_a = b.ax + u0 * vx;
+                        let x_b = b.ax + u1 * vx;
+                        let rx_lo = x_a.min(x_b) - half_w;
+                        let rx_hi = x_a.max(x_b) + half_w;
+                        let lo = (((rx_lo - params.origin_x) / params.pitch_xy_mm).floor() as i32 - 1)
+                            .clamp(0, nx_i - 1)
+                            .max(bb_min_gx);
+                        let hi = (((rx_hi - params.origin_x) / params.pitch_xy_mm).ceil() as i32 + 1)
+                            .clamp(0, nx_i - 1)
+                            .min(bb_max_gx);
+                        (lo, hi)
                     } else {
-                        let dx = xc - b.ax;
-                        let dy = yc - b.ay;
-                        (dx * dx + dy * dy).sqrt()
+                        (bb_min_gx, bb_max_gx)
                     };
-                    let local_h = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
-                    if local_h <= 0.0 {
-                        continue;
+
+                    for gx in row_min_gx..=row_max_gx {
+                        let xc = params.origin_x + (gx as f32 + 0.5f32) * params.pitch_xy_mm;
+                        if xc < min_x || xc > max_x {
+                            continue;
+                        }
+                        let d_xy = bead_dist_xy(xc, yc, b, vx, vy, vv);
+                        let local_h = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
+                        if local_h <= 0.0f32 {
+                            continue;
+                        }
+                        computed_wsum += local_h;
+                        covered_cells.push((gx as u32, gy as u32, local_h));
+
+                        if has_sdf {
+                            let sx = (gx as u32).min(params.sdf_nx - 1) as usize;
+                            let sy = (gy as u32).min(params.sdf_ny - 1) as usize;
+                            let sz = b.layer_idx.min(params.sdf_nz - 1) as usize;
+                            let idx = (sz * (params.sdf_ny as usize) + sy) * (params.sdf_nx as usize) + sx;
+                            let sdf_mm = sdf_grid.get(idx).copied().unwrap_or(1000.0);
+                            let intrusion_mm = (-sdf_mm) - params.intrusion_tol_mm;
+                            if intrusion_mm > 0.0 {
+                                let intr_10nm = (intrusion_mm * 100_000.0f32).ceil().max(0.0) as u32;
+                                intrusion_voxels = intrusion_voxels.saturating_add(1);
+                                max_intrusion_10nm = max_intrusion_10nm.max(intr_10nm);
+                                let packed = ((intr_10nm as u64) << 32) | (b.seg_id as u64);
+                                if packed > worst_intrusion_packed {
+                                    worst_intrusion_packed = packed;
+                                }
+                            }
+                        }
                     }
-                    let vol_mm3 = cell_area * local_h;
-                    let vol_0_1_pl = (vol_mm3 * 10_000_000.0f32).round_ties_even().max(0.0) as u32;
-                    if vol_0_1_pl > 0 {
-                        tile_vol[tile_idx] = tile_vol[tile_idx].wrapping_add(vol_0_1_pl);
-                        deposited_voxels = deposited_voxels.saturating_add(1);
+                }
+
+                let target_ticks = encode_target_ticks_0_1_pl(b.extrusion_mm3);
+                let weight_sum = if b.pad0.is_finite() && b.pad0 > 0.0f32 {
+                    b.pad0
+                } else {
+                    computed_wsum
+                };
+                if target_ticks > 0 && weight_sum > 0.0f32 && !covered_cells.is_empty() {
+                    let denom = weight_sum * 1.001f32;
+                    let target_f = target_ticks as f32;
+                    let mid_x = 0.5f32 * (b.ax + b.bx);
+                    let mid_y = 0.5f32 * (b.ay + b.by);
+                    let anchor_gx = (((mid_x - params.origin_x) / params.pitch_xy_mm).floor() as i32)
+                        .clamp(0, nx_i - 1) as u32;
+                    let anchor_gy = (((mid_y - params.origin_y) / params.pitch_xy_mm).floor() as i32)
+                        .clamp(0, ny_i - 1) as u32;
+
+                    let mut allocated = 0u32;
+                    let mut anchor_covered = false;
+                    let mut anchor_base = 0u32;
+
+                    for &(gx, gy, local_h) in &covered_cells {
+                        let base_ticks = (target_f * (local_h / denom)).floor().max(0.0) as u32;
+                        allocated = allocated.saturating_add(base_ticks);
+                        if gx == anchor_gx && gy == anchor_gy {
+                            anchor_covered = true;
+                            anchor_base = base_ticks;
+                        } else if base_ticks > 0 {
+                            let tile_idx = ((gy / 64) * tile_nx + (gx / 64)) as usize;
+                            tile_vol[tile_idx] = tile_vol[tile_idx].saturating_add(u64::from(base_ticks));
+                            deposited_voxels = deposited_voxels.saturating_add(1);
+                        }
                     }
 
-                    let sdf_mm = if params.sdf_nx > 0
-                        && params.sdf_ny > 0
-                        && params.sdf_nz > 0
-                        && !sdf_grid.is_empty()
-                    {
-                        let sx = gx.min(params.sdf_nx - 1) as usize;
-                        let sy = gy.min(params.sdf_ny - 1) as usize;
-                        let sz = b.layer_idx.min(params.sdf_nz - 1) as usize;
-                        let idx = (sz * (params.sdf_ny as usize) + sy) * (params.sdf_nx as usize) + sx;
-                        sdf_grid.get(idx).copied().unwrap_or(1000.0)
-                    } else {
-                        1000.0
-                    };
-                    let intrusion_mm = (-sdf_mm) - params.intrusion_tol_mm;
-                    if intrusion_mm > 0.0 {
-                        let intr_10nm = (intrusion_mm * 100_000.0f32).ceil().max(0.0) as u32;
-                        intrusion_voxels = intrusion_voxels.saturating_add(1);
-                        max_intrusion_10nm = max_intrusion_10nm.max(intr_10nm);
-                        let packed = ((intr_10nm as u64) << 32) | (b.seg_id as u64);
-                        if packed > worst_intrusion_packed {
-                            worst_intrusion_packed = packed;
+                    let rem_ticks = target_ticks.saturating_sub(allocated);
+                    let anchor_vol = anchor_base.saturating_add(rem_ticks);
+                    if anchor_vol > 0 {
+                        let anchor_tile_idx = ((anchor_gy / 64) * tile_nx + (anchor_gx / 64)) as usize;
+                        tile_vol[anchor_tile_idx] =
+                            tile_vol[anchor_tile_idx].saturating_add(u64::from(anchor_vol));
+                        if anchor_covered {
+                            deposited_voxels = deposited_voxels.saturating_add(1);
                         }
                     }
                 }
             }
+            let cb_us = cb0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            max_cb_us = max_cb_us.max(cb_us);
         }
-        let cb_us = cb0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        max_cb_us = max_cb_us.max(cb_us);
     }
 
-    let total_volume_0_1_pl: u64 = tile_vol.iter().map(|&v| v as u64).sum();
+    let total_volume_0_1_pl: u64 = tile_vol.iter().copied().sum();
     let total_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
     let peak_bytes = (tile_vol.len() as u64)
-        .saturating_mul(4)
+        .saturating_mul(8)
         .saturating_add((beads.len() as u64).saturating_mul(48))
         .saturating_add((sdf_grid.len() as u64).saturating_mul(4));
 

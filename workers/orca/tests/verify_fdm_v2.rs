@@ -11,13 +11,18 @@ use hiram_orca::protocol::{MAX_HEADER, Put, Reply};
 use hiram_orca::sha256;
 use hiram_orca::verify::{Verdict, VerifyPolicy};
 use hiram_orca::verify_gpu::{
-    FdmV2CheckId, PrintheadEnvelope, VerifyFdmCanonicalV2, VerifyFdmTelemetryV2, VerifyFdmV2Config,
+    DEFAULT_PHYSICS_MAX_FUEL, DEFAULT_PHYSICS_MAX_MEMORY_BYTES, FdmGpuBackend, FdmGpuExecMode,
+    FdmV2CheckId, MAX_ALLOWED_PHYSICS_FUEL, MAX_ALLOWED_PHYSICS_MEMORY_BYTES, PrintheadEnvelope,
+    VerifyFdmCanonicalV2, VerifyFdmTelemetryV2, VerifyFdmV2Config,
     validate_no_non_canonical_keys, verify_fdm_v2, verify_fdm_v2_bgcode,
 };
 use hiram_orca::verify_service::{
-    VerifyFdmFindingsV2, VerifyFdmV2Manifest, VerifyFdmV2Pins,
+    VerifyFdmFindingsV2, VerifyFdmV2Manifest, VerifyFdmV2Pins, VerifyFdmV2Policy,
 };
-use hiram_verify_kernel::{FdmPhysicsOptions, MachineProfile};
+use hiram_verify_kernel::{
+    FdmPhysicsOptions, KernelBudget, KernelFault, MachineProfile, MotionSegment,
+    Verdict as KernelVerdict, verify_fdm_physics,
+};
 use serde_json::{Value, json};
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -1118,4 +1123,596 @@ fn one_shot_verify_v2_check_gcode_enforces_expected_gcode_sha256_fail_closed() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ===========================================================================
+// 5. Wave 3 Physics Polish: `tAmbientC`, Physics Budgets, & Short-Segment Conservation
+// ===========================================================================
+
+fn ensure_gpu_exec_bin_for_v2() -> PathBuf {
+    use std::path::Path;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let candidates = [
+            repo_root.join("target/debug/hiram-gpu-exec"),
+            repo_root.join("crates/gpu-exec/target/debug/hiram-gpu-exec"),
+        ];
+        for c in &candidates {
+            if c.is_file() {
+                return c.clone();
+            }
+        }
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "--frozen",
+                "-p",
+                "hiram-gpu-exec",
+                "--bin",
+                "hiram-gpu-exec",
+            ])
+            .current_dir(&repo_root)
+            .status()
+            .expect("failed to build hiram-gpu-exec");
+        assert!(status.success(), "cargo build hiram-gpu-exec failed");
+        for c in &candidates {
+            if c.is_file() {
+                return c.clone();
+            }
+        }
+        panic!("hiram-gpu-exec binary not found");
+    })
+    .clone()
+}
+
+fn make_b04_p1s_quenched_ring_gcode() -> String {
+    let mut g = String::new();
+    g.push_str(
+        "G21\nG17\nG90\nM83\nM140 S25\nM104 S175\nM190 S25\nM109 S175\nM106 P1 S255\nG0 F6000\n",
+    );
+    let r = 96.0_f64;
+    let n_pts = 96usize;
+    let lh = 0.16_f64;
+    let e_seg = 0.13191_f64;
+    for l in 1..=6usize {
+        let z = (l as f64) * lh;
+        let _ = writeln!(g, ";LAYER_CHANGE\n;Z:{z:.2}\n;HEIGHT:{lh:.2}\n;TYPE:Outer wall");
+        let _ = writeln!(g, "G0 X{:.3} Y{:.3} Z{z:.3} F6000", 128.0 + r, 128.0);
+        for k in 1..=n_pts {
+            let theta = 2.0 * PI * ((k % n_pts) as f64) / (n_pts as f64);
+            let nx = 128.0 + r * theta.cos();
+            let ny = 128.0 + r * theta.sin();
+            let _ = writeln!(g, "G1 X{nx:.3} Y{ny:.3} E{e_seg:.5} F600 ;W0.35 H0.16");
+        }
+    }
+    g.push_str("M104 S0\nM140 S0\nM84\n");
+    g
+}
+
+fn make_dense_50009_zigzag_gcode() -> String {
+    let mut g = String::with_capacity(2_100_000);
+    g.push_str("G21\nG17\nG90\nM83\nM140 S60\nM190 S60\nM104 S210\nM109 S210\nG0 F6000\n");
+    for layer in 0..50usize {
+        let z = (layer as f64 + 1.0) * 0.20;
+        let mut x = 40.0_f64;
+        let mut y = 40.0_f64;
+        let mut dir = 1.0_f64;
+        let _ = writeln!(g, "G0 X{x:.3} Y{y:.3} Z{z:.3} F6000");
+        for step in 0..999usize {
+            if step > 0 && step % 100 == 0 {
+                y += 0.5;
+                dir = -dir;
+            } else {
+                x += 0.5 * dir;
+            }
+            let _ = writeln!(g, "G1 X{x:.3} Y{y:.3} E0.01746 F3600");
+        }
+    }
+    g
+}
+
+#[test]
+fn ambient_temp_c_policy_and_cli_override_triggers_b04_cold_weld_and_rejects_invalid() {
+    let exe = env!("CARGO_BIN_EXE_hiram-orca");
+    let root = temp_dir("ambient-temp-c");
+    let gcode = make_b04_p1s_quenched_ring_gcode();
+    let gcode_path = root.join("b04.gcode");
+    std::fs::write(&gcode_path, gcode.as_bytes()).unwrap();
+
+    // Policy with P1S build volume + machineProfile="bambu_p1s" (default tAmbientC = 40 C).
+    let mut p1s_base = VerifyPolicy::bambu_p1s_pla();
+    p1s_base.min_extrusion_temp_c = 170.0;
+    p1s_base.min_bed_temp_c = Some(20.0);
+    p1s_base.min_bead_area_mm2 = 0.02;
+
+    let default_v2_policy = VerifyFdmV2Policy {
+        base: p1s_base.clone(),
+        machine_profile: Some("bambu_p1s".to_owned()),
+        ..VerifyFdmV2Policy::default()
+    };
+    let default_pol_bytes = serde_json::to_vec(&default_v2_policy).unwrap();
+    let default_pol_val: Value = serde_json::from_slice(&default_pol_bytes).unwrap();
+    assert!(
+        default_pol_val.get("tAmbientC").is_none(),
+        "None tAmbientC must be skipped during serialization"
+    );
+    assert!(default_pol_val.get("physicsMaxMemoryBytes").is_none());
+    assert!(default_pol_val.get("physicsMaxFuel").is_none());
+
+    // 1. Default P1S (40 C): meanWeldStrength ~ 0.1000, coldWeldRatio == 0.0 (not quenched).
+    let (pol_40, cfg_40) = VerifyFdmV2Policy::parse(&default_pol_bytes).unwrap();
+    let res_40 = verify_fdm_v2(&gcode, &pol_40, None, &cfg_40).unwrap();
+    assert_eq!(res_40.canonical.verdict, Verdict::Pass);
+    assert_eq!(res_40.canonical.checks[&FdmV2CheckId::VolumeConservation], Verdict::Pass);
+    let th_40 = res_40.canonical.thermal_summary.as_ref().unwrap();
+    assert!((th_40.mean_weld_strength.unwrap() - 0.1).abs() < 1e-3);
+    assert_eq!(th_40.cold_weld_ratio, 0.0);
+
+    // 2. Policy JSON override `tAmbientC = 25.0`: triggers `cold_weld_delamination_risk`
+    //    with `coldWeldRatio > 0.45` and `meanWeldStrength ~ 0.1000`!
+    let cold_v2_policy = VerifyFdmV2Policy {
+        base: p1s_base.clone(),
+        machine_profile: Some("bambu_p1s".to_owned()),
+        t_ambient_c: Some(25.0),
+        ..VerifyFdmV2Policy::default()
+    };
+    let cold_pol_bytes = serde_json::to_vec(&cold_v2_policy).unwrap();
+    let cold_pol_val: Value = serde_json::from_slice(&cold_pol_bytes).unwrap();
+    assert_eq!(cold_pol_val["tAmbientC"], json!(25.0));
+
+    let (pol_25, cfg_25) = VerifyFdmV2Policy::parse(&cold_pol_bytes).unwrap();
+    let res_25 = verify_fdm_v2(&gcode, &pol_25, None, &cfg_25).unwrap();
+    assert_eq!(res_25.canonical.checks[&FdmV2CheckId::VolumeConservation], Verdict::Pass);
+    let th_25 = res_25.canonical.thermal_summary.as_ref().unwrap();
+    assert!(
+        th_25.cold_weld_ratio > 0.45,
+        "expected coldWeldRatio > 0.45 at tAmbientC=25.0, got {}",
+        th_25.cold_weld_ratio
+    );
+    assert!(
+        (th_25.mean_weld_strength.unwrap() - 0.1).abs() < 1e-3,
+        "expected meanWeldStrength ~ 0.1000, got {:?}",
+        th_25.mean_weld_strength
+    );
+    assert!(
+        res_25
+            .canonical
+            .warnings
+            .iter()
+            .any(|w| w.code == "cold_weld_delamination_risk"),
+        "expected cold_weld_delamination_risk warning: {:?}",
+        res_25.canonical.warnings
+    );
+
+    // 3. CLI `--ambient-temp-c 25.0` overrides P1S 40 C policy default identically!
+    let p1s_pol_path = root.join("p1s_policy.json");
+    std::fs::write(&p1s_pol_path, &default_pol_bytes).unwrap();
+    let cli_ok = Command::new(exe)
+        .env("HIRAM_HOME", &root)
+        .args([
+            "verify-v2",
+            "check",
+            "--gcode",
+            gcode_path.to_str().unwrap(),
+            "--policy",
+            p1s_pol_path.to_str().unwrap(),
+            "--ambient-temp-c",
+            "25.0",
+        ])
+        .output()
+        .expect("verify-v2 check --ambient-temp-c 25.0");
+    assert!(
+        cli_ok.status.success(),
+        "CLI --ambient-temp-c 25.0 failed: {}",
+        String::from_utf8_lossy(&cli_ok.stdout)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_ok.stdout).unwrap();
+    assert_eq!(
+        cli_json["verificationContentSha256"].as_str().unwrap(),
+        res_25.verification_content_sha256,
+        "CLI --ambient-temp-c 25.0 must match policy tAmbientC=25.0 bit-for-bit"
+    );
+    assert!(cli_json["canonical"]["thermalSummary"]["coldWeldRatio"].as_f64().unwrap() > 0.45);
+    assert!(
+        (cli_json["canonical"]["thermalSummary"]["meanWeldStrength"]
+            .as_f64()
+            .unwrap()
+            - 0.1)
+            .abs()
+            < 1e-3
+    );
+
+    // 4. Boundary ambient temperatures (-50.0 and 200.0) validate cleanly.
+    for edge in [-50.0, 200.0] {
+        let mut edge_pol = cold_v2_policy.clone();
+        edge_pol.t_ambient_c = Some(edge);
+        let bytes = serde_json::to_vec(&edge_pol).unwrap();
+        let (_, cfg_edge) = VerifyFdmV2Policy::parse(&bytes).unwrap();
+        assert_eq!(cfg_edge.t_ambient_c, Some(edge));
+    }
+
+    // 5. Invalid `tAmbientC` (NaN, Inf, out-of-range, wrong type) MUST fail closed everywhere!
+    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 999.0, -50.1, 200.1] {
+        let bad_cfg = VerifyFdmV2Config {
+            t_ambient_c: Some(bad_t),
+            ..VerifyFdmV2Config::default()
+        };
+        assert_eq!(
+            verify_fdm_v2(&gcode, &pol_40, None, &bad_cfg).unwrap_err(),
+            "bad_policy",
+            "t_ambient_c={bad_t:?} must fail closed"
+        );
+        // Also verify `#![no_std]` kernel `verify_fdm_physics` fails closed to Verdict::Unknown!
+        let bad_machine = MachineProfile::bambu_p1s().with_ambient_temp_c(bad_t);
+        let mut budget = KernelBudget::standard();
+        let segs = [MotionSegment::extrude(0, [0.0, 0.0, 0.2], [10.0, 0.0, 0.2], 40.0)];
+        let krep = verify_fdm_physics(&segs, Some(&bad_machine), None, &mut budget, FdmPhysicsOptions::default());
+        assert_eq!(krep.verdict, KernelVerdict::Unknown);
+        assert!(matches!(krep.fault, Some(KernelFault::InvalidInput { .. })));
+    }
+    for bad_json in [
+        r#"{"tAmbientC": 999.0}"#,
+        r#"{"tAmbientC": -51.0}"#,
+        r#"{"tAmbientC": null}"#,
+        r#"{"tAmbientC": "25"}"#,
+    ] {
+        assert_eq!(
+            VerifyFdmV2Policy::parse(bad_json.as_bytes()).unwrap_err(),
+            "bad_policy",
+            "invalid JSON {bad_json} must fail closed"
+        );
+    }
+    for bad_cli_val in ["NaN", "inf", "-inf", "999.0", "-51.0", "hot"] {
+        let out = Command::new(exe)
+            .env("HIRAM_HOME", &root)
+            .args([
+                "verify-v2",
+                "check",
+                "--gcode",
+                gcode_path.to_str().unwrap(),
+                "--policy",
+                p1s_pol_path.to_str().unwrap(),
+                "--ambient-temp-c",
+                bad_cli_val,
+            ])
+            .output()
+            .expect("verify-v2 check bad ambient temp");
+        assert!(
+            !out.status.success(),
+            "--ambient-temp-c {bad_cli_val} must fail closed"
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("bad_policy"),
+            "expected bad_policy for --ambient-temp-c {bad_cli_val}, got: {text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn physics_budget_overrides_enforce_ceilings_and_pass_dense_50009_fixture() {
+    let exe = env!("CARGO_BIN_EXE_hiram-orca");
+    let root = temp_dir("physics-budgets-50k");
+    let gcode = make_dense_50009_zigzag_gcode();
+    assert_eq!(gcode.lines().count(), 50_009);
+    let gcode_path = root.join("bench_50009.gcode");
+    std::fs::write(&gcode_path, gcode.as_bytes()).unwrap();
+    let policy = VerifyPolicy::a1_mini_pla();
+
+    // 1. Conservative default budget stays unchanged when unset:
+    //    `volume_conservation` PASSES (<1 ppm, zero u32 wraparound), while default physics
+    //    budget fails closed cleanly with `kernel_fault_memory_limit` -> `Verdict::Unknown`.
+    let default_cfg = VerifyFdmV2Config::default();
+    assert_eq!(default_cfg.kernel_memory_limit_bytes, DEFAULT_PHYSICS_MAX_MEMORY_BYTES);
+    assert_eq!(default_cfg.kernel_fuel_limit, DEFAULT_PHYSICS_MAX_FUEL);
+    let def_bundle = verify_fdm_v2(&gcode, &policy, None, &default_cfg).unwrap();
+    assert_eq!(
+        def_bundle.canonical.checks[&FdmV2CheckId::VolumeConservation],
+        Verdict::Pass,
+        "50k fixture must pass volume_conservation even under default physics budget: {:?}",
+        def_bundle.canonical.witnesses
+    );
+    assert!(def_bundle.telemetry.extrusion_volume_error_ppm < 1.0);
+    assert!(def_bundle.telemetry.gpu_field_volume_error_ppm < 1.0);
+    assert_eq!(def_bundle.canonical.verdict, Verdict::Unknown);
+    assert!(
+        def_bundle
+            .canonical
+            .witnesses
+            .iter()
+            .any(|w| w.code == "kernel_fault_memory_limit"),
+        "default budget must keep conservative fail-closed behavior: {:?}",
+        def_bundle.canonical.witnesses
+    );
+
+    // 2. Explicit `physicsMaxMemoryBytes = 128 MiB` + `physicsMaxFuel = 200_000_000`:
+    //    50,009-line dense micro-segment print passes `volume_conservation` AND all 11 checks!
+    let raised_cfg = VerifyFdmV2Config {
+        physics_max_memory_bytes: Some(MAX_ALLOWED_PHYSICS_MEMORY_BYTES),
+        physics_max_fuel: Some(200_000_000),
+        ..VerifyFdmV2Config::default()
+    };
+    let raised = verify_fdm_v2(&gcode, &policy, None, &raised_cfg).unwrap();
+    assert_eq!(
+        raised.canonical.verdict,
+        Verdict::Pass,
+        "50k fixture must pass all checks with explicit budgets: checks={:?} witnesses={:?}",
+        raised.canonical.checks,
+        raised.canonical.witnesses
+    );
+    for (chk, v) in &raised.canonical.checks {
+        assert_eq!(*v, Verdict::Pass, "check {chk:?} did not pass");
+    }
+    assert!(raised.telemetry.extrusion_volume_error_ppm < 1.0);
+    assert!(raised.telemetry.gpu_field_volume_error_ppm < 1.0);
+    assert!(raised.physics.fault.is_none());
+    assert!(raised.canonical.kinematics_summary.is_some());
+    assert!(raised.canonical.thermal_summary.is_some());
+    assert!(raised.canonical.stability_summary.is_some());
+
+    // Confirm volume-safe chunked subprocess `hiram-gpu-exec --cpu-only` IPC matches bit-for-bit!
+    let ipc_cfg = VerifyFdmV2Config {
+        backend: FdmGpuBackend::Subprocess {
+            binary_path: ensure_gpu_exec_bin_for_v2(),
+            mode: FdmGpuExecMode::CpuOnly,
+            cache_dir: None,
+            timeout_secs: 30,
+        },
+        ..raised_cfg.clone()
+    };
+    let ipc_raised = verify_fdm_v2(&gcode, &policy, None, &ipc_cfg).unwrap();
+    assert_eq!(
+        ipc_raised.verification_content_sha256,
+        raised.verification_content_sha256
+    );
+    assert_eq!(
+        ipc_raised.telemetry.gpu_total_volume_0_1_pl,
+        raised.telemetry.gpu_total_volume_0_1_pl
+    );
+    assert!(ipc_raised.telemetry.gpu_field_volume_error_ppm < 1.0);
+
+    // 3. CLI `--physics-max-memory-bytes` & `--physics-max-fuel` AND Policy JSON both pass bit-identically!
+    let cli_out = Command::new(exe)
+        .env("HIRAM_HOME", &root)
+        .args([
+            "verify-v2",
+            "check",
+            "--gcode",
+            gcode_path.to_str().unwrap(),
+            "--physics-max-memory-bytes",
+            &MAX_ALLOWED_PHYSICS_MEMORY_BYTES.to_string(),
+            "--physics-max-fuel",
+            "200000000",
+        ])
+        .output()
+        .expect("verify-v2 check 50k with CLI budgets");
+    assert!(cli_out.status.success());
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["verdict"], "pass");
+    assert_eq!(
+        cli_json["verificationContentSha256"].as_str().unwrap(),
+        raised.verification_content_sha256
+    );
+
+    let v2_pol = VerifyFdmV2Policy {
+        base: policy.clone(),
+        physics_max_memory_bytes: Some(MAX_ALLOWED_PHYSICS_MEMORY_BYTES),
+        physics_max_fuel: Some(200_000_000),
+        ..VerifyFdmV2Policy::default()
+    };
+    let pol_path = root.join("policy_50k.json");
+    std::fs::write(&pol_path, serde_json::to_vec(&v2_pol).unwrap()).unwrap();
+    let pol_out = Command::new(exe)
+        .env("HIRAM_HOME", &root)
+        .args([
+            "verify-v2",
+            "check",
+            "--gcode",
+            gcode_path.to_str().unwrap(),
+            "--policy",
+            pol_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify-v2 check 50k with policy budgets");
+    assert!(pol_out.status.success());
+    let pol_json: Value = serde_json::from_slice(&pol_out.stdout).unwrap();
+    assert_eq!(pol_json["verdict"], "pass");
+    assert_eq!(
+        pol_json["verificationContentSha256"].as_str().unwrap(),
+        raised.verification_content_sha256
+    );
+
+    // 4. Hard ceilings & zero values MUST fail closed; tight non-zero fuel fails closed to Unknown!
+    for bad_pol in [
+        r#"{"physicsMaxMemoryBytes": 0}"#.to_owned(),
+        format!(r#"{{"physicsMaxMemoryBytes": {}}}"#, MAX_ALLOWED_PHYSICS_MEMORY_BYTES + 1),
+        r#"{"physicsMaxMemoryBytes": -1}"#.to_owned(),
+        r#"{"physicsMaxMemoryBytes": null}"#.to_owned(),
+        r#"{"physicsMaxFuel": 0}"#.to_owned(),
+        format!(r#"{{"physicsMaxFuel": {}}}"#, MAX_ALLOWED_PHYSICS_FUEL + 1),
+        r#"{"physicsMaxFuel": -10}"#.to_owned(),
+        r#"{"physicsMaxFuel": null}"#.to_owned(),
+    ] {
+        assert_eq!(
+            VerifyFdmV2Policy::parse(bad_pol.as_bytes()).unwrap_err(),
+            "bad_policy",
+            "invalid budget JSON {bad_pol} must fail closed"
+        );
+    }
+    for (flag, bad_val) in [
+        ("--physics-max-memory-bytes", "0".to_owned()),
+        ("--physics-max-memory-bytes", (MAX_ALLOWED_PHYSICS_MEMORY_BYTES + 1).to_string()),
+        ("--physics-max-fuel", "0".to_owned()),
+        ("--physics-max-fuel", (MAX_ALLOWED_PHYSICS_FUEL + 1).to_string()),
+    ] {
+        let out = Command::new(exe)
+            .env("HIRAM_HOME", &root)
+            .args([
+                "verify-v2",
+                "check",
+                "--gcode",
+                gcode_path.to_str().unwrap(),
+                flag,
+                &bad_val,
+            ])
+            .output()
+            .expect("verify-v2 check bad budget flag");
+        assert!(!out.status.success(), "{flag} {bad_val} must fail closed");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("bad_policy"));
+    }
+
+    let tight_fuel_cfg = VerifyFdmV2Config {
+        physics_max_fuel: Some(1_000),
+        ..VerifyFdmV2Config::default()
+    };
+    let clean_small = make_clean_multi_layer_square(&policy, 2);
+    let tight_res = verify_fdm_v2(&clean_small, &policy, None, &tight_fuel_cfg).unwrap();
+    assert_eq!(tight_res.canonical.verdict, Verdict::Unknown);
+    assert!(
+        tight_res
+            .canonical
+            .witnesses
+            .iter()
+            .any(|w| w.code == "kernel_fault_fuel_exhausted"),
+        "tight non-zero fuel budget must fail closed with kernel_fault_fuel_exhausted: {:?}",
+        tight_res.canonical.witnesses
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn b02_and_b03_short_segments_pass_volume_conservation_and_true_drift_still_fails() {
+    let policy = VerifyPolicy::a1_mini_pla();
+
+    // 1. Exact `b02_klipper_scv_stutter` pattern: 180 x 0.216 mm chords (previously failed
+    //    `volume_conservation_exceeded` at 1.6900 ppm due to per-segment rounding drift).
+    let mut g_b02 = String::from(
+        "G21\nG17\nG90\nM83\nM140 S60\nM104 S210\nM190 S60\nM109 S210\nG0 F6000\n\
+         ;LAYER_CHANGE\n;Z:0.20\n;HEIGHT:0.20\n;TYPE:Outer wall\n\
+         G0 X50.000 Y90.000 Z0.200 F6000\n",
+    );
+    let mut bx = 50.0_f64;
+    for step in 0..180usize {
+        bx += 0.12;
+        let by = if step % 2 == 0 { 90.09 } else { 89.91 };
+        let e = if step == 0 { 0.00524 } else { 0.00756 };
+        let _ = writeln!(g_b02, "G1 X{bx:.3} Y{by:.3} E{e:.5} F9000");
+    }
+    g_b02.push_str("M104 S0\nM140 S0\nM84\n");
+
+    let r_b02 = verify_fdm_v2(&g_b02, &policy, None, &VerifyFdmV2Config::default()).unwrap();
+    assert_eq!(
+        r_b02.canonical.checks[&FdmV2CheckId::VolumeConservation],
+        Verdict::Pass,
+        "b02 must not false-fail volume_conservation_exceeded: {:?}",
+        r_b02.canonical.witnesses
+    );
+    assert_eq!(r_b02.canonical.verdict, Verdict::Pass);
+    assert!(r_b02.telemetry.extrusion_volume_error_ppm < 1.0);
+    assert!(r_b02.telemetry.gpu_field_volume_error_ppm < 1.0);
+    assert!(
+        r_b02
+            .canonical
+            .warnings
+            .iter()
+            .any(|w| w.code == "kinematic_stutter"),
+        "b02 must still surface kinematic_stutter warning: {:?}",
+        r_b02.canonical.warnings
+    );
+
+    // 2. Exact `b03_thermal_slump_spire` pattern: 10-layer 3 mm spire (240 x 0.39 mm chords,
+    //    previously failed `volume_conservation_exceeded` at 1.3355 ppm).
+    let mut g_b03 = String::from(
+        "G21\nG17\nG90\nM83\nM140 S60\nM104 S215\nM190 S60\nM109 S215\nM106 S0\nG0 F6000\n",
+    );
+    let r = 1.5_f64;
+    let n_pts = 24usize;
+    for l in 1..=10usize {
+        let z = (l as f64) * 0.20;
+        let _ = writeln!(g_b03, ";LAYER_CHANGE\n;Z:{z:.2}\n;HEIGHT:0.20\n;TYPE:Outer wall");
+        let _ = writeln!(g_b03, "G0 X{:.3} Y90.000 Z{z:.3} F6000", 90.0 + r);
+        for k in 1..=n_pts {
+            let theta = 2.0 * PI * ((k % n_pts) as f64) / (n_pts as f64);
+            let nx = 90.0 + r * theta.cos();
+            let ny = 90.0 + r * theta.sin();
+            let _ = writeln!(g_b03, "G1 X{nx:.3} Y{ny:.3} E0.01368 F7200");
+        }
+    }
+    g_b03.push_str("M104 S0\nM140 S0\nM84\n");
+
+    let r_b03 = verify_fdm_v2(&g_b03, &policy, None, &VerifyFdmV2Config::default()).unwrap();
+    assert_eq!(
+        r_b03.canonical.checks[&FdmV2CheckId::VolumeConservation],
+        Verdict::Pass,
+        "b03 must not false-fail volume_conservation_exceeded: {:?}",
+        r_b03.canonical.witnesses
+    );
+    assert_eq!(r_b03.canonical.verdict, Verdict::Pass);
+    assert!(r_b03.telemetry.extrusion_volume_error_ppm < 1.0);
+    assert!(r_b03.telemetry.gpu_field_volume_error_ppm < 1.0);
+    assert!(
+        r_b03
+            .canonical
+            .warnings
+            .iter()
+            .any(|w| w.code == "thermal_slump_risk"),
+        "b03 must still surface thermal_slump_risk warning: {:?}",
+        r_b03.canonical.warnings
+    );
+
+    // Confirm subprocess `hiram-gpu-exec --cpu-only` IPC parity on both b02 and b03!
+    let ipc_cfg = VerifyFdmV2Config {
+        backend: FdmGpuBackend::Subprocess {
+            binary_path: ensure_gpu_exec_bin_for_v2(),
+            mode: FdmGpuExecMode::CpuOnly,
+            cache_dir: None,
+            timeout_secs: 15,
+        },
+        ..VerifyFdmV2Config::default()
+    };
+    let r_b02_ipc = verify_fdm_v2(&g_b02, &policy, None, &ipc_cfg).unwrap();
+    assert_eq!(r_b02_ipc.verification_content_sha256, r_b02.verification_content_sha256);
+    let r_b03_ipc = verify_fdm_v2(&g_b03, &policy, None, &ipc_cfg).unwrap();
+    assert_eq!(r_b03_ipc.verification_content_sha256, r_b03.verification_content_sha256);
+
+    // 3. True volume-conservation drift MUST still fail `volume_conservation_exceeded` cleanly!
+    //    Use a coarse raster pitch (3.0 mm) with a short bead positioned strictly in the dead
+    //    zone between cell centers so `weight_sum == 0.0` (unrasterized / lost deposition):
+    //    commanded extrusion > deposited raster volume -> trips `volume_conservation_exceeded`!
+    let epm = e_per_mm_nominal(&policy);
+    let g_drift = format!(
+        "{}G0 X70.000 Y70.000 Z0.200 F6000\n\
+         G1 X70.200 Y70.000 E{:.6} F2400\n\
+         M104 S0\nM140 S0\nM84\n",
+        preamble(),
+        0.20 * epm
+    );
+    let coarse_cfg = VerifyFdmV2Config {
+        grid_pitch_xy_mm: 3.0,
+        ..VerifyFdmV2Config::default()
+    };
+    let r_drift = verify_fdm_v2(&g_drift, &policy, None, &coarse_cfg).unwrap();
+    assert_eq!(
+        r_drift.canonical.checks[&FdmV2CheckId::VolumeConservation],
+        Verdict::Fail,
+        "unrasterized volume loss must fail VolumeConservation: telemetry={:?}",
+        r_drift.telemetry
+    );
+    assert_eq!(r_drift.canonical.verdict, Verdict::Fail);
+    assert!(
+        r_drift
+            .canonical
+            .witnesses
+            .iter()
+            .any(|w| w.code == "volume_conservation_exceeded"),
+        "expected volume_conservation_exceeded witness: {:?}",
+        r_drift.canonical.witnesses
+    );
+    assert!(r_drift.telemetry.extrusion_volume_error_ppm > 1.0);
+    assert!(r_drift.telemetry.gpu_field_volume_error_ppm > 1.0);
 }

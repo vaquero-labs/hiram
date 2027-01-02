@@ -1011,6 +1011,37 @@ pub struct VerifyFdmFindingsV2 {
     pub authorizes_production: bool,
 }
 
+/// Typed `verify-fdm.v2` policy document extending `VerifyPolicy` with optional physics
+/// machine profile, printhead envelope, ambient temperature (`tAmbientC`), and bounded
+/// `#![no_std]` kernel resource ceilings (`physicsMaxMemoryBytes`, `physicsMaxFuel`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyFdmV2Policy {
+    #[serde(flatten)]
+    pub base: VerifyPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_flow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treat_thermal_warnings_as_fail: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printhead: Option<PrintheadEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_ambient_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_max_memory_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_max_fuel: Option<u64>,
+}
+
+impl VerifyFdmV2Policy {
+    /// Parse and strictly validate a `verify-fdm.v2` policy JSON payload fail-closed.
+    pub fn parse(data: &[u8]) -> Result<(VerifyPolicy, VerifyFdmV2Config)> {
+        parse_v2_policy_and_config(data)
+    }
+}
+
 fn parse_v2_policy_and_config(data: &[u8]) -> Result<(VerifyPolicy, VerifyFdmV2Config)> {
     if data.is_empty() || data.len() > MAX_HEADER || !object(data, true) {
         return Err("bad_policy");
@@ -1052,6 +1083,23 @@ fn parse_v2_policy_and_config(data: &[u8]) -> Result<(VerifyPolicy, VerifyFdmV2C
             serde_json::from_value(ph_val).map_err(|_| "bad_policy")?;
         ph.validate().map_err(|_| "bad_policy")?;
         cfg.printhead = ph;
+    }
+    if let Some(amb_val) = map.remove("tAmbientC") {
+        let t_amb = amb_val.as_f64().ok_or("bad_policy")?;
+        cfg.t_ambient_c = Some(verify_gpu::validate_ambient_temp_c(t_amb)?);
+    }
+    if let Some(mem_val) = map.remove("physicsMaxMemoryBytes") {
+        let raw_u64 = mem_val.as_u64().ok_or("bad_policy")?;
+        let raw_usize = usize::try_from(raw_u64).map_err(|_| "bad_policy")?;
+        let validated = verify_gpu::validate_physics_max_memory_bytes(raw_usize)?;
+        cfg.physics_max_memory_bytes = Some(validated);
+        cfg.kernel_memory_limit_bytes = validated;
+    }
+    if let Some(fuel_val) = map.remove("physicsMaxFuel") {
+        let raw_u64 = fuel_val.as_u64().ok_or("bad_policy")?;
+        let validated = verify_gpu::validate_physics_max_fuel(raw_u64)?;
+        cfg.physics_max_fuel = Some(validated);
+        cfg.kernel_fuel_limit = validated;
     }
     let clean_bytes = serde_json::to_vec(&val).map_err(|_| "bad_policy")?;
     let policy = VerifyPolicy::parse(&clean_bytes)?;
@@ -1619,6 +1667,9 @@ fn run_one_shot_v2_check(args: &[String]) -> Result<Value> {
     let mut policy_path: Option<&str> = None;
     let mut cad_path: Option<&str> = None;
     let mut ref_path: Option<&str> = None;
+    let mut cli_ambient_temp_c: Option<f64> = None;
+    let mut cli_physics_max_memory_bytes: Option<usize> = None;
+    let mut cli_physics_max_fuel: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1631,6 +1682,19 @@ fn run_one_shot_v2_check(args: &[String]) -> Result<Value> {
             "--policy" => policy_path = Some(val),
             "--cad-spec" => cad_path = Some(val),
             "--reference" => ref_path = Some(val),
+            "--ambient-temp-c" => {
+                let parsed: f64 = val.parse().map_err(|_| "bad_policy")?;
+                cli_ambient_temp_c = Some(verify_gpu::validate_ambient_temp_c(parsed)?);
+            }
+            "--physics-max-memory-bytes" => {
+                let parsed: usize = val.parse().map_err(|_| "bad_policy")?;
+                cli_physics_max_memory_bytes =
+                    Some(verify_gpu::validate_physics_max_memory_bytes(parsed)?);
+            }
+            "--physics-max-fuel" => {
+                let parsed: u64 = val.parse().map_err(|_| "bad_policy")?;
+                cli_physics_max_fuel = Some(verify_gpu::validate_physics_max_fuel(parsed)?);
+            }
             _ => return Err("bad_arguments"),
         }
         i += 2;
@@ -1644,7 +1708,7 @@ fn run_one_shot_v2_check(args: &[String]) -> Result<Value> {
     };
 
     let input_bytes = read_bounded_file(input_path, VERIFY_FDM_MAX_INPUT, "bad_request")?;
-    let (policy_bytes, policy, cfg) = if let Some(pp) = policy_path {
+    let (policy_bytes, policy, mut cfg) = if let Some(pp) = policy_path {
         let pb = read_bounded_file(pp, MAX_HEADER, "bad_policy")?;
         let (pol, cfg) = parse_v2_policy_and_config(&pb)?;
         (pb, pol, cfg)
@@ -1653,6 +1717,17 @@ fn run_one_shot_v2_check(args: &[String]) -> Result<Value> {
         let pb = serde_json::to_vec(&pol).map_err(|_| "bad_policy")?;
         (pb, pol, VerifyFdmV2Config::default())
     };
+    if let Some(t_amb) = cli_ambient_temp_c {
+        cfg.t_ambient_c = Some(t_amb);
+    }
+    if let Some(mem) = cli_physics_max_memory_bytes {
+        cfg.physics_max_memory_bytes = Some(mem);
+        cfg.kernel_memory_limit_bytes = mem;
+    }
+    if let Some(fuel) = cli_physics_max_fuel {
+        cfg.physics_max_fuel = Some(fuel);
+        cfg.kernel_fuel_limit = fuel;
+    }
     let cad_spec = if let Some(cp) = cad_path {
         let cb = read_bounded_file(cp, VERIFY_FDM_MAX_INPUT, "bad_request")?;
         Some(parse_cad_spec(&cb)?)
@@ -2342,5 +2417,44 @@ G1 X80.000 Y80.000 E0.69847\n";
             "decoded .bgcode must produce bit-identical verify-fdm.canonical.v2 bytes"
         );
         assert_eq!(db.accounting().unwrap(), db.recount().unwrap());
+    }
+
+    #[test]
+    fn v2_policy_parses_and_validates_ambient_temp_and_physics_budgets_fail_closed() {
+        let pol = VerifyFdmV2Policy {
+            base: VerifyPolicy::bambu_p1s_pla(),
+            machine_profile: Some("bambu_p1s".to_owned()),
+            t_ambient_c: Some(25.0),
+            physics_max_memory_bytes: Some(verify_gpu::MAX_ALLOWED_PHYSICS_MEMORY_BYTES),
+            physics_max_fuel: Some(verify_gpu::MAX_ALLOWED_PHYSICS_FUEL),
+            ..VerifyFdmV2Policy::default()
+        };
+        let bytes = serde_json::to_vec(&pol).unwrap();
+        let (_, cfg) = VerifyFdmV2Policy::parse(&bytes).unwrap();
+        assert_eq!(cfg.t_ambient_c, Some(25.0));
+        assert_eq!(
+            cfg.physics_max_memory_bytes,
+            Some(verify_gpu::MAX_ALLOWED_PHYSICS_MEMORY_BYTES)
+        );
+        assert_eq!(
+            cfg.physics_max_fuel,
+            Some(verify_gpu::MAX_ALLOWED_PHYSICS_FUEL)
+        );
+
+        for invalid in [
+            r#"{"tAmbientC": -50.1}"#,
+            r#"{"tAmbientC": 200.1}"#,
+            r#"{"tAmbientC": null}"#,
+            r#"{"physicsMaxMemoryBytes": 0}"#,
+            r#"{"physicsMaxMemoryBytes": 134217729}"#,
+            r#"{"physicsMaxFuel": 0}"#,
+            r#"{"physicsMaxFuel": 2000000001}"#,
+        ] {
+            assert_eq!(
+                VerifyFdmV2Policy::parse(invalid.as_bytes()).unwrap_err(),
+                "bad_policy",
+                "expected bad_policy for {invalid}"
+            );
+        }
     }
 }

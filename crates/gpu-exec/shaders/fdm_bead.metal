@@ -45,9 +45,7 @@ inline float sample_sdf_mm(
     return sdf_grid[idx];
 }
 
-// Stadium-capsule cross-section area fraction at normalized radial offset r in [0, 1]
-// for bead width w and height h: flat central core of width (w - h) plus semicircular
-// endcaps of radius h/2. Returns effective local thickness in mm at radial distance d_xy.
+// Stadium-capsule cross-section local height in mm at radial distance d_xy.
 inline float stadium_local_height_mm(float d_xy, float width_mm, float height_mm) {
     float half_w = 0.5f * width_mm;
     if (d_xy >= half_w) {
@@ -63,6 +61,163 @@ inline float stadium_local_height_mm(float d_xy, float width_mm, float height_mm
     return 2.0f * sqrt(under);
 }
 
+inline float bead_dist_xy(float xc, float yc, GpuFdmBead b, float vx, float vy, float vv) {
+    if (vv > 1e-12f) {
+        float u = clamp(((xc - b.ax) * vx + (yc - b.ay) * vy) / vv, 0.0f, 1.0f);
+        float dx = xc - (b.ax + u * vx);
+        float dy = yc - (b.ay + u * vy);
+        return sqrt(dx * dx + dy * dy);
+    }
+    float dx = xc - b.ax;
+    float dy = yc - b.ay;
+    return sqrt(dx * dx + dy * dy);
+}
+
+inline uint encode_target_ticks_0_1_pl(float extrusion_mm3) {
+    if (!isfinite(extrusion_mm3) || extrusion_mm3 <= 0.0f) {
+        return 0u;
+    }
+    float scaled = rint(extrusion_mm3 * 10000000.0f);
+    if (!isfinite(scaled) || scaled <= 0.0f) {
+        return 0u;
+    }
+    if (scaled >= 4294967040.0f) {
+        return 4294967040u;
+    }
+    return uint(scaled);
+}
+
+// Tight row-band sum of `stadium_local_height_mm` over all covered grid cells of `b`,
+// matching `cpu_ref.rs` 1:1 so each bead's commanded `extrusion_mm3` is conserved without
+// semicircular endcap double-counting on short dense segments.
+inline float compute_bead_weight_sum(constant GpuFdmParams& params, GpuFdmBead b) {
+    float half_w = 0.5f * b.width_mm;
+    if (half_w <= 0.0f || b.height_mm <= 0.0f || params.pitch_xy_mm <= 0.0f || params.nx == 0u || params.ny == 0u) {
+        return 0.0f;
+    }
+    float min_x = min(b.ax, b.bx) - half_w;
+    float max_x = max(b.ax, b.bx) + half_w;
+    float min_y = min(b.ay, b.by) - half_w;
+    float max_y = max(b.ay, b.by) + half_w;
+    float grid_max_x = params.origin_x + float(params.nx) * params.pitch_xy_mm;
+    float grid_max_y = params.origin_y + float(params.ny) * params.pitch_xy_mm;
+    if (max_x < params.origin_x || min_x > grid_max_x || max_y < params.origin_y || min_y > grid_max_y) {
+        return 0.0f;
+    }
+
+    int nx_i = int(params.nx);
+    int ny_i = int(params.ny);
+    int min_gy = clamp(int(floor((min_y - params.origin_y) / params.pitch_xy_mm)), 0, ny_i - 1);
+    int max_gy = clamp(int(ceil((max_y - params.origin_y) / params.pitch_xy_mm)), 0, ny_i - 1);
+    int bb_min_gx = clamp(int(floor((min_x - params.origin_x) / params.pitch_xy_mm)), 0, nx_i - 1);
+    int bb_max_gx = clamp(int(ceil((max_x - params.origin_x) / params.pitch_xy_mm)), 0, nx_i - 1);
+
+    float vx = b.bx - b.ax;
+    float vy = b.by - b.ay;
+    float vv = vx * vx + vy * vy;
+    float abs_vy = fabs(vy);
+
+    float wsum = 0.0f;
+    for (int gy = min_gy; gy <= max_gy; ++gy) {
+        float yc = params.origin_y + (float(gy) + 0.5f) * params.pitch_xy_mm;
+        if (yc < min_y || yc > max_y) {
+            continue;
+        }
+        int row_min_gx = bb_min_gx;
+        int row_max_gx = bb_max_gx;
+        if (abs_vy > 1e-6f) {
+            float u0 = clamp(((yc - half_w) - b.ay) / vy, 0.0f, 1.0f);
+            float u1 = clamp(((yc + half_w) - b.ay) / vy, 0.0f, 1.0f);
+            float x_a = b.ax + u0 * vx;
+            float x_b = b.ax + u1 * vx;
+            float rx_lo = min(x_a, x_b) - half_w;
+            float rx_hi = max(x_a, x_b) + half_w;
+            row_min_gx = max(bb_min_gx, clamp(int(floor((rx_lo - params.origin_x) / params.pitch_xy_mm)) - 1, 0, nx_i - 1));
+            row_max_gx = min(bb_max_gx, clamp(int(ceil((rx_hi - params.origin_x) / params.pitch_xy_mm)) + 1, 0, nx_i - 1));
+        }
+        for (int gx = row_min_gx; gx <= row_max_gx; ++gx) {
+            float xc = params.origin_x + (float(gx) + 0.5f) * params.pitch_xy_mm;
+            if (xc < min_x || xc > max_x) {
+                continue;
+            }
+            float d_xy = bead_dist_xy(xc, yc, b, vx, vy, vv);
+            float lh = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
+            if (lh > 0.0f) {
+                wsum += lh;
+            }
+        }
+    }
+    return wsum;
+}
+
+// Compute `(allocated_ticks, covered_cells)` across all covered cells of `b` (run only by the
+// single unique midpoint anchor thread per bead so exact remainder closes to 0 ticks while
+// strictly refusing to deposit volume for off-grid / zero-coverage beads).
+inline uint2 compute_bead_allocated_and_covered(
+    constant GpuFdmParams& params,
+    GpuFdmBead b,
+    uint target_ticks,
+    float denom
+) {
+    float half_w = 0.5f * b.width_mm;
+    float min_x = min(b.ax, b.bx) - half_w;
+    float max_x = max(b.ax, b.bx) + half_w;
+    float min_y = min(b.ay, b.by) - half_w;
+    float max_y = max(b.ay, b.by) + half_w;
+    float grid_max_x = params.origin_x + float(params.nx) * params.pitch_xy_mm;
+    float grid_max_y = params.origin_y + float(params.ny) * params.pitch_xy_mm;
+    if (max_x < params.origin_x || min_x > grid_max_x || max_y < params.origin_y || min_y > grid_max_y) {
+        return uint2(0u, 0u);
+    }
+
+    int nx_i = int(params.nx);
+    int ny_i = int(params.ny);
+    int min_gy = clamp(int(floor((min_y - params.origin_y) / params.pitch_xy_mm)), 0, ny_i - 1);
+    int max_gy = clamp(int(ceil((max_y - params.origin_y) / params.pitch_xy_mm)), 0, ny_i - 1);
+    int bb_min_gx = clamp(int(floor((min_x - params.origin_x) / params.pitch_xy_mm)), 0, nx_i - 1);
+    int bb_max_gx = clamp(int(ceil((max_x - params.origin_x) / params.pitch_xy_mm)), 0, nx_i - 1);
+
+    float vx = b.bx - b.ax;
+    float vy = b.by - b.ay;
+    float vv = vx * vx + vy * vy;
+    float abs_vy = fabs(vy);
+    float target_f = float(target_ticks);
+
+    uint allocated = 0u;
+    uint covered = 0u;
+    for (int gy = min_gy; gy <= max_gy; ++gy) {
+        float yc = params.origin_y + (float(gy) + 0.5f) * params.pitch_xy_mm;
+        if (yc < min_y || yc > max_y) {
+            continue;
+        }
+        int row_min_gx = bb_min_gx;
+        int row_max_gx = bb_max_gx;
+        if (abs_vy > 1e-6f) {
+            float u0 = clamp(((yc - half_w) - b.ay) / vy, 0.0f, 1.0f);
+            float u1 = clamp(((yc + half_w) - b.ay) / vy, 0.0f, 1.0f);
+            float x_a = b.ax + u0 * vx;
+            float x_b = b.ax + u1 * vx;
+            float rx_lo = min(x_a, x_b) - half_w;
+            float rx_hi = max(x_a, x_b) + half_w;
+            row_min_gx = max(bb_min_gx, clamp(int(floor((rx_lo - params.origin_x) / params.pitch_xy_mm)) - 1, 0, nx_i - 1));
+            row_max_gx = min(bb_max_gx, clamp(int(ceil((rx_hi - params.origin_x) / params.pitch_xy_mm)) + 1, 0, nx_i - 1));
+        }
+        for (int gx = row_min_gx; gx <= row_max_gx; ++gx) {
+            float xc = params.origin_x + (float(gx) + 0.5f) * params.pitch_xy_mm;
+            if (xc < min_x || xc > max_x) {
+                continue;
+            }
+            float d_xy = bead_dist_xy(xc, yc, b, vx, vy, vv);
+            float lh = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
+            if (lh > 0.0f) {
+                allocated += uint(floor(target_f * (lh / denom)));
+                covered += 1u;
+            }
+        }
+    }
+    return uint2(allocated, covered);
+}
+
 kernel void fdm_bead_deposit(
     constant GpuFdmParams&      params     [[buffer(0)]],
     device const GpuFdmBead*    beads      [[buffer(1)]],
@@ -74,7 +229,7 @@ kernel void fdm_bead_deposit(
     uint                        gid        [[thread_position_in_grid]]
 ) {
     uint total = params.nx * params.ny;
-    if (gid >= total) {
+    if (gid >= total || params.pitch_xy_mm <= 0.0f) {
         return;
     }
     uint gy = gid / params.nx;
@@ -82,49 +237,78 @@ kernel void fdm_bead_deposit(
 
     float xc = params.origin_x + (float(gx) + 0.5f) * params.pitch_xy_mm;
     float yc = params.origin_y + (float(gy) + 0.5f) * params.pitch_xy_mm;
-    float cell_area_mm2 = params.pitch_xy_mm * params.pitch_xy_mm;
 
     uint tile_nx = atomic_load_explicit(&counters[3], memory_order_relaxed);
     uint tile_idx = (gy / 64u) * tile_nx + (gx / 64u);
+    int nx_i = int(params.nx);
+    int ny_i = int(params.ny);
 
     uint end_bead = batch_info.x + batch_info.y;
     for (uint i = batch_info.x; i < end_bead; ++i) {
         GpuFdmBead b = beads[i];
         float half_w = 0.5f * b.width_mm;
+        if (half_w <= 0.0f || b.height_mm <= 0.0f) {
+            continue;
+        }
         float min_x = min(b.ax, b.bx) - half_w;
         float max_x = max(b.ax, b.bx) + half_w;
         float min_y = min(b.ay, b.by) - half_w;
         float max_y = max(b.ay, b.by) + half_w;
-        if (xc < min_x || xc > max_x || yc < min_y || yc > max_y) {
+
+        float mid_x = 0.5f * (b.ax + b.bx);
+        float mid_y = 0.5f * (b.ay + b.by);
+        uint anchor_gx = uint(clamp(int(floor((mid_x - params.origin_x) / params.pitch_xy_mm)), 0, nx_i - 1));
+        uint anchor_gy = uint(clamp(int(floor((mid_y - params.origin_y) / params.pitch_xy_mm)), 0, ny_i - 1));
+        bool is_anchor = (gx == anchor_gx && gy == anchor_gy);
+
+        bool in_aabb = (xc >= min_x && xc <= max_x && yc >= min_y && yc <= max_y);
+        if (!in_aabb && !is_anchor) {
             continue;
         }
 
-        float vx = b.bx - b.ax;
-        float vy = b.by - b.ay;
-        float vv = vx * vx + vy * vy;
-        float d_xy = 0.0f;
-        if (vv > 1e-12f) {
-            float u = clamp(((xc - b.ax) * vx + (yc - b.ay) * vy) / vv, 0.0f, 1.0f);
-            float dx = xc - (b.ax + u * vx);
-            float dy = yc - (b.ay + u * vy);
-            d_xy = sqrt(dx * dx + dy * dy);
-        } else {
-            float dx = xc - b.ax;
-            float dy = yc - b.ay;
-            d_xy = sqrt(dx * dx + dy * dy);
+        float local_h = 0.0f;
+        if (in_aabb) {
+            float vx = b.bx - b.ax;
+            float vy = b.by - b.ay;
+            float vv = vx * vx + vy * vy;
+            float d_xy = bead_dist_xy(xc, yc, b, vx, vy, vv);
+            local_h = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
+        }
+        if (local_h <= 0.0f && !is_anchor) {
+            continue;
         }
 
-        float local_h = stadium_local_height_mm(d_xy, b.width_mm, b.height_mm);
+        // Conserve commanded `b.extrusion_mm3` across covered stadium-capsule voxels in exact
+        // `0.1 pL` integer units without semicircular endcap over-counting or per-voxel rounding drift.
+        uint target_ticks = encode_target_ticks_0_1_pl(b.extrusion_mm3);
+        if (target_ticks > 0u) {
+            float weight_sum = (isfinite(b.pad0) && b.pad0 > 0.0f)
+                ? b.pad0
+                : compute_bead_weight_sum(params, b);
+            if (weight_sum > 0.0f) {
+                float denom = weight_sum * 1.001f;
+                uint base_ticks = (local_h > 0.0f)
+                    ? uint(floor(float(target_ticks) * (local_h / denom)))
+                    : 0u;
+                uint rem_ticks = 0u;
+                if (is_anchor) {
+                    uint2 alloc_cov = compute_bead_allocated_and_covered(params, b, target_ticks, denom);
+                    if (alloc_cov.y > 0u) {
+                        rem_ticks = (target_ticks > alloc_cov.x) ? (target_ticks - alloc_cov.x) : 0u;
+                    }
+                }
+                uint vol_0_1_pl = base_ticks + rem_ticks;
+                if (vol_0_1_pl > 0u) {
+                    atomic_fetch_add_explicit(&tile_vol[tile_idx], vol_0_1_pl, memory_order_relaxed);
+                    if (local_h > 0.0f) {
+                        atomic_fetch_add_explicit(&counters[2], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
         if (local_h <= 0.0f) {
             continue;
-        }
-
-        // Convert deposited cell volume (mm^3) into 0.1 pL (1e-7 mm^3) integer units.
-        float vol_mm3 = cell_area_mm2 * local_h;
-        uint vol_0_1_pl = uint(rint(vol_mm3 * 10000000.0f));
-        if (vol_0_1_pl > 0u) {
-            atomic_fetch_add_explicit(&tile_vol[tile_idx], vol_0_1_pl, memory_order_relaxed);
-            atomic_fetch_add_explicit(&counters[2], 1u, memory_order_relaxed);
         }
 
         // CAD SDF intrusion check: negative SDF means inside forbidden bore/keepout solid.

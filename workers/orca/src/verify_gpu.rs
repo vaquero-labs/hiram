@@ -51,6 +51,49 @@ pub const VERIFY_FDM_V2_SCHEMA: u32 = 2;
 pub const VERIFY_FDM_CANONICAL_V2_KIND: &str = "verify-fdm.canonical.v2";
 pub const VERIFY_FDM_TELEMETRY_V2_KIND: &str = "verify-fdm.telemetry.v2";
 
+/// Minimum physically valid ambient chamber/room temperature (°C) accepted fail-closed.
+pub const MIN_AMBIENT_TEMP_C: f64 = hiram_verify_kernel::fdm_physics::MIN_AMBIENT_TEMP_C;
+/// Maximum physically valid ambient chamber/room temperature (°C) accepted fail-closed.
+pub const MAX_AMBIENT_TEMP_C: f64 = hiram_verify_kernel::fdm_physics::MAX_AMBIENT_TEMP_C;
+/// Conservative default `#![no_std]` physics memory budget (64 MiB).
+pub const DEFAULT_PHYSICS_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Conservative default `#![no_std]` physics instruction fuel budget.
+pub const DEFAULT_PHYSICS_MAX_FUEL: u64 = 50_000_000;
+/// Hard safety ceiling on configurable `#![no_std]` physics memory budget (128 MiB).
+pub const MAX_ALLOWED_PHYSICS_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Hard safety ceiling on configurable `#![no_std]` physics instruction fuel budget.
+pub const MAX_ALLOWED_PHYSICS_FUEL: u64 = 2_000_000_000;
+
+/// Maximum conservative `0.1 pL` ticks allowed per 64x64 tile in a single `OP_FDM_BEAD`
+/// subprocess dispatch (`250 mm^3`, safely below `u32::MAX` = `429.4967 mm^3` so `atomic_uint`
+/// per-tile accumulators in `fdm_bead.metal` can NEVER wrap around).
+const MAX_SAFE_TILE_TICKS_PER_DISPATCH: u64 = 2_500_000_000;
+
+/// Validate ambient chamber/room temperature strictly within `[-50.0, 200.0] °C` (finite).
+pub fn validate_ambient_temp_c(t_ambient_c: f64) -> Result<f64> {
+    if !t_ambient_c.is_finite() || !(MIN_AMBIENT_TEMP_C..=MAX_AMBIENT_TEMP_C).contains(&t_ambient_c)
+    {
+        return Err("bad_policy");
+    }
+    Ok(norm_zero(t_ambient_c))
+}
+
+/// Validate configurable `#![no_std]` physics memory budget (`1..=MAX_ALLOWED_PHYSICS_MEMORY_BYTES`).
+pub fn validate_physics_max_memory_bytes(bytes: usize) -> Result<usize> {
+    if bytes == 0 || bytes > MAX_ALLOWED_PHYSICS_MEMORY_BYTES {
+        return Err("bad_policy");
+    }
+    Ok(bytes)
+}
+
+/// Validate configurable `#![no_std]` physics fuel budget (`1..=MAX_ALLOWED_PHYSICS_FUEL`).
+pub fn validate_physics_max_fuel(fuel: u64) -> Result<u64> {
+    if fuel == 0 || fuel > MAX_ALLOWED_PHYSICS_FUEL {
+        return Err("bad_policy");
+    }
+    Ok(fuel)
+}
+
 // Wire protocol constants mirrored from `crates/gpu-exec/src/ipc.rs` (zero extra Cargo deps).
 const IPC_MAGIC: [u8; 4] = *b"HGPU";
 const IPC_VERSION: u8 = 1;
@@ -449,6 +492,9 @@ pub struct VerifyFdmV2Config {
     pub nozzle_cpu_max_intervals: usize,
     pub machine_profile: Option<MachineProfile>,
     pub physics_options: FdmPhysicsOptions,
+    pub t_ambient_c: Option<f64>,
+    pub physics_max_memory_bytes: Option<usize>,
+    pub physics_max_fuel: Option<u64>,
     pub kernel_fuel_limit: u64,
     pub kernel_memory_limit_bytes: usize,
 }
@@ -468,8 +514,11 @@ impl Default for VerifyFdmV2Config {
             nozzle_cpu_max_intervals: DEFAULT_NOZZLE_CPU_MAX_INTERVALS,
             machine_profile: None,
             physics_options: FdmPhysicsOptions::default(),
-            kernel_fuel_limit: 50_000_000,
-            kernel_memory_limit_bytes: 64 * 1024 * 1024,
+            t_ambient_c: None,
+            physics_max_memory_bytes: None,
+            physics_max_fuel: None,
+            kernel_fuel_limit: DEFAULT_PHYSICS_MAX_FUEL,
+            kernel_memory_limit_bytes: DEFAULT_PHYSICS_MAX_MEMORY_BYTES,
         }
     }
 }
@@ -1346,97 +1395,211 @@ struct RawGpuFdmReply {
     deposited_voxels: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreparedBeadVolume {
+    extrusion_mm3: f32,
+    weight_sum: f32,
+    target_ticks: u64,
+}
+
+#[inline]
+fn bead_dist_xy_f32(xc: f32, yc: f32, ax: f32, ay: f32, vx: f32, vy: f32, vv: f32) -> f32 {
+    if vv > 1e-12f32 {
+        let u = (((xc - ax) * vx + (yc - ay) * vy) / vv).clamp(0.0, 1.0);
+        let dx = xc - (ax + u * vx);
+        let dy = yc - (ay + u * vy);
+        (dx * dx + dy * dy).sqrt()
+    } else {
+        let dx = xc - ax;
+        let dy = yc - ay;
+        (dx * dx + dy * dy).sqrt()
+    }
+}
+
+#[inline]
+fn encode_target_ticks_0_1_pl_f32(extrusion_mm3: f32) -> u32 {
+    if !extrusion_mm3.is_finite() || extrusion_mm3 <= 0.0f32 {
+        return 0;
+    }
+    let scaled = (extrusion_mm3 * 10_000_000.0f32).round_ties_even();
+    if !scaled.is_finite() || scaled <= 0.0f32 {
+        return 0;
+    }
+    if scaled >= 4_294_967_040.0f32 {
+        return 4_294_967_040;
+    }
+    scaled as u32
+}
+
 fn run_in_process_cpu_fdm_bead(
     grid: &GridSpec,
     segments: &[DepositionSegment],
+    prepared: &[PreparedBeadVolume],
     sdf_grid: &[f32],
     intrusion_tol_mm: f32,
     vram_budget_bytes: u64,
 ) -> RawGpuFdmReply {
     let tile_nx = grid.nx.div_ceil(64).max(1);
     let tile_ny = grid.ny.div_ceil(64).max(1);
-    let mut tile_vol = vec![0u32; (tile_nx as usize) * (tile_ny as usize)];
+    let mut tile_vol = vec![0u64; (tile_nx as usize) * (tile_ny as usize)];
     let mut intrusion_voxels = 0u32;
     let mut max_intrusion_10nm = 0u32;
     let mut deposited_voxels = 0u32;
     let mut worst_intrusion_packed = 0u64;
-    let cell_area = grid.pitch_xy_mm * grid.pitch_xy_mm;
 
-    for s in segments {
-        let ax = s.x0 as f32;
-        let ay = s.y0 as f32;
-        let bx = s.x1 as f32;
-        let by = s.y1 as f32;
-        let w = s.width_mm as f32;
-        let h = s.height_mm as f32;
-        let half_w = 0.5 * w;
+    let nx_i = grid.nx as i32;
+    let ny_i = grid.ny as i32;
+    let grid_max_x = grid.origin_x + (grid.nx as f32) * grid.pitch_xy_mm;
+    let grid_max_y = grid.origin_y + (grid.ny as f32) * grid.pitch_xy_mm;
+    let mut covered_cells: Vec<(u32, u32, f32)> = Vec::new();
 
-        let min_gx = (((ax.min(bx) - half_w - grid.origin_x) / grid.pitch_xy_mm).floor() as i64)
-            .clamp(0, grid.nx.saturating_sub(1) as i64) as u32;
-        let max_gx = (((ax.max(bx) + half_w - grid.origin_x) / grid.pitch_xy_mm).ceil() as i64)
-            .clamp(0, grid.nx.saturating_sub(1) as i64) as u32;
-        let min_gy = (((ay.min(by) - half_w - grid.origin_y) / grid.pitch_xy_mm).floor() as i64)
-            .clamp(0, grid.ny.saturating_sub(1) as i64) as u32;
-        let max_gy = (((ay.max(by) + half_w - grid.origin_y) / grid.pitch_xy_mm).ceil() as i64)
-            .clamp(0, grid.ny.saturating_sub(1) as i64) as u32;
-
-        let vx = bx - ax;
-        let vy = by - ay;
-        let vv = vx * vx + vy * vy;
-
-        for gy in min_gy..=max_gy {
-            let yc = grid.origin_y + (gy as f32 + 0.5) * grid.pitch_xy_mm;
-            if yc < ay.min(by) - half_w || yc > ay.max(by) + half_w {
+    if grid.nx > 0 && grid.ny > 0 && grid.pitch_xy_mm.is_finite() && grid.pitch_xy_mm > 0.0 {
+        for (idx_s, s) in segments.iter().enumerate() {
+            let ax = s.x0 as f32;
+            let ay = s.y0 as f32;
+            let bx = s.x1 as f32;
+            let by = s.y1 as f32;
+            let w = s.width_mm as f32;
+            let h = s.height_mm as f32;
+            let half_w = 0.5 * w;
+            if half_w <= 0.0 || h <= 0.0 {
                 continue;
             }
-            for gx in min_gx..=max_gx {
-                let xc = grid.origin_x + (gx as f32 + 0.5) * grid.pitch_xy_mm;
-                if xc < ax.min(bx) - half_w || xc > ax.max(bx) + half_w {
-                    continue;
-                }
-                let d_xy = if vv > 1e-12f32 {
-                    let u = (((xc - ax) * vx + (yc - ay) * vy) / vv).clamp(0.0, 1.0);
-                    let dx = xc - (ax + u * vx);
-                    let dy = yc - (ay + u * vy);
-                    (dx * dx + dy * dy).sqrt()
-                } else {
-                    let dx = xc - ax;
-                    let dy = yc - ay;
-                    (dx * dx + dy * dy).sqrt()
-                };
-                let local_h = stadium_local_height_f32(d_xy, w, h);
-                if local_h <= 0.0 {
-                    continue;
-                }
-                let vol_mm3 = cell_area * local_h;
-                let vol_0_1_pl = (vol_mm3 * 10_000_000.0f32).round_ties_even().max(0.0) as u32;
-                if vol_0_1_pl > 0 {
-                    let tile_idx = ((gy / 64) * tile_nx + (gx / 64)) as usize;
-                    tile_vol[tile_idx] = tile_vol[tile_idx].wrapping_add(vol_0_1_pl);
-                    deposited_voxels = deposited_voxels.saturating_add(1);
-                }
+            let min_x = ax.min(bx) - half_w;
+            let max_x = ax.max(bx) + half_w;
+            let min_y = ay.min(by) - half_w;
+            let max_y = ay.max(by) + half_w;
+            if max_x < grid.origin_x
+                || min_x > grid_max_x
+                || max_y < grid.origin_y
+                || min_y > grid_max_y
+            {
+                continue;
+            }
 
-                let sx = gx.min(grid.nx.saturating_sub(1)) as usize;
-                let sy = gy.min(grid.ny.saturating_sub(1)) as usize;
-                let sz = s.layer_idx.min(grid.nz.saturating_sub(1)) as usize;
-                let idx = (sz * (grid.ny as usize) + sy) * (grid.nx as usize) + sx;
-                let sdf_mm = sdf_grid.get(idx).copied().unwrap_or(1000.0);
-                let intrusion_mm = (-sdf_mm) - intrusion_tol_mm;
-                if intrusion_mm > 0.0 {
-                    let intr_10nm = (intrusion_mm * 100_000.0f32).ceil().max(0.0) as u32;
-                    intrusion_voxels = intrusion_voxels.saturating_add(1);
-                    max_intrusion_10nm = max_intrusion_10nm.max(intr_10nm);
-                    let packed = ((intr_10nm as u64) << 32) | (s.seg_id as u64);
-                    if packed > worst_intrusion_packed {
-                        worst_intrusion_packed = packed;
+            let min_gy = (((min_y - grid.origin_y) / grid.pitch_xy_mm).floor() as i32)
+                .clamp(0, ny_i - 1);
+            let max_gy = (((max_y - grid.origin_y) / grid.pitch_xy_mm).ceil() as i32)
+                .clamp(0, ny_i - 1);
+            let bb_min_gx = (((min_x - grid.origin_x) / grid.pitch_xy_mm).floor() as i32)
+                .clamp(0, nx_i - 1);
+            let bb_max_gx = (((max_x - grid.origin_x) / grid.pitch_xy_mm).ceil() as i32)
+                .clamp(0, nx_i - 1);
+
+            let vx = bx - ax;
+            let vy = by - ay;
+            let vv = vx * vx + vy * vy;
+            let abs_vy = vy.abs();
+
+            covered_cells.clear();
+            let mut computed_wsum = 0.0f32;
+
+            for gy in min_gy..=max_gy {
+                let yc = grid.origin_y + (gy as f32 + 0.5) * grid.pitch_xy_mm;
+                if yc < min_y || yc > max_y {
+                    continue;
+                }
+                let (row_min_gx, row_max_gx) = if abs_vy > 1e-6f32 {
+                    let u0 = (((yc - half_w) - ay) / vy).clamp(0.0, 1.0);
+                    let u1 = (((yc + half_w) - ay) / vy).clamp(0.0, 1.0);
+                    let x_a = ax + u0 * vx;
+                    let x_b = ax + u1 * vx;
+                    let rx_lo = x_a.min(x_b) - half_w;
+                    let rx_hi = x_a.max(x_b) + half_w;
+                    let lo = (((rx_lo - grid.origin_x) / grid.pitch_xy_mm).floor() as i32 - 1)
+                        .clamp(0, nx_i - 1)
+                        .max(bb_min_gx);
+                    let hi = (((rx_hi - grid.origin_x) / grid.pitch_xy_mm).ceil() as i32 + 1)
+                        .clamp(0, nx_i - 1)
+                        .min(bb_max_gx);
+                    (lo, hi)
+                } else {
+                    (bb_min_gx, bb_max_gx)
+                };
+
+                for gx in row_min_gx..=row_max_gx {
+                    let xc = grid.origin_x + (gx as f32 + 0.5) * grid.pitch_xy_mm;
+                    if xc < min_x || xc > max_x {
+                        continue;
+                    }
+                    let d_xy = bead_dist_xy_f32(xc, yc, ax, ay, vx, vy, vv);
+                    let local_h = stadium_local_height_f32(d_xy, w, h);
+                    if local_h <= 0.0 {
+                        continue;
+                    }
+                    computed_wsum += local_h;
+                    covered_cells.push((gx as u32, gy as u32, local_h));
+
+                    let sx = (gx as u32).min(grid.nx.saturating_sub(1)) as usize;
+                    let sy = (gy as u32).min(grid.ny.saturating_sub(1)) as usize;
+                    let sz = s.layer_idx.min(grid.nz.saturating_sub(1)) as usize;
+                    let idx = (sz * (grid.ny as usize) + sy) * (grid.nx as usize) + sx;
+                    let sdf_mm = sdf_grid.get(idx).copied().unwrap_or(1000.0);
+                    let intrusion_mm = (-sdf_mm) - intrusion_tol_mm;
+                    if intrusion_mm > 0.0 {
+                        let intr_10nm = (intrusion_mm * 100_000.0f32).ceil().max(0.0) as u32;
+                        intrusion_voxels = intrusion_voxels.saturating_add(1);
+                        max_intrusion_10nm = max_intrusion_10nm.max(intr_10nm);
+                        let packed = ((intr_10nm as u64) << 32) | (s.seg_id as u64);
+                        if packed > worst_intrusion_packed {
+                            worst_intrusion_packed = packed;
+                        }
+                    }
+                }
+            }
+
+            let prep = prepared.get(idx_s).copied().unwrap_or(PreparedBeadVolume {
+                extrusion_mm3: s.extrusion_vol_mm3 as f32,
+                weight_sum: 0.0,
+                target_ticks: 0,
+            });
+            let target_ticks = encode_target_ticks_0_1_pl_f32(prep.extrusion_mm3);
+            let weight_sum = if prep.weight_sum.is_finite() && prep.weight_sum > 0.0 {
+                prep.weight_sum
+            } else {
+                computed_wsum
+            };
+            if target_ticks > 0 && weight_sum > 0.0 && !covered_cells.is_empty() {
+                let denom = weight_sum * 1.001f32;
+                let target_f = target_ticks as f32;
+                let mid_x = 0.5f32 * (ax + bx);
+                let mid_y = 0.5f32 * (ay + by);
+                let anchor_gx = (((mid_x - grid.origin_x) / grid.pitch_xy_mm).floor() as i32)
+                    .clamp(0, nx_i - 1) as u32;
+                let anchor_gy = (((mid_y - grid.origin_y) / grid.pitch_xy_mm).floor() as i32)
+                    .clamp(0, ny_i - 1) as u32;
+
+                let mut allocated = 0u32;
+                let mut anchor_covered = false;
+                let mut anchor_base = 0u32;
+                for &(gx, gy, local_h) in &covered_cells {
+                    let base_ticks = (target_f * (local_h / denom)).floor().max(0.0) as u32;
+                    allocated = allocated.saturating_add(base_ticks);
+                    if gx == anchor_gx && gy == anchor_gy {
+                        anchor_covered = true;
+                        anchor_base = base_ticks;
+                    } else if base_ticks > 0 {
+                        let tile_idx = ((gy / 64) * tile_nx + (gx / 64)) as usize;
+                        tile_vol[tile_idx] = tile_vol[tile_idx].saturating_add(u64::from(base_ticks));
+                        deposited_voxels = deposited_voxels.saturating_add(1);
+                    }
+                }
+                let rem_ticks = target_ticks.saturating_sub(allocated);
+                let anchor_vol = anchor_base.saturating_add(rem_ticks);
+                if anchor_vol > 0 {
+                    let anchor_tile_idx = ((anchor_gy / 64) * tile_nx + (anchor_gx / 64)) as usize;
+                    tile_vol[anchor_tile_idx] =
+                        tile_vol[anchor_tile_idx].saturating_add(u64::from(anchor_vol));
+                    if anchor_covered {
+                        deposited_voxels = deposited_voxels.saturating_add(1);
                     }
                 }
             }
         }
     }
 
-    let total_volume_0_1_pl: u64 = tile_vol.iter().map(|&v| v as u64).sum();
-    let peak_bytes = (tile_vol.len() as u64) * 4
+    let total_volume_0_1_pl: u64 = tile_vol.iter().copied().sum();
+    let peak_bytes = (tile_vol.len() as u64) * 8
         + (segments.len() as u64) * 48
         + (sdf_grid.len() as u64) * 4;
     RawGpuFdmReply {
@@ -1464,11 +1627,11 @@ struct SubprocessTarget<'a> {
     timeout_secs: u64,
 }
 
-/// Dispatch `OP_FDM_BEAD` over length-framed stdio IPC (`HGPU` v1) to supervised `hiram-gpu-exec`.
-fn dispatch_subprocess_fdm_bead(
-    target: SubprocessTarget<'_>,
+fn dispatch_subprocess_fdm_bead_chunk(
+    target: &SubprocessTarget<'_>,
     grid: &GridSpec,
     segments: &[DepositionSegment],
+    prepared: &[PreparedBeadVolume],
     sdf_grid: &[f32],
     config: &VerifyFdmV2Config,
 ) -> Result<RawGpuFdmReply> {
@@ -1477,7 +1640,7 @@ fn dispatch_subprocess_fdm_bead(
         mode,
         cache_dir,
         timeout_secs,
-    } = target;
+    } = *target;
     let mut payload = Vec::with_capacity(128 + segments.len() * 48 + sdf_grid.len() * 4);
     payload.push(mode as u8);
     payload.extend_from_slice(&[0u8; 24]); // FaultInjection::None
@@ -1510,7 +1673,12 @@ fn dispatch_subprocess_fdm_bead(
         payload.extend_from_slice(&u.to_le_bytes());
     }
     payload.extend_from_slice(&(segments.len() as u32).to_le_bytes());
-    for s in segments {
+    for (idx_s, s) in segments.iter().enumerate() {
+        let prep = prepared.get(idx_s).copied().unwrap_or(PreparedBeadVolume {
+            extrusion_mm3: s.extrusion_vol_mm3 as f32,
+            weight_sum: 0.0,
+            target_ticks: 0,
+        });
         payload.extend_from_slice(&s.seg_id.to_le_bytes());
         payload.extend_from_slice(&s.layer_idx.to_le_bytes());
         for f in [
@@ -1522,8 +1690,8 @@ fn dispatch_subprocess_fdm_bead(
             s.z1 as f32,
             s.width_mm as f32,
             s.height_mm as f32,
-            s.extrusion_vol_mm3 as f32,
-            0.0f32,
+            prep.extrusion_mm3,
+            prep.weight_sum,
         ] {
             payload.extend_from_slice(&f.to_le_bytes());
         }
@@ -1577,6 +1745,120 @@ fn dispatch_subprocess_fdm_bead(
     }
     let reply = parse_ipc_frame(&run.stdout, OP_FDM_BEAD)?;
     decode_fdm_reply(reply)
+}
+
+/// Dispatch `OP_FDM_BEAD` over length-framed stdio IPC (`HGPU` v1) to supervised `hiram-gpu-exec`,
+/// automatically splitting into volume-safe chunks whenever any 64x64 tile could otherwise exceed
+/// `MAX_SAFE_TILE_TICKS_PER_DISPATCH` (`250 mm^3 < u32::MAX`) so hardware `atomic_uint` tile
+/// accumulators never overflow on tall or dense prints.
+fn dispatch_subprocess_fdm_bead(
+    target: SubprocessTarget<'_>,
+    grid: &GridSpec,
+    segments: &[DepositionSegment],
+    prepared: &[PreparedBeadVolume],
+    sdf_grid: &[f32],
+    config: &VerifyFdmV2Config,
+) -> Result<RawGpuFdmReply> {
+    if segments.is_empty() {
+        return dispatch_subprocess_fdm_bead_chunk(&target, grid, segments, prepared, sdf_grid, config);
+    }
+    let sdf_bytes = sdf_grid.len().saturating_mul(4);
+    let overhead = 256usize.saturating_add(sdf_bytes);
+    if overhead >= MAX_IPC_FRAME_BYTES {
+        return Err("ipc_frame_too_large");
+    }
+    let max_beads_per_frame = ((MAX_IPC_FRAME_BYTES - overhead) / 48).max(1);
+
+    let tile_nx = grid.nx.div_ceil(64).max(1);
+    let tile_ny = grid.ny.div_ceil(64).max(1);
+    let mut tile_est = vec![0u64; (tile_nx as usize) * (tile_ny as usize)];
+    let nx_max = grid.nx.saturating_sub(1) as i64;
+    let ny_max = grid.ny.saturating_sub(1) as i64;
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (idx, s) in segments.iter().enumerate() {
+        let ticks = prepared
+            .get(idx)
+            .map_or(0, |p| p.target_ticks)
+            .max((s.extrusion_vol_mm3.max(0.0) * 10_000_000.0).ceil() as u64);
+        let half_w = 0.5f32 * (s.width_mm as f32);
+        let tx_min = ((((s.x0.min(s.x1) as f32) - half_w - grid.origin_x) / grid.pitch_xy_mm)
+            .floor() as i64)
+            .clamp(0, nx_max) as u32
+            / 64;
+        let tx_max = ((((s.x0.max(s.x1) as f32) + half_w - grid.origin_x) / grid.pitch_xy_mm)
+            .ceil() as i64)
+            .clamp(0, nx_max) as u32
+            / 64;
+        let ty_min = ((((s.y0.min(s.y1) as f32) - half_w - grid.origin_y) / grid.pitch_xy_mm)
+            .floor() as i64)
+            .clamp(0, ny_max) as u32
+            / 64;
+        let ty_max = ((((s.y0.max(s.y1) as f32) + half_w - grid.origin_y) / grid.pitch_xy_mm)
+            .ceil() as i64)
+            .clamp(0, ny_max) as u32
+            / 64;
+
+        let mut would_overflow = idx - start >= max_beads_per_frame;
+        if !would_overflow && idx > start {
+            'chk: for ty in ty_min..=ty_max {
+                for tx in tx_min..=tx_max {
+                    let ti = (ty * tile_nx + tx) as usize;
+                    if tile_est[ti].saturating_add(ticks) > MAX_SAFE_TILE_TICKS_PER_DISPATCH {
+                        would_overflow = true;
+                        break 'chk;
+                    }
+                }
+            }
+        }
+        if would_overflow {
+            ranges.push((start, idx));
+            tile_est.fill(0);
+            start = idx;
+        }
+        for ty in ty_min..=ty_max {
+            for tx in tx_min..=tx_max {
+                let ti = (ty * tile_nx + tx) as usize;
+                tile_est[ti] = tile_est[ti].saturating_add(ticks);
+            }
+        }
+    }
+    if start < segments.len() {
+        ranges.push((start, segments.len()));
+    }
+
+    let mut combined: Option<RawGpuFdmReply> = None;
+    for (lo, hi) in ranges {
+        let rep = dispatch_subprocess_fdm_bead_chunk(
+            &target,
+            grid,
+            &segments[lo..hi],
+            &prepared[lo..hi],
+            sdf_grid,
+            config,
+        )?;
+        match &mut combined {
+            None => combined = Some(rep),
+            Some(acc) => {
+                acc.binary_archive_hit = acc.binary_archive_hit || rep.binary_archive_hit;
+                acc.command_buffer_count = acc
+                    .command_buffer_count
+                    .saturating_add(rep.command_buffer_count);
+                acc.max_cb_elapsed_us = acc.max_cb_elapsed_us.max(rep.max_cb_elapsed_us);
+                acc.peak_allocated_bytes = acc.peak_allocated_bytes.max(rep.peak_allocated_bytes);
+                acc.total_volume_0_1_pl = acc
+                    .total_volume_0_1_pl
+                    .saturating_add(rep.total_volume_0_1_pl);
+                acc.intrusion_voxels = acc.intrusion_voxels.saturating_add(rep.intrusion_voxels);
+                acc.max_intrusion_10nm = acc.max_intrusion_10nm.max(rep.max_intrusion_10nm);
+                acc.worst_intrusion_packed =
+                    acc.worst_intrusion_packed.max(rep.worst_intrusion_packed);
+                acc.deposited_voxels = acc.deposited_voxels.saturating_add(rep.deposited_voxels);
+            }
+        }
+    }
+    combined.ok_or("gpu_invalid_reply")
 }
 
 fn parse_ipc_frame(bytes: &[u8], expected_op: u8) -> Result<&[u8]> {
@@ -1674,23 +1956,32 @@ fn decode_fdm_reply(bytes: &[u8]) -> Result<RawGpuFdmReply> {
 // 4. Exact CPU Proof Verification: Volume (<1 ppm), Intrusion, Walls, Islands
 // ---------------------------------------------------------------------------
 
-/// Accumulate exact CPU `f64` stadium-capsule field volume, weighted `0.1 pL` extrusion
-/// conservation, and per-layer deposited occupancy bitmaps.
+/// Accumulate exact CPU `f64` commanded volume, error-diffused `0.1 pL` extrusion
+/// conservation, per-bead GPU normalization weights, and per-layer deposited occupancy bitmaps.
 struct CpuFieldAudit {
+    total_commanded_mm3: f64,
     total_commanded_0_1_pl: u64,
     total_deposited_0_1_pl: u64,
     extrusion_error_ppm: f64,
-    stadium_field_f64_mm3: f64,
+    prepared_beads: Vec<PreparedBeadVolume>,
     layer_occupancy: BTreeMap<u32, Vec<bool>>,
 }
 
 fn compute_cpu_field_audit(grid: &GridSpec, segments: &[DepositionSegment]) -> CpuFieldAudit {
-    let cell_area_f32 = grid.pitch_xy_mm * grid.pitch_xy_mm;
     let cells_per_layer = (grid.nx as usize) * (grid.ny as usize);
     let mut layer_occupancy: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
-    let mut stadium_field_f64_mm3 = 0.0f64;
     let mut total_cmd_mm3 = 0.0f64;
     let mut total_deposited_0_1_pl = 0u64;
+    let mut residual_ticks = 0.0f64;
+    let mut prepared_beads = Vec::with_capacity(segments.len());
+
+    let nx_i = grid.nx as i32;
+    let ny_i = grid.ny as i32;
+    let grid_max_x = grid.origin_x + (grid.nx as f32) * grid.pitch_xy_mm;
+    let grid_max_y = grid.origin_y + (grid.ny as f32) * grid.pitch_xy_mm;
+    let valid_grid = grid.nx > 0 && grid.ny > 0 && grid.pitch_xy_mm.is_finite() && grid.pitch_xy_mm > 0.0;
+
+    let mut weights: Vec<f64> = Vec::new();
 
     for s in segments {
         total_cmd_mm3 += s.extrusion_vol_mm3;
@@ -1698,9 +1989,9 @@ fn compute_cpu_field_audit(grid: &GridSpec, segments: &[DepositionSegment]) -> C
             .entry(s.layer_idx)
             .or_insert_with(|| vec![false; cells_per_layer]);
 
-        // Evaluate per-voxel stadium thickness in the exact IEEE-754 `f32` space of
-        // `fdm_bead.metal`, accumulated in unquantized `f64`, so `gpu_field_volume_error_ppm`
-        // measures true `0.1 pL` atomic quantization + GPU-vs-CPU parity (<1 ppm).
+        // Evaluate per-voxel stadium thickness in the exact IEEE-754 `f32` row-band order of
+        // `fdm_bead.metal` and `cpu_ref.rs`, precomputing each bead's normalization `weight_sum`
+        // so both CPU and GPU conserve exact commanded volume without endcap over-counting.
         let ax = s.x0 as f32;
         let ay = s.y0 as f32;
         let bx = s.x1 as f32;
@@ -1708,64 +1999,104 @@ fn compute_cpu_field_audit(grid: &GridSpec, segments: &[DepositionSegment]) -> C
         let bw = s.width_mm as f32;
         let bh = s.height_mm as f32;
         let half_w = 0.5 * bw;
-        let min_gx = (((ax.min(bx) - half_w - grid.origin_x) / grid.pitch_xy_mm).floor() as i64)
-            .clamp(0, grid.nx.saturating_sub(1) as i64) as u32;
-        let max_gx = (((ax.max(bx) + half_w - grid.origin_x) / grid.pitch_xy_mm).ceil() as i64)
-            .clamp(0, grid.nx.saturating_sub(1) as i64) as u32;
-        let min_gy = (((ay.min(by) - half_w - grid.origin_y) / grid.pitch_xy_mm).floor() as i64)
-            .clamp(0, grid.ny.saturating_sub(1) as i64) as u32;
-        let max_gy = (((ay.max(by) + half_w - grid.origin_y) / grid.pitch_xy_mm).ceil() as i64)
-            .clamp(0, grid.ny.saturating_sub(1) as i64) as u32;
 
-        let vx = bx - ax;
-        let vy = by - ay;
-        let vv = vx * vx + vy * vy;
-        let mut weights = Vec::new();
-        let mut weight_sum = 0.0f64;
+        weights.clear();
+        let mut weight_sum_f64 = 0.0f64;
+        let mut weight_sum_f32 = 0.0f32;
 
-        for gy in min_gy..=max_gy {
-            let yc = grid.origin_y + (gy as f32 + 0.5) * grid.pitch_xy_mm;
-            if yc < ay.min(by) - half_w || yc > ay.max(by) + half_w {
-                continue;
-            }
-            for gx in min_gx..=max_gx {
-                let xc = grid.origin_x + (gx as f32 + 0.5) * grid.pitch_xy_mm;
-                if xc < ax.min(bx) - half_w || xc > ax.max(bx) + half_w {
-                    continue;
+        if valid_grid && half_w > 0.0 && bh > 0.0 {
+            let min_x = ax.min(bx) - half_w;
+            let max_x = ax.max(bx) + half_w;
+            let min_y = ay.min(by) - half_w;
+            let max_y = ay.max(by) + half_w;
+            if !(max_x < grid.origin_x
+                || min_x > grid_max_x
+                || max_y < grid.origin_y
+                || min_y > grid_max_y)
+            {
+                let min_gy = (((min_y - grid.origin_y) / grid.pitch_xy_mm).floor() as i32)
+                    .clamp(0, ny_i - 1);
+                let max_gy = (((max_y - grid.origin_y) / grid.pitch_xy_mm).ceil() as i32)
+                    .clamp(0, ny_i - 1);
+                let bb_min_gx = (((min_x - grid.origin_x) / grid.pitch_xy_mm).floor() as i32)
+                    .clamp(0, nx_i - 1);
+                let bb_max_gx = (((max_x - grid.origin_x) / grid.pitch_xy_mm).ceil() as i32)
+                    .clamp(0, nx_i - 1);
+
+                let vx = bx - ax;
+                let vy = by - ay;
+                let vv = vx * vx + vy * vy;
+                let abs_vy = vy.abs();
+
+                for gy in min_gy..=max_gy {
+                    let yc = grid.origin_y + (gy as f32 + 0.5) * grid.pitch_xy_mm;
+                    if yc < min_y || yc > max_y {
+                        continue;
+                    }
+                    let (row_min_gx, row_max_gx) = if abs_vy > 1e-6f32 {
+                        let u0 = (((yc - half_w) - ay) / vy).clamp(0.0, 1.0);
+                        let u1 = (((yc + half_w) - ay) / vy).clamp(0.0, 1.0);
+                        let x_a = ax + u0 * vx;
+                        let x_b = ax + u1 * vx;
+                        let rx_lo = x_a.min(x_b) - half_w;
+                        let rx_hi = x_a.max(x_b) + half_w;
+                        let lo = (((rx_lo - grid.origin_x) / grid.pitch_xy_mm).floor() as i32 - 1)
+                            .clamp(0, nx_i - 1)
+                            .max(bb_min_gx);
+                        let hi = (((rx_hi - grid.origin_x) / grid.pitch_xy_mm).ceil() as i32 + 1)
+                            .clamp(0, nx_i - 1)
+                            .min(bb_max_gx);
+                        (lo, hi)
+                    } else {
+                        (bb_min_gx, bb_max_gx)
+                    };
+
+                    for gx in row_min_gx..=row_max_gx {
+                        let xc = grid.origin_x + (gx as f32 + 0.5) * grid.pitch_xy_mm;
+                        if xc < min_x || xc > max_x {
+                            continue;
+                        }
+                        let d_xy = bead_dist_xy_f32(xc, yc, ax, ay, vx, vy, vv);
+                        let local_h = stadium_local_height_f32(d_xy, bw, bh);
+                        if local_h <= 0.0 {
+                            continue;
+                        }
+                        occ[(gy as usize) * (grid.nx as usize) + (gx as usize)] = true;
+                        weight_sum_f32 += local_h;
+                        let lh64 = f64::from(local_h);
+                        weights.push(lh64);
+                        weight_sum_f64 += lh64;
+                    }
                 }
-                let d_xy = if vv > 1e-12f32 {
-                    let u = (((xc - ax) * vx + (yc - ay) * vy) / vv).clamp(0.0, 1.0);
-                    let dx = xc - (ax + u * vx);
-                    let dy = yc - (ay + u * vy);
-                    (dx * dx + dy * dy).sqrt()
-                } else {
-                    let dx = xc - ax;
-                    let dy = yc - ay;
-                    (dx * dx + dy * dy).sqrt()
-                };
-                let local_h = stadium_local_height_f32(d_xy, bw, bh);
-                if local_h <= 0.0 {
-                    continue;
-                }
-                occ[(gy as usize) * (grid.nx as usize) + (gx as usize)] = true;
-                let cell_vol = f64::from(cell_area_f32 * local_h);
-                stadium_field_f64_mm3 += cell_vol;
-                weights.push(f64::from(local_h));
-                weight_sum += f64::from(local_h);
             }
         }
 
-        // Conservative 0.1 pL proportional allocation of commanded extrusion volume across
-        // covered stadium-capsule voxels (guarantees exact conservation up to <=0.5 tick).
-        if weight_sum > 0.0 {
-            let target_ticks = (s.extrusion_vol_mm3 * 10_000_000.0).round().max(0.0) as u64;
+        // Error-diffused `0.1 pL` proportional allocation of commanded extrusion volume across
+        // covered stadium-capsule voxels: eliminates O(N) per-segment rounding bias on short
+        // repeated chords (`0.216 mm` b02, `0.39 mm` b03, `0.5 mm` 50k) while preserving exact
+        // detection of unrasterized/dropped deposition (`weight_sum == 0.0`).
+        if weight_sum_f64 > 0.0 {
+            let exact_ticks = s.extrusion_vol_mm3 * 10_000_000.0 + residual_ticks;
+            let target_ticks = exact_ticks.round().max(0.0) as u64;
+            residual_ticks = exact_ticks - (target_ticks as f64);
             let mut allocated = 0u64;
             for &w in &weights {
-                let t = ((target_ticks as f64) * (w / weight_sum)).floor() as u64;
+                let t = ((target_ticks as f64) * (w / weight_sum_f64)).floor() as u64;
                 allocated = allocated.saturating_add(t);
             }
             let rem = target_ticks.saturating_sub(allocated);
             total_deposited_0_1_pl = total_deposited_0_1_pl.saturating_add(allocated + rem);
+            prepared_beads.push(PreparedBeadVolume {
+                extrusion_mm3: ((target_ticks as f64) * 1e-7) as f32,
+                weight_sum: weight_sum_f32,
+                target_ticks,
+            });
+        } else {
+            prepared_beads.push(PreparedBeadVolume {
+                extrusion_mm3: s.extrusion_vol_mm3 as f32,
+                weight_sum: 0.0,
+                target_ticks: 0,
+            });
         }
     }
 
@@ -1778,10 +2109,11 @@ fn compute_cpu_field_audit(grid: &GridSpec, segments: &[DepositionSegment]) -> C
     };
 
     CpuFieldAudit {
+        total_commanded_mm3: total_cmd_mm3,
         total_commanded_0_1_pl,
         total_deposited_0_1_pl,
         extrusion_error_ppm,
-        stadium_field_f64_mm3,
+        prepared_beads,
         layer_occupancy,
     }
 }
@@ -3559,6 +3891,18 @@ pub fn verify_fdm_v2_with_reference(
     {
         return Err("bad_v2_config");
     }
+    let validated_t_ambient_c = match config.t_ambient_c {
+        Some(t) => Some(validate_ambient_temp_c(t)?),
+        None => None,
+    };
+    let effective_fuel_limit = validate_physics_max_fuel(
+        config.physics_max_fuel.unwrap_or(config.kernel_fuel_limit),
+    )?;
+    let effective_memory_limit = validate_physics_max_memory_bytes(
+        config
+            .physics_max_memory_bytes
+            .unwrap_or(config.kernel_memory_limit_bytes),
+    )?;
 
     let default_cad = CadSdfSpec::default();
     let cad = cad_spec.unwrap_or(&default_cad);
@@ -3582,16 +3926,16 @@ pub fn verify_fdm_v2_with_reference(
         ]
     };
     let extracted_physics = extract_physics_motion_stream(gcode, &effective_policy, origin_xy)?;
-    let machine = resolve_machine_profile(
+    let mut machine = resolve_machine_profile(
         &effective_policy,
         &config.printhead,
         config.machine_profile.as_ref(),
         &extracted_physics.overrides,
     );
-    let mut kernel_budget = KernelBudget::new(
-        config.kernel_fuel_limit.max(1_000_000),
-        config.kernel_memory_limit_bytes.max(1024 * 1024),
-    );
+    if let Some(t_amb) = validated_t_ambient_c {
+        machine.material.t_ambient_c = t_amb;
+    }
+    let mut kernel_budget = KernelBudget::new(effective_fuel_limit, effective_memory_limit);
     let physics = verify_fdm_physics(
         &extracted_physics.segments,
         Some(&machine),
@@ -3621,11 +3965,15 @@ pub fn verify_fdm_v2_with_reference(
     )?;
     let sdf_grid = build_sdf_grid(&grid, &layer_z_vec, &all_bores, &cad.keep_out_boxes);
 
+    // CPU proof audit + per-bead exact volume conservation weights.
+    let audit = compute_cpu_field_audit(&grid, &segments);
+
     // Execute GPU (or explicit CPU-only / in-process reference) stadium-capsule + SDF pass.
     let gpu_reply = match &config.backend {
         FdmGpuBackend::InProcessCpuReference => run_in_process_cpu_fdm_bead(
             &grid,
             &segments,
+            &audit.prepared_beads,
             &sdf_grid,
             config.intrusion_tol_mm as f32,
             config.vram_budget_bytes,
@@ -3644,6 +3992,7 @@ pub fn verify_fdm_v2_with_reference(
             },
             &grid,
             &segments,
+            &audit.prepared_beads,
             &sdf_grid,
             config,
         )?,
@@ -3673,11 +4022,10 @@ pub fn verify_fdm_v2_with_reference(
         )?,
     };
 
-    // CPU proof audit across all 11 checks.
-    let audit = compute_cpu_field_audit(&grid, &segments);
+    // Compare GPU/CPU fixed-point deposited volume directly against exact commanded extrusion volume.
     let gpu_vol_mm3 = (gpu_reply.total_volume_0_1_pl as f64) * 1e-7;
-    let gpu_field_volume_error_ppm = if audit.stadium_field_f64_mm3 > 0.0 {
-        ((gpu_vol_mm3 - audit.stadium_field_f64_mm3).abs() / audit.stadium_field_f64_mm3)
+    let gpu_field_volume_error_ppm = if audit.total_commanded_mm3 > 0.0 {
+        ((gpu_vol_mm3 - audit.total_commanded_mm3).abs() / audit.total_commanded_mm3)
             * 1_000_000.0
     } else if gpu_reply.total_volume_0_1_pl == 0 {
         0.0

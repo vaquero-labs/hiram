@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::f64::consts::{PI, SQRT_2};
 
 use crate::KERNEL_ABI_ID;
-use crate::budget::{KernelBudget, KernelFault, KernelResult};
+use crate::budget::{KernelBudget, KernelFault, KernelResult, MemoryBudget};
 use crate::canonical::{CanonJson, canonical_f64, sha256_hex, verification_content_sha256};
 use crate::math::{
     cr_ceil, cr_cos, cr_exp, cr_floor, cr_hypot, cr_ln, cr_powf_pos, cr_sin, cr_sqrt,
@@ -57,9 +57,20 @@ use crate::nc::Verdict;
 /// Exact `sqrt(2) - 1` constant used in the Klipper SCV centripetal formula.
 pub const SQRT2_MINUS_1: f64 = SQRT_2 - 1.0;
 
+/// Minimum physically valid ambient chamber/room temperature (°C) accepted fail-closed.
+pub const MIN_AMBIENT_TEMP_C: f64 = -50.0;
+
+/// Maximum physically valid ambient chamber/room temperature (°C) accepted fail-closed.
+pub const MAX_AMBIENT_TEMP_C: f64 = 200.0;
+
 /// Maximum continuous motion segments in a single kinematic lookahead chain
-/// before failing closed with `KernelFault::MemoryLimit` (~1 MiB scratch cap).
+/// under the default `<= 64 MiB` sandbox budget before failing closed with
+/// `KernelFault::MemoryLimit`.
 pub const MAX_KINEMATIC_CHAIN_SEGS: usize = 16_384;
+
+/// Hard upper ceiling on a single continuous kinematic lookahead chain when the
+/// caller explicitly raises `MemoryBudget` above the default 64 MiB sandbox cap.
+pub const MAX_EXPANDED_KINEMATIC_CHAIN_SEGS: usize = 131_072;
 
 /// Maximum grid resolution per axis for the multi-interval Z-occupancy arena.
 pub const MAX_OCCUPANCY_GRID_DIM: usize = 560;
@@ -424,6 +435,7 @@ impl MaterialProfile {
             || !self.tau_cool_s.is_finite()
             || self.tau_cool_s <= 0.0
             || !self.t_ambient_c.is_finite()
+            || !(MIN_AMBIENT_TEMP_C..=MAX_AMBIENT_TEMP_C).contains(&self.t_ambient_c)
             || !self.nozzle_temp_c.is_finite()
             || !self.bed_temp_c.is_finite()
             || !self.max_fan_speed_pct.is_finite()
@@ -519,6 +531,12 @@ impl MachineProfile {
 
     pub fn with_material(mut self, material: MaterialProfile) -> Self {
         self.material = material;
+        self
+    }
+
+    /// Override the ambient chamber/room temperature (°C) on this profile's material.
+    pub fn with_ambient_temp_c(mut self, t_ambient_c: f64) -> Self {
+        self.material.t_ambient_c = t_ambient_c;
         self
     }
 
@@ -1480,7 +1498,20 @@ pub fn simulate_kinematics(
             }
         }
 
-        if chain.len() >= MAX_KINEMATIC_CHAIN_SEGS {
+        let max_chain_segs = if budget.memory.limit_bytes() <= MemoryBudget::MAX_SANDBOX_LIMIT_BYTES
+        {
+            MAX_KINEMATIC_CHAIN_SEGS
+        } else {
+            let extra_bytes = budget
+                .memory
+                .limit_bytes()
+                .saturating_sub(MemoryBudget::MAX_SANDBOX_LIMIT_BYTES);
+            MAX_KINEMATIC_CHAIN_SEGS
+                .saturating_add(extra_bytes / 256)
+                .min(MAX_EXPANDED_KINEMATIC_CHAIN_SEGS)
+        };
+
+        if chain.len() >= max_chain_segs {
             return Err(KernelFault::MemoryLimit {
                 requested_bytes: core::mem::size_of::<PreparedSeg>(),
                 allocated_bytes: budget.memory.allocated_bytes(),
