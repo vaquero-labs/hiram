@@ -9,6 +9,8 @@ const SOURCES: &[&str] = &[
     "csrc/cr_acos.c",
     "csrc/cr_atan2.c",
     "csrc/cr_hypot.c",
+    "csrc/cr_exp.c",
+    "csrc/cr_ln.c",
 ];
 
 fn probe_flag(cc: &str, flag: &str) -> bool {

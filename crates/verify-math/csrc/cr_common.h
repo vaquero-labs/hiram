@@ -233,6 +233,12 @@ static const bigf_t BF_ONE = {
     0, 0, 0
 };
 
+static const bigf_t BF_LN2 = {
+    {UINT64_C(0x8a0d175b8baafa2c), UINT64_C(0x40f343267298b62d),
+     UINT64_C(0xc9e3b39803f2f6af), UINT64_C(0xb17217f7d1cf79ab)},
+    -1, 0, 0
+};
+
 static inline bigf_t bf_zero(int sign) {
     bigf_t z;
     z.m[0] = z.m[1] = z.m[2] = z.m[3] = 0;
