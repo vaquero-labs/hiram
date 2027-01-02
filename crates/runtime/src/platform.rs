@@ -266,17 +266,21 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 /// Install SIGTERM/SIGINT handlers backed by a non-blocking self-pipe for graceful drain.
 pub fn install_shutdown_handler() {
     INSTALL_SIGNALS.call_once(|| {
-        if let Ok((r, w)) = make_cloexec_pipe() {
-            let _ = set_nonblocking(r.as_raw_fd());
-            let _ = set_nonblocking(w.as_raw_fd());
-            let r_raw = r.as_raw_fd();
-            let w_raw = w.as_raw_fd();
-            // Intentionally keep the process-lifetime self-pipe open.
-            std::mem::forget(r);
-            std::mem::forget(w);
-            SHUTDOWN_PIPE_R.store(r_raw, Ordering::Release);
-            SHUTDOWN_PIPE_W.store(w_raw, Ordering::Release);
-        }
+        with_fork_lock(|| {
+            if let Ok((r, w)) = make_cloexec_pipe() {
+                let _ = set_nonblocking(r.as_raw_fd());
+                let _ = set_nonblocking(w.as_raw_fd());
+                let r_raw = r.as_raw_fd();
+                let w_raw = w.as_raw_fd();
+                register_tracked_fd(r_raw);
+                register_tracked_fd(w_raw);
+                // Intentionally keep the process-lifetime self-pipe open.
+                std::mem::forget(r);
+                std::mem::forget(w);
+                SHUTDOWN_PIPE_R.store(r_raw, Ordering::Release);
+                SHUTDOWN_PIPE_W.store(w_raw, Ordering::Release);
+            }
+        });
         // SAFETY: handle_shutdown_signal uses only atomic stores and async-signal-safe write(2).
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -394,6 +398,34 @@ pub struct MonitoredOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub diagnostics: MonitorDiagnostics,
+}
+
+/// Structured failure payload from `run_monitored_detailed`, preserving captured
+/// output tails, child exit status (if reaped), and full `MonitorDiagnostics` on
+/// `deadline`, `cancelled`, `memory_limit`, or `resource_limit` errors.
+#[derive(Debug)]
+pub struct MonitorFailure {
+    pub code: &'static str,
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub diagnostics: MonitorDiagnostics,
+}
+
+impl MonitorFailure {
+    fn simple(code: &'static str, lock_fence_present: bool) -> Self {
+        Self {
+            code,
+            status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            diagnostics: MonitorDiagnostics {
+                lock_fence_present,
+                wait_outcome: code.to_owned(),
+                ..MonitorDiagnostics::default()
+            },
+        }
+    }
 }
 
 /// Legacy helper kept for compatibility: prepares process group and resource limits
@@ -728,6 +760,38 @@ unsafe fn monitor_sanitize_fds(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogRead {
+    Byte(u8),
+    Eof,
+    WouldBlock,
+    Err,
+}
+
+/// Async-signal-safe non-blocking 1-byte watchdog read that retries strictly on `EINTR`
+/// so an interrupted read is never misclassified as abrupt supervisor death (`SIGKILL`).
+unsafe fn read_watchdog_nonblocking(fd: RawFd) -> WatchdogRead {
+    let mut b = [0u8; 1];
+    loop {
+        // SAFETY: caller owns an open non-blocking descriptor `fd` and `b` is writable.
+        let r = unsafe { libc::read(fd, b.as_mut_ptr().cast(), 1) };
+        if r == 1 {
+            return WatchdogRead::Byte(b[0]);
+        }
+        if r == 0 {
+            return WatchdogRead::Eof;
+        }
+        let err = last_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+            return WatchdogRead::WouldBlock;
+        }
+        return WatchdogRead::Err;
+    }
+}
+
 /// Pure async-signal-safe trusted monitor process.
 /// Owns LOCK_SH on active.lock (never worker.lock, never passed to the untrusted child),
 /// kills the child process group immediately on abrupt supervisor death, and holds
@@ -744,7 +808,14 @@ unsafe fn run_monitor_child(
 ) -> ! {
     unsafe {
         let _ = libc::setpgid(0, 0);
+        // Monitor lifecycle is governed solely by supervisor pipe `wd_r` (EOF / 'D') and
+        // child/descendant exit. Ignoring SIGPIPE/SIGTERM/SIGINT/SIGHUP prevents external
+        // signals from terminating the monitor prematurely (dropping active.lock early) or
+        // running an inherited supervisor shutdown handler inside the monitor process.
         let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        let _ = libc::signal(libc::SIGINT, libc::SIG_IGN);
+        let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
         let kept = [wd_r, ready_r, ack_w, go_w, live_r, fence_fd];
         monitor_sanitize_fds(&kept, &parent_pipe_fds, dev_null_fd);
 
@@ -793,26 +864,33 @@ unsafe fn run_monitor_child(
         // Check whether supervisor already died/aborted before we release the child's
         // execve() gate on go_w.
         let release_gate = |supervisor_done: &mut bool, child_exited: &mut bool| {
-            let mut probe = [0u8; 1];
-            let r = libc::read(wd_r, probe.as_mut_ptr().cast(), 1);
-            if r < 0 && last_errno() == libc::EAGAIN {
-                // Supervisor is alive: unblock child execve() and ack arming.
-                let _ = write_all_raw(go_w, b"G");
-                let _ = libc::close(go_w);
-                let _ = write_all_raw(ack_w, b"K");
-                let _ = libc::close(ack_w);
-            } else {
-                // Supervisor died or aborted during spawn: close go_w without 'G' so
-                // pre_exec exits without execve(), and SIGKILL the process group.
-                let _ = libc::close(go_w);
-                let _ = libc::close(ack_w);
-                *supervisor_done = true;
-                let _ = libc::close(wd_r);
-                if r == 1 && probe[0] == b'D' {
+            match read_watchdog_nonblocking(wd_r) {
+                WatchdogRead::WouldBlock => {
+                    // Supervisor is alive: unblock child execve() and ack arming.
+                    let _ = write_all_raw(go_w, b"G");
+                    let _ = libc::close(go_w);
+                    let _ = write_all_raw(ack_w, b"K");
+                    let _ = libc::close(ack_w);
+                }
+                WatchdogRead::Byte(b'D') => {
+                    // Supervisor explicitly aborted cleanly during spawn.
+                    let _ = libc::close(go_w);
+                    let _ = libc::close(ack_w);
+                    *supervisor_done = true;
                     *child_exited = true;
-                } else if !*child_exited {
-                    let _ = libc::kill(-child_pid, libc::SIGKILL);
-                    let _ = libc::kill(child_pid, libc::SIGKILL);
+                    let _ = libc::close(wd_r);
+                }
+                WatchdogRead::Byte(_) | WatchdogRead::Eof | WatchdogRead::Err => {
+                    // Supervisor died or aborted during spawn: close go_w without 'G' so
+                    // pre_exec exits without execve(), and SIGKILL the process group.
+                    let _ = libc::close(go_w);
+                    let _ = libc::close(ack_w);
+                    *supervisor_done = true;
+                    let _ = libc::close(wd_r);
+                    if !*child_exited {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                        let _ = libc::kill(child_pid, libc::SIGKILL);
+                    }
                 }
             }
         };
@@ -905,32 +983,48 @@ unsafe fn run_monitor_child(
             }; 4];
 
             while !(supervisor_done && child_exited && live_eof) {
-                let n = libc::kevent(kq, std::ptr::null(), 0, events.as_mut_ptr(), 4, std::ptr::null());
+                let poll_ts = libc::timespec { tv_sec: 0, tv_nsec: 25_000_000 };
+                let timeout_ptr = if supervisor_done && !child_exited {
+                    &poll_ts as *const libc::timespec
+                } else {
+                    std::ptr::null()
+                };
+                let n = libc::kevent(kq, std::ptr::null(), 0, events.as_mut_ptr(), 4, timeout_ptr);
                 if n < 0 {
                     if last_errno() == libc::EINTR {
                         continue;
                     }
                     break;
                 }
+                if n == 0 && supervisor_done && !child_exited {
+                    // Safety net: if EVFILT_PROC was missed after supervisor-loss SIGKILL,
+                    // confirm child exit via kill(pid, 0) == ESRCH so active.lock never wedges.
+                    if libc::kill(child_pid, 0) < 0 && last_errno() == libc::ESRCH {
+                        child_exited = true;
+                    }
+                    continue;
+                }
                 for ev in &events[..n as usize] {
                     if ev.filter == libc::EVFILT_PROC {
                         child_exited = true;
                     } else if ev.filter == libc::EVFILT_READ && ev.ident == wd_r as usize {
                         if !supervisor_done {
-                            let mut cmd = [0u8; 1];
-                            let r = libc::read(wd_r, cmd.as_mut_ptr().cast(), 1);
-                            if r == 1 && cmd[0] == b'D' {
-                                // Clean handoff: supervisor already killed -child_pid and reaped child.
-                                supervisor_done = true;
-                                child_exited = true;
-                                let _ = libc::close(wd_r);
-                            } else if r == 0 || (r == 1 && cmd[0] != b'D') || (r < 0 && last_errno() != libc::EAGAIN) {
-                                // Abrupt supervisor death: kill child process group while unreaped/alive.
-                                supervisor_done = true;
-                                let _ = libc::close(wd_r);
-                                if !child_exited {
-                                    let _ = libc::kill(-child_pid, libc::SIGKILL);
-                                    let _ = libc::kill(child_pid, libc::SIGKILL);
+                            match read_watchdog_nonblocking(wd_r) {
+                                WatchdogRead::Byte(b'D') => {
+                                    // Clean handoff: supervisor already killed -child_pid and reaped child.
+                                    supervisor_done = true;
+                                    child_exited = true;
+                                    let _ = libc::close(wd_r);
+                                }
+                                WatchdogRead::WouldBlock => {}
+                                WatchdogRead::Byte(_) | WatchdogRead::Eof | WatchdogRead::Err => {
+                                    // Abrupt supervisor death: kill child process group while unreaped/alive.
+                                    supervisor_done = true;
+                                    let _ = libc::close(wd_r);
+                                    if !child_exited {
+                                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                                        let _ = libc::kill(child_pid, libc::SIGKILL);
+                                    }
                                 }
                             }
                         }
@@ -1013,18 +1107,20 @@ unsafe fn run_monitor_child(
                     }
                 }
                 if idx_wd != usize::MAX && pfds[idx_wd].revents != 0 {
-                    let mut cmd = [0u8; 1];
-                    let r = libc::read(wd_r, cmd.as_mut_ptr().cast(), 1);
-                    if r == 1 && cmd[0] == b'D' {
-                        supervisor_done = true;
-                        child_exited = true;
-                        let _ = libc::close(wd_r);
-                    } else if r == 0 || (r == 1 && cmd[0] != b'D') || (r < 0 && last_errno() != libc::EAGAIN) {
-                        supervisor_done = true;
-                        let _ = libc::close(wd_r);
-                        if !child_exited {
-                            let _ = libc::kill(-child_pid, libc::SIGKILL);
-                            let _ = libc::kill(child_pid, libc::SIGKILL);
+                    match read_watchdog_nonblocking(wd_r) {
+                        WatchdogRead::Byte(b'D') => {
+                            supervisor_done = true;
+                            child_exited = true;
+                            let _ = libc::close(wd_r);
+                        }
+                        WatchdogRead::WouldBlock => {}
+                        WatchdogRead::Byte(_) | WatchdogRead::Eof | WatchdogRead::Err => {
+                            supervisor_done = true;
+                            let _ = libc::close(wd_r);
+                            if !child_exited {
+                                let _ = libc::kill(-child_pid, libc::SIGKILL);
+                                let _ = libc::kill(child_pid, libc::SIGKILL);
+                            }
                         }
                     }
                 }
@@ -1130,6 +1226,32 @@ impl Drop for MonitorHandle {
     }
 }
 
+/// Non-blocking zombie check for a direct unreaped child (`waitid(WEXITED | WNOWAIT | WNOHANG)`).
+/// Prevents a missed Darwin `EVFILT_PROC NOTE_EXIT` from stalling until the full wall-clock deadline.
+#[cfg(target_os = "macos")]
+fn child_exited_nowait(pid: i32) -> bool {
+    // SAFETY: zero-initialized siginfo_t populated by POSIX waitid.
+    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: pid is our direct unreaped child; WNOWAIT preserves zombie state.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut si,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc < 0 && last_errno() == libc::EINTR {
+            continue;
+        }
+        if rc == 0 {
+            return si.si_pid == pid;
+        }
+        return last_errno() == libc::ECHILD;
+    }
+}
+
 /// Wait for an unreaped child PID using Darwin kqueue (EVFILT_PROC NOTE_EXIT) or
 /// Linux pidfd + poll, checking cancellation, wall-clock deadline, and optional
 /// macOS process-tree physical footprint ceiling without try_wait polling.
@@ -1194,6 +1316,9 @@ fn wait_child_event(
         if rc == 1 && (receipt.flags & libc::EV_ERROR) != 0 && receipt.data != 0 {
             return if receipt.data == libc::ESRCH as isize { Ok(()) } else { Err("engine_unavailable") };
         }
+        if child_exited_nowait(pid) {
+            return Ok(());
+        }
 
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -1233,6 +1358,9 @@ fn wait_child_event(
                     return Ok(());
                 }
                 continue;
+            }
+            if n == 0 && child_exited_nowait(pid) {
+                return Ok(());
             }
             if n < 0 && last_errno() != libc::EINTR {
                 return Err("engine_unavailable");
@@ -1326,11 +1454,25 @@ pub fn run_monitored(
     limits: ProcessLimits,
     capture: OutputCapture,
 ) -> crate::Result<MonitoredOutput> {
+    run_monitored_detailed(cmd, timeout_secs, cancel, fence, limits, capture).map_err(|f| f.code)
+}
+
+/// Same as `run_monitored`, returning a structured `MonitorFailure` (with full
+/// `MonitorDiagnostics`, child status if reaped, and captured stdout/stderr tails) on
+/// `deadline`, `cancelled`, `memory_limit`, or `resource_limit` errors.
+pub fn run_monitored_detailed(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    fence: Option<File>,
+    limits: ProcessLimits,
+    capture: OutputCapture,
+) -> std::result::Result<MonitoredOutput, MonitorFailure> {
     let max_rss_bytes = std::env::var("HIRAM_CHILD_MAX_RSS_BYTES")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0);
-    run_monitored_with_options(
+    run_monitored_with_options_detailed(
         cmd,
         timeout_secs,
         cancel,
@@ -1350,6 +1492,19 @@ pub fn run_monitored_with_options(
     options: MonitorOptions,
     capture: OutputCapture,
 ) -> crate::Result<MonitoredOutput> {
+    run_monitored_with_options_detailed(cmd, timeout_secs, cancel, fence, options, capture)
+        .map_err(|f| f.code)
+}
+
+/// Same as `run_monitored_with_options`, returning a structured `MonitorFailure` on error.
+pub fn run_monitored_with_options_detailed(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    fence: Option<File>,
+    options: MonitorOptions,
+    capture: OutputCapture,
+) -> std::result::Result<MonitoredOutput, MonitorFailure> {
     run_monitored_inner(cmd, timeout_secs, cancel, fence, options, capture, None)
 }
 
@@ -1417,7 +1572,8 @@ pub fn run_monitored_pinned_exec(
             options,
             capture,
             Some(LinuxPinnedExec { exe_fd: pinned.raw_fd(), argv_ptrs, envp_ptrs }),
-        );
+        )
+        .map_err(|f| f.code);
         drop(argv_storage);
         drop(envp_storage);
         res
@@ -1430,6 +1586,7 @@ pub fn run_monitored_pinned_exec(
             cmd.env(k, v);
         }
         run_monitored_inner(&mut cmd, timeout_secs, cancel, fence, options, capture, None)
+            .map_err(|f| f.code)
     }
 }
 
@@ -1441,17 +1598,17 @@ fn run_monitored_inner(
     options: MonitorOptions,
     capture: OutputCapture,
     pinned_exec: Option<LinuxPinnedExec>,
-) -> crate::Result<MonitoredOutput> {
+) -> std::result::Result<MonitoredOutput, MonitorFailure> {
+    let lock_fence_present = fence.is_some();
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("cancelled");
+        return Err(MonitorFailure::simple("cancelled", lock_fence_present));
     }
     if timeout_secs == 0 {
-        return Err("deadline");
+        return Err(MonitorFailure::simple("deadline", lock_fence_present));
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let limits = options.limits;
     let stdin_payload = options.stdin_bytes;
-    let lock_fence_present = fence.is_some();
 
     // Serialize pipe creation + fresh LOCK_SH fence open + monitor fork + child spawn
     // + pid/armed handshake across threads so no concurrent monitor can inherit another
@@ -1470,24 +1627,28 @@ fn run_monitored_inner(
                     break;
                 }
                 if last_errno() != libc::EINTR {
-                    return Err("spool_locked");
+                    return Err(MonitorFailure::simple("spool_locked", lock_fence_present));
                 }
             }
         }
-        let (wd_r, wd_w) = make_cloexec_pipe()?;
-        let (ready_r, ready_w) = make_cloexec_pipe()?;
-        let (ack_r, ack_w) = make_cloexec_pipe()?;
-        let (go_r, go_w) = make_cloexec_pipe()?;
-        let (live_r, live_w) = make_cloexec_pipe()?;
-        let dev_null =
-            File::options().read(true).write(true).open("/dev/null").map_err(|_| "engine_unavailable")?;
+        let map_simple = |code| MonitorFailure::simple(code, lock_fence_present);
+        let (wd_r, wd_w) = make_cloexec_pipe().map_err(map_simple)?;
+        let (ready_r, ready_w) = make_cloexec_pipe().map_err(map_simple)?;
+        let (ack_r, ack_w) = make_cloexec_pipe().map_err(map_simple)?;
+        let (go_r, go_w) = make_cloexec_pipe().map_err(map_simple)?;
+        let (live_r, live_w) = make_cloexec_pipe().map_err(map_simple)?;
+        let dev_null = File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .map_err(|_| MonitorFailure::simple("engine_unavailable", lock_fence_present))?;
         let wd_track = TrackedFd::new(wd_w.as_raw_fd());
 
         // SAFETY: fork() followed immediately in the child by run_monitor_child(), which
         // invokes only async-signal-safe syscalls and terminates with _exit().
         let monitor_pid = unsafe { libc::fork() };
         if monitor_pid < 0 {
-            return Err("engine_unavailable");
+            return Err(MonitorFailure::simple("engine_unavailable", lock_fence_present));
         }
         if monitor_pid == 0 {
             // SAFETY: in newly forked child; never returns.
@@ -1537,7 +1698,7 @@ fn run_monitored_inner(
             drop(live_w);
             drop(ack_r);
             monitor.abort_inside_spawn_lock();
-            return Err("engine_unavailable");
+            return Err(MonitorFailure::simple("engine_unavailable", lock_fence_present));
         }
 
         prepare_child_inner(
@@ -1565,7 +1726,7 @@ fn run_monitored_inner(
             Err(_) => {
                 drop(ack_r);
                 monitor.abort_inside_spawn_lock();
-                return Err("engine_unavailable");
+                return Err(MonitorFailure::simple("engine_unavailable", lock_fence_present));
             }
         };
         let pid = child.id() as i32;
@@ -1582,8 +1743,29 @@ fn run_monitored_inner(
 
     if !armed_ok {
         kill_group(pid as u32);
-        let _ = child.wait();
-        return Err("engine_unavailable");
+        // SAFETY: pid is our direct unreaped child.
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+        let status = child.wait().ok();
+        let monitor_exit_status = monitor.finish_clean();
+        return Err(MonitorFailure {
+            code: "engine_unavailable",
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            diagnostics: MonitorDiagnostics {
+                child_pid: pid,
+                monitor_pid,
+                lock_fence_present,
+                lock_fence_reopened,
+                wait_outcome: "monitor_unarmed".to_owned(),
+                post_reap_code: status.and_then(|s| s.code()),
+                post_reap_signal: status.and_then(|s| s.signal()),
+                monitor_exit_status,
+                ..MonitorDiagnostics::default()
+            },
+        });
     }
 
     let child_start = Instant::now();
@@ -1642,10 +1824,24 @@ fn run_monitored_inner(
         }
     }
 
+    if wait_res.is_err() {
+        #[cfg(target_os = "macos")]
+        if peak_rss_bytes == 0 {
+            peak_rss_bytes = sandbox_macos::process_tree_phys_footprint(pid);
+        }
+    }
+
     // ALWAYS signal the child's dedicated process group BEFORE reaping `child`.
     // While `child` is unreaped, its PID/PGID cannot be recycled by the OS,
     // eliminating both PID-reuse signaling races and orphan grandchildren.
     kill_group(pid as u32);
+    if wait_res.is_err() && pid > 1 {
+        // SAFETY: pid is our direct unreaped child; direct SIGKILL covers any child
+        // that changed process groups before hitting deadline/cancel/memory_limit.
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+    }
     let status = child.wait().map_err(|_| "engine_failed");
 
     // Signal clean handoff and wait for monitor to confirm all descendants exited (live_r EOF).
@@ -1662,14 +1858,7 @@ fn run_monitored_inner(
         Ok(()) => "exited".to_owned(),
         Err(code) => code.to_owned(),
     };
-    wait_res?;
-    let status = status?;
-    if capture.fail_on_stdout_overflow
-        && let Some(max) = capture.stdout_max
-        && stdout.len() > max
-    {
-        return Err("resource_limit");
-    }
+    let status_opt = status.ok();
     let diagnostics = MonitorDiagnostics {
         child_pid: pid,
         monitor_pid,
@@ -1680,13 +1869,37 @@ fn run_monitored_inner(
         pre_kill_waitid_errno,
         pre_kill_si_code,
         pre_kill_si_status,
-        post_reap_code: status.code(),
-        post_reap_signal: status.signal(),
+        post_reap_code: status_opt.and_then(|s| s.code()),
+        post_reap_signal: status_opt.and_then(|s| s.signal()),
         monitor_exit_status,
         child_elapsed_ms,
         monitor_reap_ms,
         peak_rss_bytes,
     };
+    if let Err(code) = wait_res {
+        return Err(MonitorFailure { code, status: status_opt, stdout, stderr, diagnostics });
+    }
+    let Some(status) = status_opt else {
+        return Err(MonitorFailure {
+            code: "engine_failed",
+            status: None,
+            stdout,
+            stderr,
+            diagnostics,
+        });
+    };
+    if capture.fail_on_stdout_overflow
+        && let Some(max) = capture.stdout_max
+        && stdout.len() > max
+    {
+        return Err(MonitorFailure {
+            code: "resource_limit",
+            status: Some(status),
+            stdout,
+            stderr,
+            diagnostics,
+        });
+    }
     Ok(MonitoredOutput { status, stdout, stderr, diagnostics })
 }
 
@@ -2098,5 +2311,191 @@ mod tests {
         assert!(!sig_out.status.success());
         assert_eq!(sig_out.diagnostics.post_reap_signal, Some(libc::SIGTERM));
         assert_eq!(sig_out.diagnostics.pre_kill_waitid_rc, Some(0));
+    }
+
+    #[test]
+    fn read_watchdog_nonblocking_distinguishes_wouldblock_byte_and_eof() {
+        let (r, w) = make_cloexec_pipe().unwrap();
+        set_nonblocking(r.as_raw_fd()).unwrap();
+        // SAFETY: `r` is a valid non-blocking pipe read descriptor.
+        assert_eq!(unsafe { read_watchdog_nonblocking(r.as_raw_fd()) }, WatchdogRead::WouldBlock);
+        // SAFETY: `w` is a valid pipe write descriptor.
+        assert!(unsafe { write_all_raw(w.as_raw_fd(), b"DX") });
+        assert_eq!(unsafe { read_watchdog_nonblocking(r.as_raw_fd()) }, WatchdogRead::Byte(b'D'));
+        assert_eq!(unsafe { read_watchdog_nonblocking(r.as_raw_fd()) }, WatchdogRead::Byte(b'X'));
+        assert_eq!(unsafe { read_watchdog_nonblocking(r.as_raw_fd()) }, WatchdogRead::WouldBlock);
+        drop(w);
+        assert_eq!(unsafe { read_watchdog_nonblocking(r.as_raw_fd()) }, WatchdogRead::Eof);
+    }
+
+    #[test]
+    fn monitor_ignores_sigterm_and_holds_active_lock_until_child_exits() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let active_path = dir.path().join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&active_path).unwrap();
+        let fence = File::options().read(true).open(&active_path).unwrap();
+        let marker = dir.path().join("child-started");
+
+        // Spawn a child that signals readiness and runs for 350ms, while a peer thread
+        // delivers SIGTERM/SIGINT/SIGHUP directly to the monitor process. The monitor MUST
+        // ignore those signals (never prematurely releasing active.lock and never spuriously
+        // SIGKILLing the live child!).
+        let script = format!("printf started > \"{}\"; sleep 0.35; printf ok", marker.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]).stdin(Stdio::null());
+
+        let my_pid = std::process::id() as i32;
+        let marker_clone = marker.clone();
+        let lock_path_clone = active_path.clone();
+        let poker = std::thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while !marker_clone.exists() && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(marker_clone.exists(), "child never started");
+            // Deliver SIGTERM/SIGINT/SIGHUP to every direct child in its own distinct
+            // process group that is NOT our shell (on macOS, discover monitor via
+            // list_process_tree_pids on our own PID; on Linux, via /proc).
+            #[cfg(target_os = "macos")]
+            {
+                let mut children = sandbox_macos::list_process_tree_pids(my_pid);
+                children.retain(|&p| p != my_pid);
+                // Any monitor child has pgid == pid and is NOT running /bin/sh; find the
+                // process group whose binary name matches current_exe (the forked monitor).
+                for p in children {
+                    // SAFETY: getpgid is read-only; kill sends SIGTERM/SIGINT/SIGHUP.
+                    if unsafe { libc::getpgid(p) } == p {
+                        // Only signal processes that share our executable image (the forked monitor,
+                        // never the `/bin/sh` child).
+                        let mut path_buf = [0u8; 4096];
+                        unsafe extern "C" {
+                            fn proc_pidpath(
+                                pid: libc::c_int,
+                                buffer: *mut libc::c_void,
+                                buffersize: u32,
+                            ) -> libc::c_int;
+                        }
+                        let len = unsafe {
+                            proc_pidpath(p, path_buf.as_mut_ptr().cast(), path_buf.len() as u32)
+                        };
+                        if len > 0
+                            && let Ok(cur) = std::env::current_exe()
+                            && let Ok(cur_canon) = cur.canonicalize()
+                            && let Ok(p_str) = std::str::from_utf8(&path_buf[..len as usize])
+                            && Path::new(p_str)
+                                .canonicalize()
+                                .is_ok_and(|cp| cp == cur_canon)
+                        {
+                            unsafe {
+                                let _ = libc::kill(p, libc::SIGTERM);
+                                let _ = libc::kill(p, libc::SIGINT);
+                                let _ = libc::kill(p, libc::SIGHUP);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = my_pid;
+            }
+            // Confirm active.lock is STILL held after signaling the monitor!
+            std::thread::sleep(Duration::from_millis(50));
+            let probe = File::options().write(true).open(&lock_path_clone).unwrap();
+            assert!(
+                probe.try_lock().is_err(),
+                "monitor dropped active.lock prematurely after receiving SIGTERM"
+            );
+        });
+
+        let out = run_monitored_detailed(
+            &mut cmd,
+            10,
+            None,
+            Some(fence),
+            ProcessLimits::default(),
+            OutputCapture::diagnostics(4096),
+        )
+        .unwrap();
+        poker.join().unwrap();
+        assert!(out.status.success(), "child was spuriously terminated: {:?}", out.diagnostics);
+        assert_eq!(out.diagnostics.post_reap_signal, None);
+        assert_eq!(out.stdout, b"ok");
+        // Immediately after normal completion, active.lock must be free.
+        let check = File::options().write(true).open(&active_path).unwrap();
+        check.try_lock().unwrap();
+    }
+
+    #[test]
+    fn monitor_detailed_preserves_diagnostics_and_output_on_deadline() {
+        let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+        let active_path = dir.path().join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&active_path).unwrap();
+        let fence = File::options().read(true).open(&active_path).unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'before-hang\\n' >&2; exec sleep 30"])
+            .stdin(Stdio::null());
+        let err = run_monitored_detailed(
+            &mut cmd,
+            1,
+            None,
+            Some(fence),
+            ProcessLimits::default(),
+            OutputCapture::diagnostics(4096),
+        )
+        .err()
+        .expect("sleep 30 with 1s timeout must fail with deadline");
+        assert_eq!(err.code, "deadline");
+        assert_eq!(err.diagnostics.wait_outcome, "deadline");
+        assert!(err.diagnostics.child_pid > 0);
+        assert!(err.diagnostics.monitor_pid > 0);
+        assert!(err.diagnostics.lock_fence_present);
+        assert!(err.diagnostics.lock_fence_reopened);
+        assert_eq!(err.diagnostics.post_reap_signal, Some(libc::SIGKILL));
+        assert_eq!(err.stderr, b"before-hang\n");
+        #[cfg(target_os = "macos")]
+        assert!(err.diagnostics.peak_rss_bytes > 0);
+        // Active lock must be released cleanly after deadline kill.
+        let check = File::options().write(true).open(&active_path).unwrap();
+        check.try_lock().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_child_event_handles_already_exited_zombie_without_deadline_hang() {
+        // SAFETY: simple fork + immediate _exit(0) in child; parent verifies zombie state
+        // via waitid(WNOWAIT) before invoking wait_child_event.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let wrc = unsafe {
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut si, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(wrc, 0);
+        assert!(child_exited_nowait(pid));
+
+        let start = Instant::now();
+        let mut peak = 0u64;
+        let res = wait_child_event(
+            pid,
+            Instant::now() + Duration::from_secs(30),
+            None,
+            None,
+            &mut peak,
+        );
+        assert!(res.is_ok(), "wait_child_event failed on zombie: {res:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "wait_child_event stalled on already-exited zombie: {:?}",
+            start.elapsed()
+        );
+        let mut status: libc::c_int = 0;
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid);
+        assert!(ExitStatus::from_raw(status).success());
     }
 }

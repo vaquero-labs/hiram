@@ -180,7 +180,8 @@ pub fn build_slice_command(
         .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", config_dir)
         .env("XDG_CACHE_HOME", dir)
-        .env("LANG", "C.UTF-8");
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8");
     apply_child_thread_env(&mut command, thread_policy);
     command
         .arg(input)
@@ -492,7 +493,7 @@ impl Engine {
         stages.prepare_scratch_ms = t_prep.elapsed().as_millis() as u64;
 
         let t_exec = Instant::now();
-        let monitored_res = platform::run_monitored(
+        let monitored_res = platform::run_monitored_detailed(
             &mut command,
             timeout,
             Some(cancel),
@@ -504,13 +505,16 @@ impl Engine {
 
         let monitored = match monitored_res {
             Ok(m) => m,
-            Err(code) => {
+            Err(failure) => {
+                let code = failure.code;
                 let t_clean = Instant::now();
                 drop(scratch);
                 stages.cleanup_ms = t_clean.elapsed().as_millis() as u64;
                 stages.total_ms = total_start.elapsed().as_millis() as u64;
                 let scratch_cleaned = !dir.exists();
                 let active_entries_after = fs::read_dir(&root).map(|it| it.count()).unwrap_or(0);
+                let exit_code = failure.status.and_then(|s| s.code());
+                let signal = failure.status.and_then(|s| s.signal());
                 record_slice_telemetry(SliceTelemetry {
                     attempt,
                     outcome: code.to_owned(),
@@ -519,8 +523,8 @@ impl Engine {
                     omp_num_threads: thread_policy.omp_num_threads,
                     thread_policy_source: thread_policy.source,
                     stages: stages.clone(),
-                    exit_code: None,
-                    signal: None,
+                    exit_code,
+                    signal,
                     scratch_cleaned,
                 });
                 if diagnostics_enabled() {
@@ -528,18 +532,26 @@ impl Engine {
                         "[hiram-orca-diag] {}",
                         json!({
                             "attempt": attempt,
-                            "pid": std::process::id(),
+                            "supervisorPid": std::process::id(),
                             "outcome": code,
                             "printerProfileId": profile.id,
                             "tbbNumThreads": thread_policy.tbb_num_threads,
                             "ompNumThreads": thread_policy.omp_num_threads,
                             "threadPolicy": thread_policy,
                             "stages": stages,
+                            "exitCode": exit_code,
+                            "signal": signal,
+                            "signalName": signal.map(signal_name),
+                            "monitor": failure.diagnostics,
                             "lockFenceSupplied": has_lock,
                             "activeEntriesBefore": active_entries_before,
                             "activeEntriesAfter": active_entries_after,
                             "scratchDir": dir,
                             "scratchCleaned": scratch_cleaned,
+                            "stdoutBytes": failure.stdout.len(),
+                            "stderrBytes": failure.stderr.len(),
+                            "stdoutTail": tail_utf8(&failure.stdout, 2048),
+                            "stderrTail": tail_utf8(&failure.stderr, 2048),
                             "elapsedMs": stages.total_ms,
                         })
                     );
@@ -725,5 +737,86 @@ mod tests {
         assert_eq!(m2.stdout, b"exec2-ok");
         drop(work2);
         assert_eq!(fs::read_dir(&active).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn build_slice_command_pins_deterministic_utf8_locale_and_isolated_dirs() {
+        let scratch = platform::Scratch::new(&std::env::temp_dir()).unwrap();
+        let home = scratch.path().join("orca");
+        let dir = scratch.path().join("job");
+        let cfg = dir.join("config");
+        let out = dir.join("out");
+        let input = dir.join("prepared.3mf");
+        let profiles = vec![
+            cfg.join("p.json"),
+            cfg.join("m.json"),
+            cfg.join("f.json"),
+        ];
+        let policy = ThreadPolicy {
+            tbb_num_threads: 4,
+            omp_num_threads: 1,
+            source: ThreadPolicySource::SlotBoundedDefault,
+            available_parallelism: 12,
+            worker_slots: 1,
+        };
+        let cmd = build_slice_command(
+            Path::new("/bin/echo"),
+            false,
+            &home,
+            &dir,
+            &input,
+            &cfg,
+            &out,
+            &profiles,
+            policy,
+        )
+        .unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(envs.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(envs.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(envs.get("TZ").map(String::as_str), Some("UTC"));
+        assert_eq!(envs.get("HOME").map(Path::new), Some(dir.as_path()));
+        assert_eq!(envs.get("TMPDIR").map(Path::new), Some(dir.as_path()));
+        assert_eq!(envs.get("XDG_CONFIG_HOME").map(Path::new), Some(cfg.as_path()));
+        assert_eq!(envs.get("XDG_CACHE_HOME").map(Path::new), Some(dir.as_path()));
+        assert_eq!(envs.get("OMP_NUM_THREADS").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("TBB_NUM_THREADS").map(String::as_str), Some("4"));
+    }
+
+    #[test]
+    fn deadline_failure_records_signal_and_cleans_scratch() {
+        let scratch = platform::Scratch::new(&std::env::temp_dir()).unwrap();
+        let data = scratch.path().join("data");
+        let active = data.join("active");
+        fs::create_dir_all(&active).unwrap();
+        let lock_path = data.join("active.lock");
+        File::options().create(true).truncate(false).write(true).open(&lock_path).unwrap();
+
+        let work = platform::Scratch::new(&active).unwrap();
+        let work_path = work.path().to_path_buf();
+        let lock = File::options().read(true).open(&lock_path).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'stuck-diag\\n' >&2; exec sleep 30"])
+            .stdin(Stdio::null());
+        let failure = platform::run_monitored_detailed(
+            &mut cmd,
+            1,
+            None,
+            Some(lock),
+            platform::ProcessLimits::default(),
+            platform::OutputCapture::diagnostics(4096),
+        )
+        .err()
+        .expect("expected deadline failure");
+        drop(work);
+        assert!(!work_path.exists());
+        assert_eq!(fs::read_dir(&active).unwrap().count(), 0);
+        assert_eq!(failure.code, "deadline");
+        assert_eq!(failure.diagnostics.wait_outcome, "deadline");
+        assert_eq!(failure.status.and_then(|s| s.signal()), Some(libc::SIGKILL));
+        assert_eq!(failure.stderr, b"stuck-diag\n");
     }
 }

@@ -2,6 +2,7 @@
 //! built-in prove command also checks the v1 transport.
 use hiram_orca::{journal::Journal, orca::Engine, protocol::{Op, Put}, sha256};
 use serde_json::Value;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -9,10 +10,17 @@ use std::time::{Duration, Instant};
 
 const BODY: &[u8] = hiram_orca::orca::BASELINE;
 
+struct TempHome(PathBuf);
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn launch(home: &Path, engine: &Engine, journal: &Journal) {
     let c = journal.claim(&engine.pins).unwrap().unwrap();
     let output = engine.slice(&c.inputs[0], &c.manifest, 300, &AtomicBool::new(false),
-                              Some(journal.lock.try_clone().unwrap()));
+                              Some(journal.active_lock().unwrap()));
     journal.finish(&c.key, &c.token, output).unwrap();
     assert!(home.join("data").exists());
 }
@@ -30,7 +38,8 @@ fn live_restart() {
     let source = PathBuf::from(std::env::var_os("HIRAM_HOME")
         .unwrap_or_else(|| ".hiram".into())).join("orca").canonicalize().unwrap();
     let home = std::env::temp_dir().join(format!("orca-restart-{}", std::process::id()));
-    std::fs::create_dir(&home).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let _cleanup = TempHome(home.clone());
     for name in ["bin","orca-2.5.3"] {
         std::os::unix::fs::symlink(source.join(name), home.join(name)).unwrap();
     }
@@ -89,5 +98,6 @@ fn live_restart() {
     request(&db,Op::Ack("boss".into(),hash.into()));
     assert_eq!(fetch("receipt"),receipt);
     drop(db);
-    std::fs::remove_dir_all(home).unwrap();
+    drop(_cleanup);
+    assert!(!home.exists());
 }
